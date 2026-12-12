@@ -225,6 +225,58 @@ def resolve_default_execution_budget_ms(
     return validate_execution_timeout_ms(resolved.policies.default_timeout_ms)
 
 
+def resolve_effective_execution_budget_ms(
+    requested: Any,
+    *,
+    default_ms: int | None = None,
+) -> int:
+    """Validate an explicit execution budget override and enforce the authorized ceiling.
+
+    Explicit ``0`` is preserved for fail-closed zero-budget gating. Positive
+    overrides are bounded to ``<= MAX_EXECUTION_TIMEOUT_MS``. Missing, boolean,
+    negative, or unparseable values fall back to the validated policy default.
+    """
+    fallback = (
+        validate_execution_timeout_ms(default_ms)
+        if default_ms is not None
+        else resolve_default_execution_budget_ms()
+    )
+    if requested is None:
+        return fallback
+    if isinstance(requested, bool):
+        logger.warning(
+            "Invalid boolean time_budget_ms override; using %dms",
+            fallback,
+        )
+        return fallback
+    try:
+        parsed = int(requested)
+    except (TypeError, ValueError):
+        logger.warning(
+            "Unparseable time_budget_ms override=%r; using %dms",
+            requested,
+            fallback,
+        )
+        return fallback
+    if parsed == 0:
+        return 0
+    if parsed < 0:
+        logger.warning(
+            "Negative time_budget_ms override=%d rejected; using %dms",
+            parsed,
+            fallback,
+        )
+        return fallback
+    if parsed > MAX_EXECUTION_TIMEOUT_MS:
+        logger.warning(
+            "time_budget_ms override=%d exceeds authorized ceiling %d; clamping",
+            parsed,
+            MAX_EXECUTION_TIMEOUT_MS,
+        )
+        return MAX_EXECUTION_TIMEOUT_MS
+    return parsed
+
+
 def reload_expression_settings() -> ExpressionSettings:
     """Reload expression settings from config."""
     global _expression_settings_instance

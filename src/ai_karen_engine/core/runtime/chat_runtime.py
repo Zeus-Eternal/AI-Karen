@@ -2267,16 +2267,20 @@ class ChatRuntime:
 
             fallback: Optional[ChatExecutionResult] = None
             try:
+                from ai_karen_engine.core.expression.errors import ExecutionDeadlineExceeded
+
                 # Fallback can replace an empty stream, never content already
-                # delivered to the client by a different provider/model.
+                # delivered to the client by a different provider/model, and
+                # never after the authorized execution budget has expired.
                 if (
                     _stream_fallback_allowed(streamed_text)
                     and not is_llm_fallback_forbidden(decision)
                     and not self._requires_candidate_assessment(decision)
                     and decision.intent != GENERATED_TEXT_ARTIFACT_CAPABILITY
                     and not ChatRuntime._attachment_restriction_required(request)
-                    and not isinstance(exc, AttachmentAdmissionDenied)
+                    and not isinstance(exc, (AttachmentAdmissionDenied, ExecutionDeadlineExceeded))
                     and str(exc) != "memory_source_revoked_or_unverifiable"
+                    and await meter.check_duration()
                 ):
                     fallback = await build_runtime_fallback(
                         runtime=self,
@@ -2298,6 +2302,8 @@ class ChatRuntime:
             except NativeRetirementUnverified:
                 raise
             except Exception as fallback_exc:
+                from ai_karen_engine.core.expression.errors import ExecutionDeadlineExceeded
+
                 if str(fallback_exc) == "memory_source_revoked_or_unverifiable":
                     # A fallback can lose consent while its provider is
                     # running. Preserve this as authorization denial rather
@@ -2313,9 +2319,25 @@ class ChatRuntime:
                         error_type="MemorySourceRevoked",
                         metadata={"error_code": "CHAT_MEMORY_SOURCE_REVOKED"},
                     )
+                elif isinstance(fallback_exc, ExecutionDeadlineExceeded):
+                    # Preserve deadline exhaustion incurred during fallback
+                    # without resetting or extending the original budget.
+                    exc = fallback_exc
+                    provider_meta["error_code"] = "CHAT_EXECUTION_DEADLINE_EXCEEDED"
+                    provider_meta["degradation_reason"] = (
+                        "execution_budget_exhausted_duration"
+                    )
+                    self._emitter.emit(
+                        RuntimeEventType.REQUEST_FAILED,
+                        status="error",
+                        error_type=type(fallback_exc).__name__,
+                        metadata={"error_code": "CHAT_EXECUTION_DEADLINE_EXCEEDED"},
+                    )
                 else:
                     logger.error(
-                        "ChatRuntime stream fallback failed",
+                        "ChatRuntime stream fallback failed (error_type=%s, correlation_id=%s)",
+                        type(fallback_exc).__name__,
+                        ctx.correlation_id,
                         extra={
                             "correlation_id": ctx.correlation_id,
                             "error_type": type(fallback_exc).__name__,
@@ -2382,20 +2404,27 @@ class ChatRuntime:
                 sequence += 1
             else:
                 generation_error = exc
+                final_error_code, final_error_message = (
+                    ChatRuntime._classify_stream_generation_failure(exc)
+                )
                 provider_meta["generation_error"] = True
+                provider_meta["error_code"] = final_error_code
                 provider_meta["degraded_mode"] = True
-                provider_meta["degradation_reason"] = "all_execution_paths_failed"
+                provider_meta["degradation_reason"] = (
+                    provider_meta.get("degradation_reason")
+                    or "all_execution_paths_failed"
+                )
                 try:
                     yield self._enrich_chunk(
                         ChatStreamChunk(
                             type="error",
-                            content=recovered_error_message,
+                            content=final_error_message,
                             correlation_id=ctx.correlation_id,
                             metadata={
                                 "error_code": "CHAT_GENERATION_FAILED",
                                 **(
-                                    {"error_code": recovered_error_code}
-                                    if recovered_error_code != "CHAT_GENERATION_FAILED"
+                                    {"error_code": final_error_code}
+                                    if final_error_code != "CHAT_GENERATION_FAILED"
                                     else {}
                                 ),
                                 "error_type": (
@@ -5076,8 +5105,15 @@ class ChatRuntime:
         manufactures its own authorization.
         """
         ctx = request.context
+        from ai_karen_engine.core.expression.settings import (
+            resolve_effective_execution_budget_ms,
+        )
+
+        effective_budget_ms = resolve_effective_execution_budget_ms(
+            decision.time_budget_ms
+        )
         budget = ExecutionBudget(
-            max_duration_ms=decision.time_budget_ms,
+            max_duration_ms=effective_budget_ms,
             max_model_calls=decision.max_model_calls,
             max_tool_calls=(decision.policy_constraints or {}).get(
                 "max_tool_calls", chat_tool_call_limit(decision.tool_requirements),
@@ -7281,7 +7317,7 @@ class ChatRuntime:
             preferred_model=request.preferred_model,
             max_tokens=self._resolve_chat_generation_max_tokens(request, plan),
             temperature=request.temperature,
-            timeout_ms=decision.time_budget_ms,
+            timeout_ms=plan.budget.max_duration_ms,
             correlation_id=ctx.correlation_id,
             request_id=ctx.request_id,
             metadata={

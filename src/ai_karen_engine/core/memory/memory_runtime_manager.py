@@ -82,6 +82,21 @@ class MemoryRuntimeManager:
     def control_service(self) -> MemoryControlService:
         return self._control_service
 
+    def readiness_status(self) -> dict[str, Any]:
+        """Canonical public readiness contract for memory subsystem health probes."""
+        components = {
+            "control_service": self._control_service is not None,
+            "recall_service": self._neuro_recall is not None,
+            "formation_service": self._formation_service is not None,
+        }
+        ready = all(components.values())
+        missing = [name for name, ok in components.items() if not ok]
+        return {
+            "ready": ready,
+            "components": components,
+            "reason": None if ready else f"missing_memory_components:{','.join(missing)}",
+        }
+
     @staticmethod
     def _build_stm() -> Any:
         """Build the one bounded-memory adapter shared by recall and formation."""

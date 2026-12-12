@@ -439,17 +439,27 @@ class MemorySubsystemProbe:
 
             resolution = await resolve_memory_runtime()
             svc = resolution.service if resolution.available else None
-            ready = bool(
-                svc is not None
-                and getattr(svc, "control_service", None) is not None
-                and getattr(svc, "_neuro_recall", None) is not None
-                and getattr(svc, "_formation_service", None) is not None
-            )
+            readiness_fn = getattr(svc, "readiness_status", None) if svc is not None else None
+            if callable(readiness_fn):
+                readiness = readiness_fn()
+                ready = bool(isinstance(readiness, dict) and readiness.get("ready") is True)
+                reason = (
+                    None
+                    if ready
+                    else (
+                        readiness.get("reason")
+                        if isinstance(readiness, dict)
+                        else "invalid_memory_readiness_response"
+                    )
+                )
+            else:
+                ready = False
+                reason = resolution.reason or "memory_readiness_contract_unavailable"
             elapsed = (time.time() - start) * 1000
             return DependencyHealth(
                 name=self.name,
                 status=DependencyStatus.HEALTHY if ready else DependencyStatus.UNHEALTHY,
-                reason=None if ready else (resolution.reason or "Memory runtime not ready"),
+                reason=None if ready else (reason or "Memory runtime not ready"),
                 response_time_ms=elapsed,
             )
         except Exception as e:

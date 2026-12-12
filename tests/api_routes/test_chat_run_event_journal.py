@@ -369,7 +369,7 @@ async def test_partial_runtime_failure_retains_original_journal_error_code(monke
             return False
 
         async def finish(self, lease, *, status, error_code):
-            assert status == "failed" and error_code == "CHAT_RUNTIME_ERROR"
+            assert status == "failed" and error_code == "CHAT_GENERATION_FAILED"
             tx.status = status
             return True
 
