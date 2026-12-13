@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from ai_karen_engine.core.model_runtime.governed_model_admission import GovernedToolModelAdmission
     from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
     from ai_karen_engine.core.runtime.contracts import AuthorizedExecutionPlan
+    from ai_karen_engine.core.model_runtime.workload_latency import WorkloadResidencySignature
 
 
 @dataclass(frozen=True)
@@ -128,11 +129,13 @@ class _HttpExecutionObservation:
         self.response_status: int | None = None
         self.connection_failed = False
         self.finished = False
+        self.workload_residency: WorkloadResidencySignature | None = None
+        self.workload_scope: tuple[str, str, str, str] | None = None
 
     def __enter__(self) -> _HttpExecutionObservation:
         return self
 
-    def handoff(self, base_url: str) -> None:
+    def handoff(self, base_url: str, *, model_id: str | None = None) -> None:
         self.wire_base_url = base_url
         if self.shared:
             try:
@@ -145,8 +148,36 @@ class _HttpExecutionObservation:
             except Exception:
                 # Evidence failure cannot change execution admission.
                 self.registration = None
+        self._capture_workload_residency(model_id)
         self.started = time.perf_counter()
         self.handoff_monotonic = time.monotonic()
+
+    def _capture_workload_residency(self, model_id: str | None) -> None:
+        """Read only prior scoped discovery evidence at the actual wire handoff."""
+        if not (
+            self.shared and self.registration is not None
+            and self.endpoint.runtime_engine is RuntimeEngine.OLLAMA
+            and isinstance(model_id, str) and model_id and model_id != "auto"
+        ):
+            return
+        try:
+            from ai_karen_engine.core.expression.settings import get_expression_settings
+            from ai_karen_engine.core.model_runtime.provider_registry_service import get_provider_registry_service
+            from ai_karen_engine.platform.observability.context import get_correlation_context
+
+            if get_expression_settings().policies.adaptive_timeout_enabled is not True:
+                return
+            ctx = get_correlation_context()
+            if not (ctx.tenant_id and ctx.user_id and ctx.request_id):
+                return
+            self.workload_scope = (ctx.tenant_id, ctx.user_id, ctx.request_id, model_id)
+            self.workload_residency = get_provider_registry_service().workload_residency_signature(
+                self.endpoint, tenant_id=ctx.tenant_id, user_id=ctx.user_id,
+                model_id=model_id, registration=self.registration,
+            )
+        except Exception:
+            self.workload_residency = None
+            self.workload_scope = None
 
     def note_http_error(self, exc: BaseException) -> None:
         import httpx
@@ -217,6 +248,9 @@ class _HttpExecutionObservation:
                     input_bytes=input_bytes, output_count=result.usage.get("completion_tokens", 0),
                     output_limit=max_tokens, elapsed_ms=(time.perf_counter() - self.started) * 1000,
                     observed_at=time.monotonic(),
+                    residency=self.workload_residency if self.workload_scope == (
+                        ctx.tenant_id, ctx.user_id, ctx.request_id, requested_model,
+                    ) else None,
                 ), wire_base_url=self.wire_base_url,
             )
         except Exception:
@@ -735,7 +769,7 @@ async def _post_chat_completions(
         async with asyncio.timeout(total_seconds):
             async with _provider_http_client(total_seconds) as client:
                 if observation is not None:
-                    observation.handoff(base_url)
+                    observation.handoff(base_url, model_id=payload.get("model"))
                 wire_started = time.perf_counter()
                 phase = "awaiting_response_headers"
                 async with client.stream(
@@ -1352,7 +1386,7 @@ async def stream_provider_endpoint(
         try:
             async with asyncio.timeout(total_seconds):
                 async with _provider_http_client(total_seconds) as client:
-                    observation.handoff(base_url)
+                    observation.handoff(base_url, model_id=selected_model)
                     async with client.stream(
                         "POST", f"{base_url}/chat/completions",
                         json=payload, headers=headers,
