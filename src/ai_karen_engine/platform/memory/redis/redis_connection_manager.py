@@ -269,10 +269,18 @@ class RedisConnectionManager:
                 "connection_failures": self._connection_failures,
             }
 
+        client = self._client
         try:
-            start_time = time.time()
-            await self._client.ping()
-            response_time = (time.time() - start_time) * 1000
+            start_time = time.monotonic()
+            pong = await client.ping()
+            response_time = (time.monotonic() - start_time) * 1000
+            if pong is not True or self._client is not client or self._degraded_mode:
+                return {
+                    "healthy": False,
+                    "degraded_mode": self._degraded_mode,
+                    "error_type": "redis_ping_unverified",
+                    "connection_failures": self._connection_failures,
+                }
 
             pool_info = {}
             if self._pool:
