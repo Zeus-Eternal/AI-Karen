@@ -169,6 +169,7 @@ class ProviderRegistryService:
         # Optional, principal-scoped snapshots from authenticated model discovery.
         # No synthetic benchmark import or background polling.
         self._workload_residency: OrderedDict[tuple[str, str, str], BoundOllamaRevisionInventory] = OrderedDict()
+        self._workload_residency_refreshes: set[tuple[str, str, str]] = set()
         self.llm_router = None
 
         self._lock = threading.RLock()
@@ -499,8 +500,12 @@ class ProviderRegistryService:
             return
         with self._lock:
             provider_id = self.canonicalize_provider_id("ollama")
+            if not provider_id:
+                return
             endpoint = self._provider_endpoints.get(provider_id)
             key = (tenant_id, user_id, provider_id)
+            if key in self._workload_residency_refreshes:
+                return
             self._workload_residency.pop(key, None)
             if endpoint is None:
                 return
@@ -510,20 +515,24 @@ class ProviderRegistryService:
                 != normalize_ollama_native_base_url(authorized_discovery_url)
             ):
                 return
-        # Existing fenced /ps read owns destination safety and bounded response.
-        bound = self.observe_ollama_model_revisions(endpoint, source="running")
-        if bound.running_models is None or len(bound.running_models) > 128:
-            return
-        with self._lock:
-            if not self._workload_residency_is_current(endpoint, bound):
+            if len(self._workload_residency_refreshes) >= 16:
                 return
-            previous = self._workload_residency.get(key)
-            if previous is not None and previous.observed_monotonic > bound.observed_monotonic:
+            self._workload_residency_refreshes.add(key)
+        try:
+            # Existing fenced /ps read owns destination safety and bounded response.
+            bound = self.observe_ollama_model_revisions(endpoint, source="running")
+            if bound.running_models is None or len(bound.running_models) > 128:
                 return
-            self._workload_residency[key] = bound
-            self._workload_residency.move_to_end(key)
-            while len(self._workload_residency) > 16:
-                self._workload_residency.popitem(last=False)
+            with self._lock:
+                if not self._workload_residency_is_current(endpoint, bound):
+                    return
+                self._workload_residency[key] = bound
+                self._workload_residency.move_to_end(key)
+                while len(self._workload_residency) > 16:
+                    self._workload_residency.popitem(last=False)
+        finally:
+            with self._lock:
+                self._workload_residency_refreshes.discard(key)
 
     def _workload_residency_is_current(
         self, endpoint: ProviderEndpoint, bound: BoundOllamaRevisionInventory,
