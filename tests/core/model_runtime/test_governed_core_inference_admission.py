@@ -11,7 +11,7 @@ import asyncio
 import json
 import threading
 from contextvars import ContextVar
-from dataclasses import replace
+from dataclasses import fields, replace
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -2485,6 +2485,8 @@ async def test_expression_admitted_deadline_discards_late_transport_result(monke
     assert entered == ["ollama-local"]
     assert attempts == []
     assert admission.meter.model_calls == 1
+    assert admission.meter.reserved_output_tokens == 12
+    assert admission.meter.output_tokens == 0
 
 
 @pytest.mark.asyncio
@@ -3000,6 +3002,77 @@ async def test_governed_structured_transport_issues_only_observed_completion(mon
         with pytest.raises(PermissionError, match="already_active_or_issued"):
             await invoke()
         assert len(requests) == admission.meter.model_calls == 1
+        assert admission.meter.reserved_output_tokens == 64
+        assert admission.meter.output_tokens == 0
         return
     assert admission.structured_transport_completion is None
     assert admission._structured_transport_active is False
+    assert admission.meter.reserved_output_tokens == (0 if case in {"foreign_request", "foreign_endpoint"} else 64)
+    assert admission.meter.output_tokens == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field_name", [item.name for item in fields(ExecutionBudget)])
+async def test_initial_budget_dimensions_are_bounded_by_real_issuer(field_name):
+    issuer = RuntimePolicyEnforcer()
+    request = PolicyEvaluationRequest(
+        user_id="budget-scope-user",
+        tenant_id="budget-scope-tenant",
+        session_id="budget-scope-session",
+        correlation_id=f"budget-scope-{uuid4().hex}",
+        max_model_calls=2,
+        execution_topology={"max_steps": 4},
+    )
+    decision = await issuer.evaluate(request)
+    assert decision.allowed
+    context = ChatExecutionContext(
+        user_id=request.user_id, tenant_id=request.tenant_id,
+        session_id=request.session_id, correlation_id=request.correlation_id,
+        request_id=f"budget-scope-request-{uuid4().hex}",
+        authenticated_user=UserData(
+            user_id=request.user_id, tenant_id=request.tenant_id,
+            roles=["user"], permissions=[], is_active=True, is_verified=True,
+        ),
+    )
+    issuer.bind_chat_model_policy(context=context, decision=decision)
+    original = decision.to_authorized_plan()
+    ceiling = getattr(original.budget, field_name)
+    for invalid in (ceiling + 1, -1, True, 1.0):
+        budget = replace(original.budget, **{field_name: invalid})
+        plan = replace(original, budget=budget)
+        meter = ExecutionBudgetMeter(budget)
+        assert not issuer.verifies_chat_model_policy(context=context, plan=plan)
+        with pytest.raises(PermissionError, match="authority_invalid"):
+            context.bind_runtime_model_authority(plan, meter)
+        assert context.original_runtime_model_plan(meter) is None
+
+    narrowed = max(0, ceiling - 1)
+    plan = replace(original, budget=replace(original.budget, **{field_name: narrowed}))
+    meter = ExecutionBudgetMeter(plan.budget)
+    context.bind_runtime_model_authority(plan, meter)
+    assert context.original_runtime_model_plan(meter) is plan
+    setattr(plan.budget, field_name, ceiling + 1)
+    assert context.original_runtime_model_plan(meter) is None
+    setattr(plan.budget, field_name, narrowed)
+    assert context.original_runtime_model_plan(meter) is plan
+
+
+@pytest.mark.asyncio
+async def test_governed_http_repeated_requests_cannot_exceed_output_capacity(monkeypatch):
+    _, attempts, _ = _local_manager(monkeypatch)
+    admission = _scope(calls=3)
+    request = InferenceRequest(
+        messages=[{"role": "user", "content": "bounded output"}],
+        max_tokens=3000, execution_admission=admission,
+    )
+    result = await ModelManagerInferencePort().generate(request)
+    assert result.text == "actual observed output"
+    assert admission.meter.reserved_output_tokens == 3000
+    # The mock wire response carries no usage: a capacity reservation must
+    # not be presented as measured provider consumption or refunded.
+    assert admission.meter.output_tokens == 0
+    with pytest.raises(RuntimeError, match="budget_exhausted"):
+        await ModelManagerInferencePort().generate(request)
+    assert len(attempts) == 1
+    assert admission.meter.model_calls == 1
+    assert admission.meter.reserved_output_tokens == 3000
