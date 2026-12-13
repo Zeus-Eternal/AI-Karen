@@ -38,6 +38,7 @@ from .ledger_models import (
     ConsentScope,
     MemoryAssertion,
     MemoryEvent,
+    ProfileFact,
     RetentionPolicy,
 )
 
@@ -836,34 +837,82 @@ class PostgresNeuroVault(VaultPort):
         self._require_capability(context, self.DELETE_CAPABILITY)
         tenant_uuid = self._uuid(context.tenant_id, field_name="tenant_id")
         user_uuid = self._uuid(context.user_id, field_name="user_id")
-        assertion_uuid = self._uuid(memory_id, field_name="memory_id")
+        target_uuid = self._uuid(memory_id, field_name="memory_id")
         now = datetime.now(timezone.utc).replace(tzinfo=None)
 
         session_factory = self._resolve_session_factory()
         async with session_factory() as session:
             assertion = await self._scoped_assertion(
                 session,
-                assertion_uuid,
+                target_uuid,
                 tenant_uuid=tenant_uuid,
                 user_uuid=user_uuid,
             )
-            if assertion is None:
-                return VaultWriteReceipt(memory_id=memory_id, persisted=False, tombstoned=False)
-            assertion.valid_to = min(assertion.valid_to, now) if assertion.valid_to is not None else now
-            source_event = await self._scoped_event(
-                session,
-                assertion.event_id,
-                tenant_uuid=tenant_uuid,
-                user_uuid=user_uuid,
-            )
-            if source_event is not None:
-                source_event.valid_to = min(source_event.valid_to, now) if source_event.valid_to is not None else now
-                source_event.updated_at = now
+            profile_fact: ProfileFact | None = None
+            source_event_id: uuid.UUID | None = None
+            if assertion is not None:
+                if assertion.valid_to is not None and assertion.valid_to <= now:
+                    return VaultWriteReceipt(memory_id=memory_id, persisted=False, tombstoned=False)
+                assertion.valid_to = now
+                source_event_id = assertion.event_id
+            else:
+                pf_result = await session.execute(
+                    select(ProfileFact).where(
+                        ProfileFact.fact_id == target_uuid,
+                        ProfileFact.tenant_id == tenant_uuid,
+                        ProfileFact.user_id == user_uuid,
+                    )
+                )
+                profile_fact = pf_result.scalar_one_or_none()
+                if profile_fact is None:
+                    return VaultWriteReceipt(memory_id=memory_id, persisted=False, tombstoned=False)
+                if profile_fact.valid_to is not None and profile_fact.valid_to <= now:
+                    return VaultWriteReceipt(memory_id=memory_id, persisted=False, tombstoned=False)
+                profile_fact.valid_to = now
+                profile_fact.updated_at = now
+                source_event_id = profile_fact.event_id
+
+            if source_event_id is not None:
+                source_event = await self._scoped_event(
+                    session,
+                    source_event_id,
+                    tenant_uuid=tenant_uuid,
+                    user_uuid=user_uuid,
+                )
+                if source_event is not None:
+                    source_event.valid_to = min(source_event.valid_to, now) if source_event.valid_to is not None else now
+                    source_event.updated_at = now
+                # Close any linked profile facts / assertions sharing this event_id
+                linked_pf = (
+                    await session.execute(
+                        select(ProfileFact).where(
+                            ProfileFact.event_id == source_event_id,
+                            ProfileFact.tenant_id == tenant_uuid,
+                            ProfileFact.user_id == user_uuid,
+                        )
+                    )
+                ).scalars().all()
+                for pf in linked_pf:
+                    pf.valid_to = min(pf.valid_to, now) if pf.valid_to is not None else now
+                    pf.updated_at = now
+                if assertion is None:
+                    linked_assertions = (
+                        await session.execute(
+                            select(MemoryAssertion).where(
+                                MemoryAssertion.event_id == source_event_id,
+                                MemoryAssertion.tenant_id == tenant_uuid,
+                                MemoryAssertion.user_id == user_uuid,
+                            )
+                        )
+                    ).scalars().all()
+                    for linked in linked_assertions:
+                        linked.valid_to = min(linked.valid_to, now) if linked.valid_to is not None else now
+
             event = self._mutation_event(
                 tenant_uuid=tenant_uuid,
                 user_uuid=user_uuid,
                 event_type="memory_tombstoned",
-                memory_id=str(assertion_uuid),
+                memory_id=str(target_uuid),
                 reason=reason,
                 context=context,
             )
@@ -873,7 +922,13 @@ class PostgresNeuroVault(VaultPort):
                 memory_id=memory_id,
                 persisted=True,
                 tombstoned=True,
-                metadata={"event_id": str(event.event_id), "reason": reason},
+                metadata={
+                    "event_id": str(event.event_id),
+                    "reason": reason,
+                    "prior_content": (
+                        assertion.content if assertion is not None else None
+                    ),
+                },
             )
 
     async def delete(
@@ -886,46 +941,84 @@ class PostgresNeuroVault(VaultPort):
         self._require_capability(context, self.DELETE_CAPABILITY)
         tenant_uuid = self._uuid(context.tenant_id, field_name="tenant_id")
         user_uuid = self._uuid(context.user_id, field_name="user_id")
-        assertion_uuid = self._uuid(memory_id, field_name="memory_id")
+        target_uuid = self._uuid(memory_id, field_name="memory_id")
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
 
         session_factory = self._resolve_session_factory()
         async with session_factory() as session:
             assertion = await self._scoped_assertion(
                 session,
-                assertion_uuid,
+                target_uuid,
                 tenant_uuid=tenant_uuid,
                 user_uuid=user_uuid,
             )
-            if assertion is None:
-                return VaultWriteReceipt(memory_id=memory_id, persisted=False)
+            profile_fact: ProfileFact | None = None
+            source_event_id: uuid.UUID | None = None
+            if assertion is not None:
+                source_event_id = assertion.event_id
+            else:
+                pf_result = await session.execute(
+                    select(ProfileFact).where(
+                        ProfileFact.fact_id == target_uuid,
+                        ProfileFact.tenant_id == tenant_uuid,
+                        ProfileFact.user_id == user_uuid,
+                    )
+                )
+                profile_fact = pf_result.scalar_one_or_none()
+                if profile_fact is None:
+                    return VaultWriteReceipt(memory_id=memory_id, persisted=False)
+                source_event_id = profile_fact.event_id
 
-            source_event = await self._scoped_event(
-                session,
-                assertion.event_id,
-                tenant_uuid=tenant_uuid,
-                user_uuid=user_uuid,
-            )
-            if source_event is not None:
-                now = datetime.now(timezone.utc).replace(tzinfo=None)
-                source_event.valid_to = min(source_event.valid_to, now) if source_event.valid_to is not None else now
-                source_event.updated_at = now
+            if source_event_id is not None:
+                source_event = await self._scoped_event(
+                    session,
+                    source_event_id,
+                    tenant_uuid=tenant_uuid,
+                    user_uuid=user_uuid,
+                )
+                if source_event is not None:
+                    source_event.valid_to = min(source_event.valid_to, now) if source_event.valid_to is not None else now
+                    source_event.updated_at = now
+                await session.execute(
+                    sa_delete(ProfileFact).where(
+                        ProfileFact.event_id == source_event_id,
+                        ProfileFact.tenant_id == tenant_uuid,
+                        ProfileFact.user_id == user_uuid,
+                    )
+                )
+                await session.execute(
+                    sa_delete(MemoryAssertion).where(
+                        MemoryAssertion.event_id == source_event_id,
+                        MemoryAssertion.tenant_id == tenant_uuid,
+                        MemoryAssertion.user_id == user_uuid,
+                    )
+                )
 
             event = self._mutation_event(
                 tenant_uuid=tenant_uuid,
                 user_uuid=user_uuid,
                 event_type="memory_deleted",
-                memory_id=str(assertion_uuid),
+                memory_id=str(target_uuid),
                 reason=reason,
                 context=context,
             )
             session.add(event)
-            await session.execute(
-                sa_delete(MemoryAssertion).where(
-                    MemoryAssertion.assertion_id == assertion_uuid,
-                    MemoryAssertion.tenant_id == tenant_uuid,
-                    MemoryAssertion.user_id == user_uuid,
+            if assertion is not None:
+                await session.execute(
+                    sa_delete(MemoryAssertion).where(
+                        MemoryAssertion.assertion_id == target_uuid,
+                        MemoryAssertion.tenant_id == tenant_uuid,
+                        MemoryAssertion.user_id == user_uuid,
+                    )
                 )
-            )
+            elif profile_fact is not None:
+                await session.execute(
+                    sa_delete(ProfileFact).where(
+                        ProfileFact.fact_id == target_uuid,
+                        ProfileFact.tenant_id == tenant_uuid,
+                        ProfileFact.user_id == user_uuid,
+                    )
+                )
             await session.commit()
             return VaultWriteReceipt(
                 memory_id=memory_id,

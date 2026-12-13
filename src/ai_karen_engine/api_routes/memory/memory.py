@@ -205,20 +205,46 @@ def _service_unavailable_error(correlation_id: str, path: str, reason: str) -> H
     return HTTPException(status_code=503, detail=error_response.model_dump(mode="json"))
 
 
-def _assert_tenant_boundary(http_request: Request, requested_user_id: str, requested_org_id: Optional[str]) -> None:
+def _resolve_principal_scope(
+    http_request: Request,
+    requested_user_id: str,
+    requested_org_id: Optional[str],
+) -> tuple[str, str]:
+    """Enforce tenant/user boundary and return authoritative (user_id, tenant_id)."""
     principal = getattr(http_request.state, "user", None)
-    if principal is None:
-        return
-    principal_user_id = getattr(principal, "user_id", None) or getattr(principal, "id", None) or (
-        principal.get("user_id") if isinstance(principal, dict) else None
-    )
-    principal_org_id = getattr(principal, "org_id", None) or (
-        principal.get("org_id") if isinstance(principal, dict) else None
-    )
-    if principal_user_id and requested_user_id and principal_user_id != requested_user_id:
-        raise HTTPException(status_code=403, detail="Cross-tenant user access denied")
-    if principal_org_id and requested_org_id and principal_org_id != requested_org_id:
-        raise HTTPException(status_code=403, detail="Cross-tenant organization access denied")
+    principal_user_id = None
+    principal_tenant_id = None
+    if principal is not None:
+        principal_user_id = (
+            getattr(principal, "user_id", None)
+            or getattr(principal, "id", None)
+            or (principal.get("user_id") if isinstance(principal, dict) else None)
+        )
+        principal_tenant_id = (
+            getattr(principal, "tenant_id", None)
+            or getattr(principal, "org_id", None)
+            or (
+                (principal.get("tenant_id") or principal.get("org_id"))
+                if isinstance(principal, dict)
+                else None
+            )
+        )
+        if principal_user_id and requested_user_id and str(principal_user_id) != str(requested_user_id):
+            raise HTTPException(status_code=403, detail="Cross-tenant user access denied")
+        if principal_tenant_id and requested_org_id and str(principal_tenant_id) != str(requested_org_id):
+            raise HTTPException(status_code=403, detail="Cross-tenant organization access denied")
+
+    resolved_user_id = str(principal_user_id or requested_user_id or "").strip()
+    resolved_tenant_id = str(principal_tenant_id or requested_org_id or "").strip()
+    if not resolved_user_id:
+        raise HTTPException(status_code=401, detail="Authenticated user context required")
+    if not resolved_tenant_id or resolved_tenant_id == "default":
+        raise HTTPException(status_code=403, detail="Explicit tenant scope required")
+    return resolved_user_id, resolved_tenant_id
+
+
+def _assert_tenant_boundary(http_request: Request, requested_user_id: str, requested_org_id: Optional[str]) -> None:
+    _resolve_principal_scope(http_request, requested_user_id, requested_org_id)
 
 
 def record_metrics(
@@ -333,46 +359,65 @@ async def memory_search(request: MemQuery, http_request: Request):
         raise HTTPException(
             status_code=403, detail=error_response.model_dump(mode="json")
         )
-    _assert_tenant_boundary(http_request, request.user_id, request.org_id)
+    resolved_user_id, resolved_tenant_id = _resolve_principal_scope(
+        http_request, request.user_id, request.org_id
+    )
 
     try:
-        # Apply tenant filtering
-        tenant_filters = apply_tenant_filtering(request.user_id, request.org_id)
-
-        # Get memory service
+        # Get canonical memory runtime
         runtime = await resolve_memory_runtime()
         if not runtime.available or runtime.service is None:
             raise _service_unavailable_error(correlation_id, str(http_request.url.path), runtime.reason)
-        tenant_id = tenant_filters.get("org_id") or tenant_filters["user_id"]
-        search_request = MemoryQueryRequest(
-            user_id=request.user_id,
-            org_id=request.org_id,
+
+        recall_response = await runtime.service.recall_context(
+            user_id=resolved_user_id,
+            tenant_id=resolved_tenant_id,
             query=request.query,
             top_k=request.top_k,
+            correlation_id=correlation_id,
         )
-        search_response = await runtime.service.query(
-            tenant_id, search_request, correlation_id
-        )
+        raw_results = recall_response.get("results") or []
         hits = []
-        for mem in search_response.hits:
-            redacted_text = PIIRedactor.redact_pii(mem.text)
+        for mem in raw_results:
+            raw_text = str(mem.get("content") or mem.get("result") or "")
+            redacted_text = PIIRedactor.redact_pii(raw_text)
+            mem_meta = mem.get("metadata") if isinstance(mem.get("metadata"), dict) else {}
+            ts_raw = mem.get("timestamp")
+            created_at = (
+                datetime.utcfromtimestamp(float(ts_raw))
+                if isinstance(ts_raw, (int, float))
+                else datetime.utcnow()
+            )
+            custom_meta = mem_meta.get("custom") if isinstance(mem_meta.get("custom"), dict) else {}
+            importance_raw = mem_meta.get("importance", 5)
+            try:
+                importance_val = max(1, min(10, int(round(float(importance_raw)))))
+            except (TypeError, ValueError):
+                importance_val = 5
             hits.append(
                 ContextHit(
-                    id=mem.id,
+                    id=str(mem.get("id") or ""),
                     text=redacted_text,
                     preview=redacted_text[:100],
-                    score=mem.score,
-                    tags=mem.tags or [],
-                    importance=mem.importance,
-                    decay_tier=mem.decay_tier,
-                    created_at=mem.created_at,
-                    user_id=request.user_id,
-                    org_id=request.org_id,
-                    meta={"source": "unified_search", "tenant_filtered": True},
+                    score=float(mem.get("similarity_score") or 0.0),
+                    tags=list(mem_meta.get("tags") or []),
+                    importance=importance_val,
+                    decay_tier=str(custom_meta.get("decay_tier") or "long"),
+                    created_at=created_at,
+                    user_id=resolved_user_id,
+                    org_id=resolved_tenant_id,
+                    meta={
+                        "source": recall_response.get("source", "neuro_recall"),
+                        "memory_type": mem.get("memory_type"),
+                        "tenant_filtered": True,
+                        "degraded": bool(recall_response.get("degraded", False)),
+                        "degradation_reason": recall_response.get("degradation_reason"),
+                    },
                 )
             )
 
         # Calculate timing
+        query_duration = (datetime.utcnow() - start_time).total_seconds()
         query_time_ms = query_duration * 1000
 
         # Record metrics
@@ -519,7 +564,9 @@ async def memory_commit(request: MemCommit, http_request: Request):
         raise HTTPException(
             status_code=403, detail=error_response.model_dump(mode="json")
         )
-    _assert_tenant_boundary(http_request, request.user_id, request.org_id)
+    resolved_user_id, resolved_tenant_id = _resolve_principal_scope(
+        http_request, request.user_id, request.org_id
+    )
 
     try:
         # Field validations
@@ -637,30 +684,25 @@ async def memory_commit(request: MemCommit, http_request: Request):
                 correlation_id=correlation_id,
             )
 
-        # Apply tenant filtering
-        tenant_filters = apply_tenant_filtering(request.user_id, request.org_id)
-
         runtime = await resolve_memory_runtime()
         if not runtime.available or runtime.service is None:
             raise _service_unavailable_error(correlation_id, str(http_request.url.path), runtime.reason)
-        tenant_id = tenant_filters.get("org_id") or tenant_filters["user_id"]
-        commit_request = MemoryCommitRequest(
-            user_id=request.user_id,
-            org_id=request.org_id,
+        commit_result = await runtime.service.commit_explicit_memory(
+            tenant_id=resolved_tenant_id,
+            user_id=resolved_user_id,
             text=request.text,
             tags=request.tags,
             importance=request.importance,
             decay=request.decay,
-            metadata={"source": "memory_commit_route", "tenant_filters": tenant_filters},
-        )
-        commit_response = await runtime.service.commit(
-            tenant_id=tenant_id,
-            request=commit_request,
+            source_type="chat_user",
+            metadata={"source": "memory_commit_route", "api_operation": "memory_commit"},
             correlation_id=correlation_id,
+            actor_id=resolved_user_id,
+            policy_context={"memory_write_authorized": True},
         )
-        success = commit_response.success
-        memory_id = commit_response.id if commit_response.success else ""
-        message = commit_response.message
+        success = bool(commit_result.get("success"))
+        memory_id = str(commit_result.get("id") or "") if success else ""
+        message = str(commit_result.get("message") or ("Memory committed successfully" if success else "Memory commit failed"))
 
         # Calculate timing
         commit_duration = (datetime.utcnow() - start_time).total_seconds()
@@ -685,6 +727,10 @@ async def memory_commit(request: MemCommit, http_request: Request):
 
     except HTTPException:
         raise
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
     except Exception as e:
         commit_duration = (datetime.utcnow() - start_time).total_seconds()
         record_metrics(
@@ -842,15 +888,17 @@ async def memory_update(
                     status_code=422, detail=error_response.model_dump(mode="json")
                 )
 
-        _assert_tenant_boundary(http_request, user_id, org_id)
-        if _memory_write_is_shadowed(user_id, org_id):
+        resolved_user_id, resolved_tenant_id = _resolve_principal_scope(
+            http_request, user_id, org_id
+        )
+        if _memory_write_is_shadowed(resolved_user_id, resolved_tenant_id):
             update_duration = (datetime.utcnow() - start_time).total_seconds()
             record_metrics(
                 "update",
                 "shadow",
                 update_duration,
-                user_id,
-                org_id or "",
+                resolved_user_id,
+                resolved_tenant_id,
                 "",
                 correlation_id,
             )
@@ -862,39 +910,29 @@ async def memory_update(
                 correlation_id=correlation_id,
             )
 
-        # Apply tenant filtering
-        tenant_filters = apply_tenant_filtering(user_id, org_id)
-
         runtime = await resolve_memory_runtime()
-        if runtime.available and runtime.service:
-            try:
-                tenant_id = tenant_filters.get("org_id") or tenant_filters["user_id"]
-                updates: Dict[str, Any] = {
-                    "updated_by": user_id or tenant_filters["user_id"],
-                    "metadata": dict(tenant_filters),
-                }
-                if request.text is not None:
-                    updates["content"] = request.text
-                if request.tags is not None:
-                    updates["tags"] = request.tags
-                if request.importance is not None:
-                    updates["importance"] = request.importance
-                if request.decay is not None:
-                    updates["metadata"]["decay_tier"] = request.decay
-
-                success = await runtime.service.update(
-                    tenant_id=tenant_id,
-                    memory_id=memory_id,
-                    updates=updates,
-                    correlation_id=correlation_id,
-                )
-                message = f"Memory {memory_id} updated successfully" if success else "Memory update failed"
-            except Exception as e:
-                logger.warning(f"Memory update failed: {e}")
-                success = False
-                message = f"Memory update failed: {str(e)}"
-        else:
+        if not runtime.available or runtime.service is None:
             raise _service_unavailable_error(correlation_id, str(http_request.url.path), runtime.reason)
+
+        update_result = await runtime.service.update_memory(
+            memory_id,
+            tenant_id=resolved_tenant_id,
+            user_id=resolved_user_id,
+            text=request.text,
+            tags=request.tags,
+            importance=request.importance,
+            decay=request.decay,
+            correlation_id=correlation_id,
+            actor_id=resolved_user_id,
+            policy_context={
+                "memory_write_authorized": True,
+                "memory_delete_authorized": True,
+            },
+        )
+        if not update_result.get("found"):
+            raise HTTPException(status_code=404, detail="Memory not found in authorized scope")
+        success = bool(update_result.get("success"))
+        message = str(update_result.get("message") or (f"Memory {memory_id} updated successfully" if success else "Memory update failed"))
 
         # Calculate timing
         update_duration = (datetime.utcnow() - start_time).total_seconds()
@@ -916,6 +954,10 @@ async def memory_update(
 
     except HTTPException:
         raise
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
     except Exception as e:
         update_duration = (datetime.utcnow() - start_time).total_seconds()
         record_metrics(
@@ -969,17 +1011,27 @@ async def memory_delete(
         raise HTTPException(
             status_code=403, detail=error_response.model_dump(mode="json")
         )
-    _assert_tenant_boundary(http_request, user_id, org_id)
+    resolved_user_id, resolved_tenant_id = _resolve_principal_scope(
+        http_request, user_id, org_id
+    )
 
     try:
-        # Apply tenant filtering
-        tenant_filters = apply_tenant_filtering(user_id, org_id)
-
         runtime = await resolve_memory_runtime()
         if not runtime.available or runtime.service is None:
             raise _service_unavailable_error(correlation_id, str(http_request.url.path), runtime.reason)
-        tenant_id = tenant_filters.get("org_id") or tenant_filters["user_id"]
-        success = await runtime.service.base_manager.delete_memory(tenant_id, memory_id)
+        delete_result = await runtime.service.delete_memory(
+            memory_id,
+            tenant_id=resolved_tenant_id,
+            user_id=resolved_user_id,
+            hard_delete=hard_delete,
+            reason="api_user_delete",
+            correlation_id=correlation_id,
+            actor_id=resolved_user_id,
+            policy_context={"memory_delete_authorized": True},
+        )
+        if not delete_result.get("found"):
+            raise HTTPException(status_code=404, detail="Memory not found in authorized scope")
+        success = bool(delete_result.get("success"))
         delete_type = "hard" if hard_delete else "soft"
         message = f"Memory {memory_id} {delete_type} deleted successfully" if success else "Memory deletion failed"
 
@@ -1003,6 +1055,10 @@ async def memory_delete(
 
     except HTTPException:
         raise
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
     except Exception as e:
         delete_duration = (datetime.utcnow() - start_time).total_seconds()
         record_metrics(
@@ -1029,15 +1085,27 @@ async def memory_delete(
 
 @router.get("/health")
 async def health_check():
-    """Health check for memory service with dependency status"""
+    """Health check for canonical memory runtime with live infrastructure readiness."""
+    runtime = await resolve_memory_runtime()
+    ready = False
+    readiness: Dict[str, Any] = {"ready": False, "reason": runtime.reason}
+    if runtime.available and runtime.service is not None:
+        probe = getattr(runtime.service, "operational_readiness", None)
+        if callable(probe):
+            readiness = await probe()
+            ready = bool(readiness.get("ready"))
+        else:
+            ready = True
+            readiness = {"ready": True, "scope": "service_available"}
     return {
-        "status": "healthy",
+        "status": "healthy" if ready else "degraded",
         "service": "memory",
         "dependencies": {
-            "memory_service": True,
+            "memory_service": ready,
             "rbac": RBAC_AVAILABLE,
             "metrics": METRICS_AVAILABLE,
         },
+        "readiness": readiness,
         "timestamp": datetime.utcnow().isoformat(),
     }
 

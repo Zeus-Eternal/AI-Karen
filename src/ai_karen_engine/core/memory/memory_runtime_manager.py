@@ -472,6 +472,306 @@ class MemoryRuntimeManager:
     async def inspect_memory_state(self, **kwargs: Any) -> dict[str, Any]:
         return await self._control_service.inspect_memory_state(**kwargs)
 
+    @staticmethod
+    def _validate_explicit_scope(tenant_id: str | None, user_id: str | None) -> tuple[str, str]:
+        resolved_tenant = str(tenant_id or "").strip()
+        resolved_user = str(user_id or "").strip()
+        if not resolved_tenant or resolved_tenant == "default":
+            raise RecallScopeError("explicit non-default tenant_id is required for memory operation")
+        if not resolved_user:
+            raise RecallScopeError("user_id is required for memory operation")
+        return resolved_tenant, resolved_user
+
+    def _vault_for_tenant(self, tenant_id: str) -> Any:
+        factory = getattr(self._formation_service, "_vault_factory", None)
+        if not callable(factory):
+            raise RuntimeError("canonical NeuroVault factory unavailable")
+        return factory(tenant_id)
+
+    async def _invalidate_stm_scope(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str,
+        session_id: str | None = None,
+    ) -> None:
+        if self._stm is None:
+            return
+        clear_fn = getattr(self._stm, "clear_session", None)
+        if callable(clear_fn) and session_id:
+            try:
+                await clear_fn(tenant_id=tenant_id, user_id=user_id, session_id=session_id)
+            except Exception:
+                logger.debug("stm_session_invalidation_skipped", exc_info=True)
+
+    async def commit_explicit_memory(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str,
+        text: str,
+        tags: Sequence[str] | None = None,
+        importance: int = 5,
+        decay: str = "short",
+        source_type: str = "chat_user",
+        source_ref: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        request_id: str | None = None,
+        correlation_id: str | None = None,
+        actor_id: str | None = None,
+        session_id: str | None = None,
+        conversation_id: str | None = None,
+        policy_context: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Governed explicit memory commit routed through NeuroVault."""
+        import uuid as _uuid
+        from ai_karen_engine.core.memory.protocols import VaultContext
+        from ai_karen_engine.core.memory.types import (
+            MemoryEntry,
+            MemoryMetadata,
+            MemoryNamespace,
+            MemoryType,
+        )
+
+        resolved_tenant, resolved_user = self._validate_explicit_scope(tenant_id, user_id)
+        cleaned = str(text or "").strip()
+        if not cleaned:
+            raise ValueError("memory text must not be empty")
+
+        shadow_mode = self.flags.is_enabled(
+            "memory_shadow_mode_enabled", resolved_tenant, resolved_user
+        )
+        learning_enabled = self.flags.is_enabled(
+            "memory_learning_enabled", resolved_tenant, resolved_user
+        )
+        if shadow_mode or not learning_enabled:
+            return {
+                "id": "",
+                "success": True,
+                "persisted": False,
+                "shadowed": True,
+                "message": "Memory learning is in shadow mode; no durable write was performed",
+                "write_authority": "disabled_or_shadow",
+            }
+
+        req_id = str(request_id or _uuid.uuid4())
+        corr_id = str(correlation_id or req_id)
+        effective_policy = dict(policy_context or {})
+        effective_policy.setdefault("memory_write_authorized", True)
+
+        custom_meta = dict(metadata or {})
+        custom_meta.setdefault("source_type", source_type)
+        custom_meta.setdefault("source_ref", source_ref or conversation_id or session_id or req_id)
+        custom_meta["decay_tier"] = str(decay or "short")
+        custom_meta.setdefault("consent_scope", "memory.write")
+        custom_meta.setdefault("scope", "user")
+
+        entry = MemoryEntry(
+            id=str(_uuid.uuid4()),
+            content=cleaned,
+            memory_type=MemoryType.SEMANTIC,
+            namespace=MemoryNamespace.LONG_TERM,
+            importance=float(importance),
+            confidence=0.95,
+            metadata=MemoryMetadata(
+                user_id=resolved_user,
+                tenant_id=resolved_tenant,
+                session_id=session_id,
+                conversation_id=conversation_id,
+                source=source_type,
+                tags=list(tags or []),
+                custom=custom_meta,
+            ),
+        )
+        vault_ctx = VaultContext(
+            tenant_id=resolved_tenant,
+            user_id=resolved_user,
+            request_id=req_id,
+            correlation_id=corr_id,
+            actor_id=str(actor_id or resolved_user),
+            session_id=session_id,
+            conversation_id=conversation_id,
+            policy_context=effective_policy,
+        )
+        vault = self._vault_for_tenant(resolved_tenant)
+        receipt = await vault.persist(entry, context=vault_ctx)
+        memory_metrics.increment("ledger_writes", 1 if receipt.persisted else 0)
+        return {
+            "id": receipt.memory_id,
+            "event_id": receipt.metadata.get("event_id"),
+            "success": bool(receipt.persisted),
+            "persisted": bool(receipt.persisted),
+            "deduplicated": bool(receipt.metadata.get("deduplicated", False)),
+            "version": receipt.version,
+            "message": (
+                "Memory already persisted (deduplicated)"
+                if receipt.metadata.get("deduplicated")
+                else "Memory committed successfully"
+            ),
+            "write_authority": "neurovault",
+        }
+
+    async def update_memory(
+        self,
+        memory_id: str,
+        *,
+        tenant_id: str,
+        user_id: str,
+        text: str | None = None,
+        tags: Sequence[str] | None = None,
+        importance: int | None = None,
+        decay: str | None = None,
+        correlation_id: str | None = None,
+        request_id: str | None = None,
+        actor_id: str | None = None,
+        session_id: str | None = None,
+        policy_context: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Governed memory update: tombstone superseded record, persist new version."""
+        import uuid as _uuid
+        from ai_karen_engine.core.memory.protocols import VaultContext
+        from ai_karen_engine.core.memory.types import (
+            MemoryEntry,
+            MemoryMetadata,
+            MemoryNamespace,
+            MemoryType,
+        )
+
+        resolved_tenant, resolved_user = self._validate_explicit_scope(tenant_id, user_id)
+        req_id = str(request_id or _uuid.uuid4())
+        corr_id = str(correlation_id or req_id)
+        effective_policy = dict(policy_context or {})
+        effective_policy.setdefault("memory_write_authorized", True)
+        effective_policy.setdefault("memory_delete_authorized", True)
+
+        vault_ctx = VaultContext(
+            tenant_id=resolved_tenant,
+            user_id=resolved_user,
+            request_id=req_id,
+            correlation_id=corr_id,
+            actor_id=str(actor_id or resolved_user),
+            session_id=session_id,
+            policy_context=effective_policy,
+        )
+        vault = self._vault_for_tenant(resolved_tenant)
+        tombstone_receipt = await vault.tombstone(
+            memory_id,
+            reason="superseded_by_user_update",
+            context=vault_ctx,
+        )
+        if not tombstone_receipt.persisted:
+            return {
+                "success": False,
+                "found": False,
+                "memory_id": memory_id,
+                "message": "Memory not found in authorized scope",
+            }
+
+        prior_content = tombstone_receipt.metadata.get("prior_content")
+        new_content = str(text).strip() if text is not None else str(prior_content or "").strip()
+        if not new_content:
+            return {
+                "success": False,
+                "found": True,
+                "memory_id": memory_id,
+                "message": "Updated memory content is required",
+            }
+
+        custom_meta: dict[str, Any] = {
+            "source_type": "chat_user",
+            "api_operation": "memory_update",
+            "source_ref": memory_id,
+            "consent_scope": "memory.write",
+            "scope": "user",
+            "supersedes": memory_id,
+        }
+        if decay is not None:
+            custom_meta["decay_tier"] = str(decay)
+
+        entry = MemoryEntry(
+            id=str(_uuid.uuid4()),
+            parent_id=memory_id,
+            content=new_content,
+            memory_type=MemoryType.SEMANTIC,
+            namespace=MemoryNamespace.LONG_TERM,
+            importance=float(importance if importance is not None else 5),
+            confidence=0.95,
+            metadata=MemoryMetadata(
+                user_id=resolved_user,
+                tenant_id=resolved_tenant,
+                session_id=session_id,
+                source="chat_user",
+                tags=list(tags or []),
+                custom=custom_meta,
+            ),
+        )
+        persist_receipt = await vault.persist(entry, context=vault_ctx)
+        await self._invalidate_stm_scope(
+            tenant_id=resolved_tenant, user_id=resolved_user, session_id=session_id,
+        )
+        return {
+            "success": bool(persist_receipt.persisted),
+            "found": True,
+            "memory_id": persist_receipt.memory_id,
+            "superseded_memory_id": memory_id,
+            "event_id": persist_receipt.metadata.get("event_id"),
+            "message": f"Memory {memory_id} updated successfully",
+            "write_authority": "neurovault",
+        }
+
+    async def delete_memory(
+        self,
+        memory_id: str,
+        *,
+        tenant_id: str,
+        user_id: str,
+        hard_delete: bool = False,
+        reason: str = "user_requested_delete",
+        correlation_id: str | None = None,
+        request_id: str | None = None,
+        actor_id: str | None = None,
+        session_id: str | None = None,
+        policy_context: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Governed memory tombstone (soft delete) or hard delete via NeuroVault."""
+        import uuid as _uuid
+        from ai_karen_engine.core.memory.protocols import VaultContext
+
+        resolved_tenant, resolved_user = self._validate_explicit_scope(tenant_id, user_id)
+        req_id = str(request_id or _uuid.uuid4())
+        corr_id = str(correlation_id or req_id)
+        effective_policy = dict(policy_context or {})
+        effective_policy.setdefault("memory_delete_authorized", True)
+
+        vault_ctx = VaultContext(
+            tenant_id=resolved_tenant,
+            user_id=resolved_user,
+            request_id=req_id,
+            correlation_id=corr_id,
+            actor_id=str(actor_id or resolved_user),
+            session_id=session_id,
+            policy_context=effective_policy,
+        )
+        vault = self._vault_for_tenant(resolved_tenant)
+        if hard_delete:
+            receipt = await vault.delete(memory_id, reason=reason, context=vault_ctx)
+        else:
+            receipt = await vault.tombstone(memory_id, reason=reason, context=vault_ctx)
+
+        if receipt.persisted:
+            await self._invalidate_stm_scope(
+                tenant_id=resolved_tenant, user_id=resolved_user, session_id=session_id,
+            )
+        return {
+            "success": bool(receipt.persisted),
+            "found": bool(receipt.persisted),
+            "tombstoned": bool(receipt.tombstoned),
+            "hard_deleted": bool(hard_delete and receipt.persisted),
+            "memory_id": memory_id,
+            "event_id": receipt.metadata.get("event_id"),
+            "write_authority": "neurovault",
+        }
+
     async def list_consent_scopes(self, **kwargs: Any) -> dict[str, Any]:
         return await self._control_service.list_consent_scopes(**kwargs)
 
