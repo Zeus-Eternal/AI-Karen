@@ -146,6 +146,7 @@ class OpenAICompatibleEngine(BaseExpressionEngine):
                     execution = await execute_provider_endpoint(
                         endpoint, messages=task.messages, model=effective_model,
                         max_tokens=task.max_tokens, temperature=task.temperature,
+                        timeout_ms=task.timeout_ms,
                         local_only=task.local_only,
                         response_schema=task.response_schema, governed_task=task,
                     )
@@ -165,6 +166,7 @@ class OpenAICompatibleEngine(BaseExpressionEngine):
                             execution = await execute_provider_endpoint(
                                 endpoint, messages=task.messages, model=effective_model,
                                 max_tokens=task.max_tokens, temperature=task.temperature,
+                                timeout_ms=task.timeout_ms,
                                 **({"local_only": True} if task.local_only else {}),
                             )
                         await task.require_remaining_execution_ms()
@@ -188,6 +190,7 @@ class OpenAICompatibleEngine(BaseExpressionEngine):
                     model=model,
                     max_tokens=task.max_tokens,
                     temperature=task.temperature,
+                    timeout_ms=task.timeout_ms,
                     **({"local_only": True} if task.local_only else {}),
                     **({"response_schema": task.response_schema} if task.response_schema is not None else {}),
                 )

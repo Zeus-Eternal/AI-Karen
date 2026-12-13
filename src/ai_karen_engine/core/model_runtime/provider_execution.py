@@ -718,13 +718,19 @@ async def _post_chat_completions(
     *,
     personal_key: str | None = None,
     observation: _HttpExecutionObservation | None = None,
+    timeout_ms: int | None = None,
 ) -> dict[str, Any]:
     """Bounded asynchronous JSON transport for text and structured-tool models."""
     import httpx
 
     _require_safe_provider_destination(base_url)
     headers = _provider_headers(endpoint, personal_key, accept="application/json")
-    total_seconds = endpoint.timeout_seconds
+    if timeout_ms is not None:
+        if type(timeout_ms) is not int or timeout_ms <= 0:
+            raise ProviderExecutionError("provider_invalid_timeout_budget")
+        total_seconds = min(timeout_ms / 1000.0, float(endpoint.timeout_seconds))
+    else:
+        total_seconds = float(endpoint.timeout_seconds)
     raw = bytearray()
     started = time.perf_counter()
     wire_started: float | None = None
@@ -831,6 +837,7 @@ async def _request_structured_chat(
     temperature: float,
     personal_key: str | None = None,
     observation: _HttpExecutionObservation | None = None,
+    timeout_ms: int | None = None,
 ) -> StructuredChatResult:
     """Emit only explicitly registered tools, never model-side fake calls."""
     if endpoint.protocol is not EndpointProtocol.OPENAI_COMPATIBLE:
@@ -851,7 +858,12 @@ async def _request_structured_chat(
         "temperature": temperature,
     }
     body = await _post_chat_completions(
-        endpoint, base_url, payload, personal_key=personal_key, observation=observation,
+        endpoint,
+        base_url,
+        payload,
+        personal_key=personal_key,
+        observation=observation,
+        timeout_ms=timeout_ms,
     )
     choices = body.get("choices")
     if not isinstance(choices, list) or not choices:
@@ -930,6 +942,7 @@ async def execute_structured_provider_endpoint(
     max_tokens: int,
     temperature: float,
     personal_model_grant: PersonalModelTransportGrant | None = None,
+    timeout_ms: int | None = None,
 ) -> StructuredChatResult:
     """Canonical provider transport used by governed LangChain adapters."""
     personal_key = (
@@ -948,6 +961,7 @@ async def execute_structured_provider_endpoint(
             temperature=temperature,
             personal_key=personal_key,
             observation=observation,
+            timeout_ms=timeout_ms,
         )
 
 
@@ -962,6 +976,7 @@ async def _request_text_chat(
     local_only: bool = False,
     observation: _HttpExecutionObservation | None = None,
     response_schema: dict[str, Any] | None = None,
+    timeout_ms: int | None = None,
 ) -> ProviderExecutionResult:
     base_url = _resolve_base_url(endpoint)
     if local_only and _resolved_destination_requires_external_permission(endpoint, base_url):
@@ -990,7 +1005,12 @@ async def _request_text_chat(
         }
 
     body = await _post_chat_completions(
-        endpoint, base_url, payload, personal_key=personal_key, observation=observation,
+        endpoint,
+        base_url,
+        payload,
+        personal_key=personal_key,
+        observation=observation,
+        timeout_ms=timeout_ms,
     )
 
     # Non-streaming chat must prove the same model and assistant-content
@@ -1074,6 +1094,7 @@ async def execute_provider_endpoint(
     local_only: bool = False,
     response_schema: dict[str, Any] | None = None,
     governed_task: ExpressionTask | None = None,
+    timeout_ms: int | None = None,
 ) -> ProviderExecutionResult:
     """Execute a canonical endpoint without importing extension implementations.
 
@@ -1167,6 +1188,7 @@ async def execute_provider_endpoint(
                 temperature=temperature,
                 personal_key=personal_key,
                 observation=observation,
+                timeout_ms=timeout_ms,
                 **({"local_only": True} if local_only else {}),
                 **({"response_schema": response_schema} if response_schema is not None else {}),
             )
