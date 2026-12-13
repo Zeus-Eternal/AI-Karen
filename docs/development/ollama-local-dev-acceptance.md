@@ -296,6 +296,33 @@ python -m scripts.ci.compare_native_transfer_evidence LEFT.zip LEFT_SHA256 RIGHT
 
 Nonreference dispatch, actual terms review and hardware capacity remain outstanding. Production HOLD.
 
+### KPERF / KIQ — Local AI Diagnostic Laboratory & Hybrid Reasoning Hardening
+
+Implemented dual-environment admission in `scripts/ci/ollama_live_cancellation_probe.py` and local laboratory adapter `scripts/ci/ollama_local_diagnostic.sh` without modifying `scripts/ci/ollama_native_scheduling_comparison.sh`, `.github/workflows/ollama-settings-live-e2e.yml`, production deadlines (`30 s`), or output caps (`512` tokens). Hosted CI (`github_hosted_ci`) and local laboratory (`local_laboratory_not_ci_acceptance`) are mutually exclusive: local opt-in (`KAREN_LOCAL_OLLAMA_DIAGNOSTIC=enabled`) fails closed inside `GITHUB_ACTIONS=true` or `CI=true`, refuses default port `11434` by default, supports detached worktree execution (`KAREN_LOCAL_ISOLATED_WORKTREE=true`), classifies hardware (`hosted_reference`, `local_virtualized`, `local_accelerated`, `local_cpu`) without fabricating GPU acceleration, and preserves evidence on failure or cancellation.
+
+Verified reproducible local commands (executed on macOS `Darwin x86_64`, Intel Core i9-8950HK, 12 vCPUs, 16 GB RAM, `local_cpu`, native `ollama 0.12.3` on isolated loopback port `11435`, host Ollama on `11434` untouched):
+
+```bash
+# Full 12-case compact calibration baseline (local laboratory only, non-CI):
+KAREN_LOCAL_OLLAMA_DIAGNOSTIC=enabled \
+KAREN_LOCAL_OLLAMA_BACKEND=native \
+KAREN_LOCAL_OLLAMA_PORT=11435 \
+KAREN_LOCAL_OLLAMA_MODELS_DIR="$HOME/.ollama/models" \
+OLLAMA_CI_MODEL="qwen2.5-coder:1.5b" \
+bash scripts/ci/ollama_local_diagnostic.sh semantic-compact-12
+
+# Compact formalization + deterministic BeliefEngine replay (4 calibration cases or 11 transfer cases):
+KAREN_LOCAL_OLLAMA_DIAGNOSTIC=enabled \
+KAREN_LOCAL_OLLAMA_BACKEND=native \
+KAREN_LOCAL_OLLAMA_PORT=11435 \
+KAREN_LOCAL_OLLAMA_MODELS_DIR="$HOME/.ollama/models" \
+OLLAMA_CI_MODEL="qwen2.5-coder:1.5b" \
+bash scripts/ci/ollama_local_diagnostic.sh semantic-formalization-compact
+```
+
+Use `KAREN_LOCAL_OLLAMA_BACKEND=docker` (default) for digest-pinned Linux container parity and `OLLAMA_CI_MODEL=qwen3:4b-instruct` (default) for hosted-reference model matching. Local laboratory evidence is explicitly non-admissible for governed runtime acceptance (`ci_acceptance_eligible: false`, `governed_execution_proven: false`, `production_qualification: false`). Production HOLD.
+
+
 ### KMODEL-EVAL-02D: complete observed performance projection
 
 Head 124fab270705ec3e00eb09d4caf8da6265b3ef9a: 14/15 workflows terminal; job 148083103518 passed 46 regression tests in 12.583s, authenticated ordinary chat passed (646 reported prompt tokens, 23.205s HTTP), then direct_support exceeded 30s (30021.01ms). Artifact 16253752666 SHA-256 509d5044ddf8cc90afbacb582b4a9e63bf7f2bd235bf3bf00009632969607412 independently verified locally, checkout eb85c2800cbca23570f67f6cd3448d97ecf6760e. Rechecked four typed V2 ZIP digests (16251081057, 16251843358, 16252590975, 16253752666); identical workload and reviewed inventory, timely 11/3/10/10, valid 4/1/3/3, qualified zero in all four repeated 11-case cohorts. Latest median observed wall 23194.939ms including one deadline-censored row; median first content 10771.995ms (11 observations), prompt tokens 434.5 and generated tokens 128 (10 observed terminal counts). Add bounded numeric performance projections to existing comparator, preserving missing values and separate observed/timely sample denominators; no raw archive metadata passthrough for unknown keys. Isolated local execution of the new numeric helper on the four checksum-matched archives (44 markers matched corresponding latency observations) and six invalid-value checks passed. Full archive reader integration and fresh repository suite NOT_RUN locally; CI required. Do not pool repeated cases as independent, treat censored wall time as uncensored completion latency, or authorize promotion. No inference or production policy changes. Nonreference execution not yet authorized/reviewed or dispatched. Production HOLD.

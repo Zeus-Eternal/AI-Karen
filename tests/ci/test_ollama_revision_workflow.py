@@ -1780,5 +1780,21 @@ if sys.argv[1:2] == ["serve"]:
             self.assertEqual(native_exp["loopback_port"], 18436)
             self.assertEqual(native_exp["ollama_version"], "ollama version is 0.12.3-fixture")
             self.assertFalse(native_exp["ci_hosted_provenance"])
+            self.assertIn(native_exp["hardware_classification"], {"local_cpu", "local_accelerated", "local_virtualized"})
+            self.assertTrue(native_exp["comparable_reference_budget"])
+            self.assertEqual(native_exp["evidence_schema_version"], "karen.ollama_local_diagnostic.v1")
+
+            # Verify full 12-case local calibration mode runs all 12 inventory cases cleanly.
+            full12_out = root / "out-full12"
+            full12_env = {**native_env, "KAREN_LOCAL_DIAG_OUT": str(full12_out)}
+            full12_res = subprocess.run(["bash", str(script), "semantic-compact-12"], cwd=ROOT,
+                                        env=full12_env, text=True, capture_output=True, timeout=30)
+            self.assertEqual(full12_res.returncode, 0, full12_res.stderr)
+            full12_exp = json.loads((full12_out / "semantic-compact-12" / "experiment.json").read_text())
+            self.assertEqual(len(full12_exp["semantic_case_order"]), 12)
+            full12_sum = json.loads((full12_out / "semantic-compact-12" / "summary.json").read_text())
+            self.assertEqual(full12_sum["total_trials"], 12)
+            self.assertEqual(full12_sum["completed_trials"], 12)
+
 
 

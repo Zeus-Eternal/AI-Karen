@@ -630,6 +630,39 @@ async def test_local_laboratory_diagnostic_admission_and_ci_mutual_exclusion(mon
         structured_cost_mode="compact", semantic_case_id="quantity_support",
     )
     assert ci_report["execution_environment"] == "github_hosted_ci"
+    assert ci_report["hardware_classification"] == "hosted_reference"
     assert ci_report["ci_hosted_provenance"] is True
     assert ci_report["ci_acceptance_eligible"] is False
+    assert ci_report["comparable_reference_budget"] is True
+
+    # Hosted CI cannot select non-subset calibration cases like direct_support in compact mode.
+    with pytest.raises(ValueError, match="native_semantic_case_not_selected"):
+        await probe.diagnose_latency(
+            base_url="http://127.0.0.1:11434/v1", model="fixture:latest",
+            timeout_seconds=30, report_path=tmp_path / "ci-full12-block.json", expected_manifest=manifest,
+            structured_cost_mode="compact", semantic_case_id="direct_support",
+        )
+
+    # Local laboratory mode can evaluate the complete 12-case calibration inventory.
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.delenv("RUNNER_ENVIRONMENT", raising=False)
+    monkeypatch.delenv("KAREN_CI_OLLAMA_SCHEDULING_PROOF", raising=False)
+    monkeypatch.delenv("KAREN_CI_OLLAMA_LATENCY_PROOF", raising=False)
+    monkeypatch.setenv("KAREN_LOCAL_OLLAMA_DIAGNOSTIC", "enabled")
+    monkeypatch.setenv("KAREN_LOCAL_OLLAMA_BACKEND", "docker")
+    local_12 = await probe.diagnose_latency(
+        base_url="http://127.0.0.1:11435/v1", model="fixture:latest",
+        timeout_seconds=30, report_path=tmp_path / "local-full12.json", expected_manifest=manifest,
+        structured_cost_mode="compact", semantic_case_id="direct_support",
+    )
+    assert local_12["semantic_case_id"] == "direct_support"
+    assert local_12["semantic_expected_label"] == "supported"
+    assert local_12["revision_consistent"] is True
+    assert local_12["structured_resident"]["status"] == "observed"
+    assert local_12["structured_resident"]["observed_label"] == "supported"
+    assert local_12["structured_resident"]["synthetic_expected_label_matched"] is True
+    assert local_12["execution_environment"] == "local_laboratory_not_ci_acceptance"
+    assert local_12["hardware_classification"] in {"local_cpu", "local_virtualized", "local_accelerated"}
+    assert local_12["comparable_reference_budget"] is True
+
 

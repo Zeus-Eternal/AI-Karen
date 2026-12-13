@@ -22,7 +22,7 @@ if [[ "${KAREN_LOCAL_OLLAMA_DIAGNOSTIC:-}" != enabled ]]; then
 fi
 
 mode="${1:-semantic-compact}"
-if [[ "$#" -gt 1 ]] || ! [[ "$mode" =~ ^(scheduling|structured-cost|combined|envelope-cost|semantic-compact|semantic-formalization|semantic-formalization-compact|semantic-transfer-compact|semantic-transfer-typed)$ ]]; then
+if [[ "$#" -gt 1 ]] || ! [[ "$mode" =~ ^(scheduling|structured-cost|combined|envelope-cost|semantic-compact|semantic-compact-12|semantic-formalization|semantic-formalization-compact|semantic-transfer-compact|semantic-transfer-typed)$ ]]; then
   echo "unsupported local diagnostic mode: $mode" >&2
   exit 1
 fi
@@ -85,7 +85,13 @@ import socket
 import sys
 
 port = int(sys.argv[1])
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe_sock:
+    probe_sock.settimeout(0.5)
+    if probe_sock.connect_ex(("127.0.0.1", port)) == 0:
+        print(f"local diagnostic loopback port 127.0.0.1:{port} is already accepting connections", file=sys.stderr)
+        sys.exit(1)
 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
         sock.bind(("127.0.0.1", port))
     except OSError as exc:
@@ -93,18 +99,34 @@ with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sys.exit(1)
 PY
 
-checkout_sha="$(git rev-parse HEAD)"
-[[ "$checkout_sha" =~ ^[0-9a-f]{40}$ ]]
-git_dirty="false"
-if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
-  git_dirty="true"
+repo_root="$(git rev-parse --show-toplevel)"
+isolated_worktree="${KAREN_LOCAL_ISOLATED_WORKTREE:-false}"
+target_rev="${KAREN_LOCAL_GIT_REV:-HEAD}"
+worktree_dir=""
+worktree_created=false
+exec_root="$repo_root"
+
+if [[ "$isolated_worktree" == true ]]; then
+  checkout_sha="$(git rev-parse "${target_rev}^{commit}")"
+  [[ "$checkout_sha" =~ ^[0-9a-f]{40}$ ]]
+  git_dirty="false"
+else
+  checkout_sha="$(git rev-parse HEAD)"
+  [[ "$checkout_sha" =~ ^[0-9a-f]{40}$ ]]
+  git_dirty="false"
+  if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
+    git_dirty="true"
+  fi
 fi
 
 run_tag="${KAREN_LOCAL_DIAG_RUN_TAG:-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
 out_root="${KAREN_LOCAL_DIAG_OUT:-build/ollama-local-diagnostic/$run_tag}"
+if [[ "$out_root" != /* ]]; then
+  out_root="$repo_root/$out_root"
+fi
 disposable_volume="${KAREN_LOCAL_OLLAMA_DISPOSABLE_VOLUME:-false}"
 
-export PYTHONPATH="src:."
+export PYTHONPATH="$exec_root/src:$exec_root"
 trial_id=""
 trial_pid=""
 volume=""
@@ -131,11 +153,25 @@ cleanup() {
   if [[ "$disposable_volume" == true && "$models_dir_created" == true && -n "$models_dir" ]]; then
     rm -rf "$models_dir" || status=1
   fi
+  if [[ "$worktree_created" == true && -n "$worktree_dir" ]]; then
+    git -C "$repo_root" worktree remove --force "$worktree_dir" >/dev/null 2>&1 || rm -rf "$worktree_dir" || true
+  fi
+  if [[ "$status" -ne 0 && -d "$out_root" ]]; then
+    printf '{"status":"failed_or_cancelled","exit_code":%d,"evidence_preserved":true}\n' "$status" > "$out_root/termination.json" 2>/dev/null || true
+  fi
   exit "$status"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+if [[ "$isolated_worktree" == true ]]; then
+  worktree_dir="$(mktemp -d "${TMPDIR:-/tmp}/karen-local-diag-wt.XXXXXX")"
+  git -C "$repo_root" worktree add --detach "$worktree_dir" "$checkout_sha" >/dev/null
+  worktree_created=true
+  exec_root="$worktree_dir"
+  export PYTHONPATH="$exec_root/src:$exec_root"
+fi
 
 if [[ "$backend" == docker ]]; then
   if [[ "$disposable_volume" == true ]]; then
@@ -329,7 +365,7 @@ run_phase() {
   mkdir -p "$out"
   echo "Local laboratory native diagnostic phase: $phase_mode (backend=$backend, port=127.0.0.1:$port, out=$out)"
 
-  "$python_bin" - "$out/experiment.json" "$image_id" "$phase_mode" "$checkout_sha" "$git_dirty" "$port" "$volume_scope" "$daemon_backend_label" "$daemon_version" <<'PY'
+  "$python_bin" - "$out/experiment.json" "$image_id" "$phase_mode" "$checkout_sha" "$git_dirty" "$port" "$volume_scope" "$daemon_backend_label" "$daemon_version" "$backend" "$isolated_worktree" <<'PY'
 import hashlib
 import json
 import os
@@ -338,7 +374,7 @@ import platform
 import sys
 from scripts.ci import ollama_live_cancellation_probe as probe
 
-out_path, image_id, mode, checkout_sha, git_dirty, port, volume_scope, daemon_backend_label, daemon_version = sys.argv[1:]
+out_path, image_id, mode, checkout_sha, git_dirty, port, volume_scope, daemon_backend_label, daemon_version, backend, isolated_worktree = sys.argv[1:]
 messages, schema = probe._structured_latency_request()
 workloads = {
     "small": probe._LATENCY_PROMPT,
@@ -351,22 +387,29 @@ workloads = {
 if mode == "envelope-cost":
     compact_messages, compact_schema = probe._compact_latency_request()
     workloads["compact_projection"] = {"messages": compact_messages, "schema": compact_schema}
-if mode in {"semantic-compact", "semantic-formalization", "semantic-formalization-compact", "semantic-transfer-compact", "semantic-transfer-typed"}:
+if mode in {"semantic-compact", "semantic-compact-12", "semantic-formalization", "semantic-formalization-compact", "semantic-transfer-compact", "semantic-transfer-typed"}:
     from scripts.ci.premise_calibration_inventory import (
-        NATIVE_COMPACT_CALIBRATION_CASE_IDS, semantic_calibration_inventory_sha256,
+        NATIVE_COMPACT_CALIBRATION_CASE_IDS,
+        SEMANTIC_CALIBRATION_CASES,
+        semantic_calibration_inventory_sha256,
     )
     from scripts.ci.reviewed_formalization import reviewed_native_transfer_case_ids
     case_ids = (reviewed_native_transfer_case_ids() if mode in {"semantic-transfer-compact", "semantic-transfer-typed"}
+                else tuple(case[0] for case in SEMANTIC_CALIBRATION_CASES) if mode == "semantic-compact-12"
                 else NATIVE_COMPACT_CALIBRATION_CASE_IDS)
-    builder = (probe._native_typed_formalization_request if mode == "semantic-transfer-typed"
-               else probe._native_compact_formalization_request if mode in {"semantic-formalization-compact", "semantic-transfer-compact"}
-               else probe._native_formalization_calibration_request if mode == "semantic-formalization"
-               else probe._native_compact_calibration_request)
+    def build_case(cid):
+        if mode == "semantic-transfer-typed":
+            return probe._native_typed_formalization_request(cid)
+        if mode in {"semantic-formalization-compact", "semantic-transfer-compact"}:
+            return probe._native_compact_formalization_request(cid)
+        if mode == "semantic-formalization":
+            return probe._native_formalization_calibration_request(cid)
+        return probe._native_compact_calibration_request(cid, allow_full_inventory=(mode == "semantic-compact-12"))
     workloads = {
         "cases": [
             {"case_id": case_id, "messages": fixture[1], "schema": fixture[2], "expected_label": fixture[3]}
             for case_id in case_ids
-            for fixture in [builder(case_id)]
+            for fixture in [build_case(case_id)]
         ],
         "semantic_inventory_sha256": semantic_calibration_inventory_sha256(),
         "deadline_seconds": probe._LATENCY_SECONDS,
@@ -380,28 +423,38 @@ if mode in {"semantic-compact", "semantic-formalization", "semantic-formalizatio
     if mode in {"semantic-formalization-compact", "semantic-transfer-compact"}:
         workloads["compact_formalization_prompt_version"] = probe._COMPACT_FORMALIZATION_PROMPT_VERSION
 
+hardware_classification, gpu_detection = probe._classify_execution_hardware(
+    execution_environment="local_laboratory_not_ci_acceptance",
+    daemon_backend=backend,
+)
+
 report = {
+    "evidence_schema_version": "karen.ollama_local_diagnostic.v1",
     "scope": "local_laboratory_native_diagnostic_not_ci_or_runtime_acceptance",
     "execution_environment": "local_laboratory_not_ci_acceptance",
+    "hardware_classification": hardware_classification,
+    "gpu_detection": gpu_detection,
     "daemon_backend": daemon_backend_label,
+    "comparable_reference_budget": (probe._LATENCY_SECONDS == 30 and probe._LATENCY_OUTPUT_TOKENS == 512),
     "ci_acceptance_eligible": False,
     "ci_hosted_provenance": False,
     "governed_execution_proven": False,
     "production_qualification": False,
     "execution_platform": {"system": platform.system(), "machine": platform.machine()},
     "checkout_sha": checkout_sha,
+    "isolated_worktree": isolated_worktree == "true",
     "git_dirty": git_dirty == "true",
     "loopback_port": int(port),
     "volume_scope": volume_scope,
     "model": os.environ["OLLAMA_CI_MODEL"],
     **({"image_pin": os.environ["OLLAMA_CI_IMAGE"], "image_id": image_id} if image_id else {"ollama_version": daemon_version}),
-    "parallel_order": ([2] * len(case_ids) if mode in {"semantic-transfer-compact", "semantic-transfer-typed"} else
+    "parallel_order": ([2] * len(case_ids) if mode in {"semantic-compact-12", "semantic-transfer-compact", "semantic-transfer-typed"} else
                        [2, 2, 2, 2] if mode != "scheduling" else [1, 2, 2, 1]),
     "experiment_mode": mode,
     "structured_fixture_version": probe._STRUCTURED_LATENCY_FIXTURE_VERSION,
     **({"semantic_case_order": list(case_ids),
         "semantic_inventory_sha256": workloads["semantic_inventory_sha256"]}
-       if mode in {"semantic-compact", "semantic-formalization", "semantic-formalization-compact", "semantic-transfer-compact", "semantic-transfer-typed"} else {}),
+       if mode in {"semantic-compact", "semantic-compact-12", "semantic-formalization", "semantic-formalization-compact", "semantic-transfer-compact", "semantic-transfer-typed"} else {}),
     **({"reviewed_inventory_sha256": workloads["reviewed_inventory_sha256"]}
        if mode in {"semantic-formalization", "semantic-formalization-compact", "semantic-transfer-compact", "semantic-transfer-typed"} else {}),
     **({"compact_formalization_prompt_version": workloads["compact_formalization_prompt_version"]}
@@ -411,7 +464,7 @@ report = {
     "schema_order": (["formalization-typed"] * len(case_ids) if mode == "semantic-transfer-typed" else
                      ["formalization-compact"] * len(case_ids) if mode in {"semantic-formalization-compact", "semantic-transfer-compact"} else
                      ["formalization"] * 4 if mode == "semantic-formalization" else
-                     ["compact"] * 4 if mode == "semantic-compact" else
+                     ["compact"] * len(case_ids) if mode in {"semantic-compact", "semantic-compact-12"} else
                      ["schema", "unconstrained", "unconstrained", "schema"]
                      if mode == "structured-cost" else
                      ["schema", "compact", "compact", "schema"]
@@ -428,13 +481,17 @@ Path(out_path).write_text(json.dumps(report, sort_keys=True, indent=2) + "\n")
 PY
 
   local -a trial_slots=(1 2 2 1)
-  if [[ "$phase_mode" == semantic-transfer-compact || "$phase_mode" == semantic-transfer-typed ]]; then
+  if [[ "$phase_mode" == semantic-compact-12 || "$phase_mode" == semantic-transfer-compact || "$phase_mode" == semantic-transfer-typed ]]; then
     local line
     semantic_cases=()
     while IFS= read -r line; do
       semantic_cases+=("$line")
     done < <("$python_bin" -c 'import json,sys; print("\n".join(json.load(open(sys.argv[1]))["semantic_case_order"]))' "$out/experiment.json")
-    [[ "${#semantic_cases[@]}" -eq 11 ]]
+    if [[ "$phase_mode" == semantic-compact-12 ]]; then
+      [[ "${#semantic_cases[@]}" -eq 12 ]]
+    else
+      [[ "${#semantic_cases[@]}" -eq 11 ]]
+    fi
     trial_slots=()
     for semantic_case in "${semantic_cases[@]}"; do trial_slots+=(2); done
   fi
@@ -442,7 +499,7 @@ PY
   for slots in "${trial_slots[@]}"; do
     ordinal=$((ordinal + 1))
     cost_args=()
-    if [[ "$phase_mode" == semantic-compact || "$phase_mode" == semantic-formalization || "$phase_mode" == semantic-formalization-compact || "$phase_mode" == semantic-transfer-compact || "$phase_mode" == semantic-transfer-typed ]]; then
+    if [[ "$phase_mode" == semantic-compact || "$phase_mode" == semantic-compact-12 || "$phase_mode" == semantic-formalization || "$phase_mode" == semantic-formalization-compact || "$phase_mode" == semantic-transfer-compact || "$phase_mode" == semantic-transfer-typed ]]; then
       slots=2
       semantic_case="${semantic_cases[$((ordinal - 1))]}"
       cost_arm=compact
@@ -450,7 +507,7 @@ PY
       if [[ "$phase_mode" == semantic-formalization-compact || "$phase_mode" == semantic-transfer-compact ]]; then cost_arm=formalization-compact; fi
       if [[ "$phase_mode" == semantic-transfer-typed ]]; then cost_arm=formalization-typed; fi
       cost_args=(--structured-cost-mode "$cost_arm" --semantic-case "$semantic_case")
-      arm="$out/trial-$ordinal-$semantic_case"
+      arm="$out/trial-$(printf '%02d' "$ordinal")-$semantic_case"
     elif [[ "$phase_mode" != scheduling ]]; then
       cost_arm=schema
       if [[ "$slots" != 1 ]]; then
@@ -537,7 +594,8 @@ PY
 
     snapshot_host "$arm/host-before.json"
     KAREN_LOCAL_OLLAMA_DIAGNOSTIC=enabled \
-      "$python_bin" scripts/ci/ollama_live_cancellation_probe.py \
+    KAREN_LOCAL_OLLAMA_BACKEND="$backend" \
+      "$python_bin" "$exec_root/scripts/ci/ollama_live_cancellation_probe.py" \
         --diagnose-latency --base-url "http://127.0.0.1:$port/v1" \
         --model "$OLLAMA_CI_MODEL" --timeout-seconds 30 \
         --expected-manifest "$expected_manifest" --report "$arm/latency.json" "${cost_args[@]}" >/dev/null
@@ -593,6 +651,7 @@ for trial in sorted(out.glob("trial-*")):
     sr = lat["structured_resident"]
     rows.append({
         "trial": trial.name,
+        "case_id": lat.get("semantic_case_id"),
         "status": sr.get("status"),
         "wall_ms": sr.get("wall_ms"),
         "first_content_ms": sr.get("first_content_ms"),
@@ -604,12 +663,42 @@ for trial in sorted(out.glob("trial-*")):
         "observed": sr.get("observed_label"),
         "matched": sr.get("synthetic_expected_label_matched"),
         "formalization_status": sr.get("formalization_status"),
+        "reviewed_interpretation_match": sr.get("reviewed_interpretation_match"),
         "deduction_matches": sr.get("deduction_matches"),
         "qualified_deduction_match": sr.get("qualified_deduction_match"),
     })
+observed_rows = [r for r in rows if r["status"] == "observed"]
+formalization_rows = [r for r in rows if r["formalization_status"] is not None]
+direct_rows = [r for r in rows if r["formalization_status"] is None and r["expected"] is not None]
+matched_rows = [r for r in direct_rows if r["matched"] is True]
+false_support = [
+    r for r in direct_rows
+    if r["expected"] in {"contradicted", "insufficient_evidence"} and r["observed"] == "supported"
+]
+missed_contradiction = [
+    r for r in direct_rows
+    if r["expected"] == "contradicted" and r["observed"] != "contradicted"
+]
+summary = {
+    "total_trials": len(rows),
+    "completed_trials": len(observed_rows),
+    **({
+        "formalization_proposed": sum(1 for r in formalization_rows if r["formalization_status"] == "proposed"),
+        "formalization_abstained": sum(1 for r in formalization_rows if r["formalization_status"] == "abstained"),
+        "formalization_rejected": sum(1 for r in formalization_rows if r["formalization_status"] == "rejected"),
+        "reviewed_interpretation_matches": sum(1 for r in formalization_rows if r["reviewed_interpretation_match"] is True),
+        "deduction_matches": sum(1 for r in formalization_rows if r["deduction_matches"] is True),
+        "qualified_deduction_matches": sum(1 for r in formalization_rows if r["qualified_deduction_match"] is True),
+    } if formalization_rows else {
+        "matched_labels": len(matched_rows),
+        "false_support_count": len(false_support),
+        "missed_contradiction_count": len(missed_contradiction),
+    }),
+    "trials": rows,
+}
 summary_path = out / "summary.json"
-summary_path.write_text(json.dumps({"trials": rows}, sort_keys=True, indent=2) + "\n")
-print(json.dumps({"summary_path": str(summary_path), "trials": rows}, indent=2))
+summary_path.write_text(json.dumps(summary, sort_keys=True, indent=2) + "\n")
+print(json.dumps({"summary_path": str(summary_path), **summary}, indent=2))
 PY
 }
 

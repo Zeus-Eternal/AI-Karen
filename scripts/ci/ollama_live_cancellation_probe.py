@@ -379,15 +379,28 @@ def _compact_latency_request() -> tuple[list[dict[str, str]], dict]:
     ], schema
 
 
-def _native_compact_calibration_request(case_id: str):
+def _native_compact_calibration_request(
+    case_id: str,
+    *,
+    allow_full_inventory: bool = False,
+):
     """Use actual compact request shape; no governed authority."""
-    from scripts.ci.premise_calibration_inventory import native_compact_calibration_case
+    from scripts.ci.premise_calibration_inventory import (
+        SEMANTIC_CALIBRATION_CASES,
+        native_compact_calibration_case,
+    )
     from ai_karen_engine.services.response.response_contracts import (
         CompactPremiseAssessmentInput, PremiseAssessmentInput,
     )
     from ai_karen_engine.services.response.response_prompt_builder import ResponsePromptBuilder
 
-    _, premise, candidate, expected = native_compact_calibration_case(case_id)
+    if allow_full_inventory:
+        matches = [case for case in SEMANTIC_CALIBRATION_CASES if case[0] == case_id]
+        if len(matches) != 1:
+            raise ValueError("native_semantic_case_not_selected")
+        _, premise, candidate, expected = matches[0]
+    else:
+        _, premise, candidate, expected = native_compact_calibration_case(case_id)
     binding = PremiseAssessmentInput(candidate, (premise,))
     compact = CompactPremiseAssessmentInput(binding)
     return binding, ResponsePromptBuilder.build_compact_premise_assessment_messages(compact), compact.to_response_schema(), expected
@@ -838,6 +851,7 @@ async def _measure_native_stream_latency(
     assessment_binding: PremiseAssessmentInput | None = None,
     compact_projection: bool = False,
     semantic_case_id: str | None = None,
+    allow_full_inventory: bool = False,
     formalization_probe: bool = False,
     compact_formalization: bool = False,
     typed_formalization: bool = False,
@@ -864,7 +878,10 @@ async def _measure_native_stream_latency(
             raise LiveInferenceProofError("native_formalization_fixture_unverified")
     elif semantic_case_id is not None:
         expected_binding, expected_messages, expected_schema, expected_label = (
-            _native_compact_calibration_request(semantic_case_id)
+            _native_compact_calibration_request(
+                semantic_case_id,
+                allow_full_inventory=allow_full_inventory,
+            )
         )
         if (not compact_projection or assessment_binding != expected_binding
                 or messages != expected_messages or response_schema != expected_schema):
@@ -1028,6 +1045,55 @@ _STRUCTURED_COST_MODES = frozenset({
 })
 
 
+def _classify_execution_hardware(
+    *,
+    execution_environment: str,
+    daemon_backend: str | None = None,
+) -> tuple[str, dict]:
+    """Classify local vs hosted execution hardware without fabricating GPU claims."""
+    system = platform.system()
+    machine = platform.machine()
+    if execution_environment == "github_hosted_ci":
+        return "hosted_reference", {
+            "status": "not_probed_in_hosted_reference",
+            "accelerator_verified": False,
+        }
+    if system == "Darwin" and daemon_backend == "docker":
+        return "local_virtualized", {
+            "status": "not_available_in_macos_docker_vm",
+            "accelerator_verified": False,
+        }
+    if system == "Darwin":
+        if machine == "arm64":
+            return "local_accelerated", {
+                "status": "apple_silicon_native_metal_capable_unattested_per_call",
+                "accelerator_verified": False,
+                "architecture": machine,
+            }
+        return "local_cpu", {
+            "status": "not_detected",
+            "accelerator_verified": False,
+            "architecture": machine,
+        }
+    if system == "Linux":
+        if Path("/dev/nvidia0").exists():
+            return "local_accelerated", {
+                "status": "observed_nvidia_device_node",
+                "accelerator_verified": False,
+                "architecture": machine,
+            }
+        return "local_cpu", {
+            "status": "not_detected",
+            "accelerator_verified": False,
+            "architecture": machine,
+        }
+    return "local_cpu", {
+        "status": "unavailable",
+        "accelerator_verified": False,
+        "architecture": machine,
+    }
+
+
 def _authorize_latency_diagnostic(
     *,
     timeout_seconds: float,
@@ -1072,12 +1138,24 @@ def _authorize_latency_diagnostic(
     else:
         execution_environment = "isolated_non_ci_probe"
 
+    daemon_backend = os.environ.get("KAREN_LOCAL_OLLAMA_BACKEND") if local_lab else None
+    hardware_classification, gpu_detection = _classify_execution_hardware(
+        execution_environment=execution_environment,
+        daemon_backend=daemon_backend,
+    )
+
     return {
         "execution_environment": execution_environment,
+        "hardware_classification": hardware_classification,
+        "gpu_detection": gpu_detection,
         "execution_platform": {
             "system": platform.system(),
             "machine": platform.machine(),
         },
+        "comparable_reference_budget": (
+            timeout_seconds == _LATENCY_SECONDS
+            and _LATENCY_OUTPUT_TOKENS == 512
+        ),
         "ci_acceptance_eligible": False,
         "ci_hosted_provenance": github_hosted and not local_lab,
     }
@@ -1099,11 +1177,18 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
     if semantic_case_id is not None:
         if structured_cost_mode not in {"compact", "formalization", "formalization-compact", "formalization-typed"}:
             raise LiveInferenceProofError("native_semantic_mode_unverified")
-        builder = (_native_typed_formalization_request if structured_cost_mode == "formalization-typed"
-                   else _native_compact_formalization_request if structured_cost_mode == "formalization-compact"
-                   else _native_formalization_calibration_request if formalization_mode
-                   else _native_compact_calibration_request)
-        semantic_fixture = builder(semantic_case_id)
+        if structured_cost_mode == "compact":
+            semantic_fixture = _native_compact_calibration_request(
+                semantic_case_id,
+                allow_full_inventory=(
+                    provenance["execution_environment"] == "local_laboratory_not_ci_acceptance"
+                ),
+            )
+        else:
+            builder = (_native_typed_formalization_request if structured_cost_mode == "formalization-typed"
+                       else _native_compact_formalization_request if structured_cost_mode == "formalization-compact"
+                       else _native_formalization_calibration_request)
+            semantic_fixture = builder(semantic_case_id)
     endpoint = _get_local_endpoint(base_url, model, timeout_seconds)
     report = {
         "scope": "isolated_native_ollama_latency_diagnostic_not_runtime_acceptance",
@@ -1249,6 +1334,9 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
                                 _structured_latency_binding() if structured_cost_mode else None
                             ),
                             compact_projection=compact, semantic_case_id=semantic_case_id,
+                            allow_full_inventory=(
+                                provenance["execution_environment"] == "local_laboratory_not_ci_acceptance"
+                            ),
                             formalization_probe=formalization_mode,
                             compact_formalization=structured_cost_mode == "formalization-compact",
                             typed_formalization=structured_cost_mode == "formalization-typed",

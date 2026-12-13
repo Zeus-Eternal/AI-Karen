@@ -171,32 +171,63 @@ def _resolve_premise_judgment(
 ) -> tuple[Optional[PremiseAssessmentProposal], str]:
     """Use the same conditional judgment authority at admission and projection."""
     from ai_karen_engine.core.reasoning.belief.assessment import BeliefEngine
-    from ai_karen_engine.core.reasoning.belief.contracts import BeliefVerdict
+    from ai_karen_engine.core.reasoning.belief.contracts import (
+        BeliefVerdict,
+        FormalDerivationKind,
+    )
     from ai_karen_engine.services.response.response_contracts import PremiseAssessmentProposal
 
-    belief_assessment = BeliefEngine().assess_categorical_entailment(
+    engine = BeliefEngine()
+    belief_assessment = engine.assess_categorical_entailment(
         binding.premises, binding.candidate,
     )
-    if belief_assessment is None:
+    if belief_assessment is not None:
+        if belief_assessment.verdict is BeliefVerdict.ACTIVE:
+            label = "supported"
+        elif belief_assessment.verdict in (
+            BeliefVerdict.CONFLICTING, BeliefVerdict.CONFLICTING_EVIDENCE,
+        ):
+            label = "contradicted"
+        else:
+            label = "insufficient_evidence"
+        refs = tuple(
+            (i, hashlib.sha256(p.encode("utf-8")).hexdigest())
+            for i, p in enumerate(binding.premises)
+        ) if label != "insufficient_evidence" else ()
+        if log_reconciliation:
+            logger.info(
+                "premise_assessment_reconciled_by_belief_engine",
+                extra={
+                    "assessment_kind": "premise",
+                    "belief_verdict": belief_assessment.verdict.value,
+                    "label": label,
+                },
+            )
+        return PremiseAssessmentProposal(
+            input_sha256=binding.input_sha256, label=label, evidence_refs=refs,
+        ), "belief_engine"
+
+    formal_derivation = engine.assess_explicit_formal_source(
+        binding.premises, binding.candidate,
+    )
+    if formal_derivation is None:
         return proposal, "provider"
-    if belief_assessment.verdict is BeliefVerdict.ACTIVE:
+    if formal_derivation.kind is FormalDerivationKind.ENTAILED:
         label = "supported"
-    elif belief_assessment.verdict in (
-        BeliefVerdict.CONFLICTING, BeliefVerdict.CONFLICTING_EVIDENCE,
-    ):
+    elif formal_derivation.kind is FormalDerivationKind.REFUTED:
         label = "contradicted"
     else:
         label = "insufficient_evidence"
     refs = tuple(
-        (i, hashlib.sha256(p.encode("utf-8")).hexdigest())
-        for i, p in enumerate(binding.premises)
+        (i, hashlib.sha256(binding.premises[i].encode("utf-8")).hexdigest())
+        for i in formal_derivation.premise_ordinals
     ) if label != "insufficient_evidence" else ()
     if log_reconciliation:
         logger.info(
             "premise_assessment_reconciled_by_belief_engine",
             extra={
-                "assessment_kind": "premise",
-                "belief_verdict": belief_assessment.verdict.value,
+                "assessment_kind": "premise_explicit_formal",
+                "belief_verdict": formal_derivation.kind.value,
                 "label": label,
             },
         )
