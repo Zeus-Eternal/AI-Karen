@@ -623,6 +623,7 @@ def test_consumer_plan_reserves_two_generation_caps_within_one_issuer_budget(mon
     async def run() -> None:
         for requested in (128, 512, 1536, 2048, 100000, None):
             request = _request()
+            request.context.request_id = f"consumer-cap-{requested}"
             request.max_tokens = requested
             issuer = RuntimePolicyEnforcer()
             pipeline = RuntimeDecisionPipeline(
