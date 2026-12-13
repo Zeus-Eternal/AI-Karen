@@ -58,6 +58,7 @@ class ExpressionPolicyConfig:
     allow_external_engines: bool = False
     require_admin_for_external: bool = True
     default_timeout_ms: int = DEFAULT_EXECUTION_TIMEOUT_MS
+    adaptive_timeout_enabled: bool = False
 
 
 @dataclass(slots=True)
@@ -192,6 +193,9 @@ class ExpressionSettings:
             settings.policies.require_admin_for_external = policy_cfg.get(
                 "require_admin_for_external",
                 settings.policies.require_admin_for_external,
+            )
+            settings.policies.adaptive_timeout_enabled = (
+                policy_cfg.get("adaptive_timeout_enabled", False) is True
             )
             settings.policies.default_timeout_ms = validate_execution_timeout_ms(
                 policy_cfg.get(
