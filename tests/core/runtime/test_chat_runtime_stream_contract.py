@@ -1637,6 +1637,62 @@ async def test_b2c2_repeated_cancel_cannot_suppress_request_cancel_event() -> No
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("during_fallback", [False, True])
+async def test_nonstream_deadline_is_terminal_without_persistence(during_fallback):
+    from ai_karen_engine.core.expression.errors import ExecutionDeadlineExceeded
+
+    runtime, gateway = _make_runtime()
+    store = _b2c2_store(runtime)
+    request = _make_request()
+    decision = _make_decision()
+    decision.memory_recall_required = False
+    decision.memory_write_allowed = False
+    plan = _make_plan()
+    deadline = ExecutionDeadlineExceeded("execution_budget_exhausted_duration")
+    primary_error = RuntimeError("primary failed") if during_fallback else deadline
+
+    with (
+        patch.object(runtime, "_resolve_gate", new_callable=AsyncMock, return_value=None),
+        patch.object(runtime, "_freeze_persona_snapshot", new_callable=AsyncMock),
+        patch.object(runtime, "_prepare_conversation_continuation", new_callable=AsyncMock),
+        patch.object(runtime, "_decide", new_callable=AsyncMock, return_value=decision),
+        patch.object(runtime, "_record_user_behavior_observation", new_callable=AsyncMock),
+        patch.object(runtime, "_build_authorized_plan", return_value=plan),
+        patch.object(runtime, "_grounded_personal_response", return_value=None),
+        patch.object(runtime, "_is_explicit_save_turn", return_value=False),
+        patch("ai_karen_engine.core.runtime.chat_runtime.get_direct_capability_executor") as direct,
+        patch.object(runtime, "_run_simple", new_callable=AsyncMock, side_effect=primary_error),
+        patch("ai_karen_engine.core.runtime.chat_runtime.build_runtime_fallback",
+              new_callable=AsyncMock, side_effect=deadline) as fallback,
+        patch.object(runtime, "_persist_transcript", new_callable=AsyncMock) as persist,
+        patch.object(runtime, "_persist_memory", new_callable=AsyncMock) as memory,
+        patch.object(runtime, "_record_execution_outcome", new_callable=AsyncMock) as outcome,
+    ):
+        direct.return_value.can_handle.return_value = False
+        result = await runtime.execute(request)
+
+    assert result.status == ChatExecutionStatus.ERROR
+    assert result.answer == ""
+    assert result.metadata.extra["error_code"] == "CHAT_EXECUTION_DEADLINE_EXCEEDED"
+    assert result.metadata.degradation_reason == "execution_budget_exhausted_duration"
+    if during_fallback:
+        fallback.assert_awaited_once()
+        assert fallback.await_args.kwargs["authorized_plan"] is plan
+        assert fallback.await_args.kwargs["meter"].budget is plan.budget
+    else:
+        fallback.assert_not_awaited()
+    assert gateway.calls == []
+    persist.assert_not_awaited()
+    memory.assert_not_awaited()
+    outcome.assert_awaited_once()
+    assert outcome.await_args.kwargs["success"] is False
+    rows = store.list_for_tenant(TENANT_ID)
+    assert len(rows) == 1
+    assert rows[0].execution_status == "failure"
+    assert rows[0].error_code == "CHAT_EXECUTION_DEADLINE_EXCEEDED"
+
+
+@pytest.mark.asyncio
 async def test_b2c2_nonstream_cancel_during_authorized_fallback_is_terminal() -> None:
     runtime, gateway = _make_runtime()
     store = _b2c2_store(runtime)
