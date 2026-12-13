@@ -192,8 +192,15 @@ class PolicyDecision:
             return 0
         if "max_duration_ms" in self.runtime_constraints:
             duration = self.runtime_constraints["max_duration_ms"]
-        elif self.runtime_constraints.get("max_model_calls", 0) > 0:
+        elif (
+            type(self.runtime_constraints.get("max_model_calls")) is int
+            and self.runtime_constraints["max_model_calls"] > 0
+        ):
             duration = resolve_default_execution_budget_ms()
+        elif self.resource_constraints is not None:
+            # Preserve explicit non-model resource limits.
+            wall_seconds = self.resource_constraints.max_wall_time_seconds
+            duration = wall_seconds * 1000 if type(wall_seconds) is int else 0
         else:
             # Preserve existing non-model standalone execution defaults.
             duration = ExecutionBudget().max_duration_ms
