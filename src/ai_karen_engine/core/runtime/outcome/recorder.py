@@ -94,6 +94,12 @@ class OutcomeRecorder:
         response_completed: bool | None = None,
         persistence_success: bool | None = None,
         metadata: dict[str, Any] | None = None,
+        tenant_id: str | None = None,
+        user_id: str | None = None,
+        session_id: str | None = None,
+        conversation_id: str | None = None,
+        request_id: str | None = None,
+        correlation_id: str | None = None,
     ) -> dict[str, Any]:
         ctx = get_observability_context()
         execution = ExecutionOutcome(
@@ -113,12 +119,16 @@ class OutcomeRecorder:
                 "outcome_id": f"out_{uuid.uuid4().hex}",
                 "trajectory_id": trajectory_id,
                 "decision_observation_id": decision_observation_id,
-                "request_id": ctx.request_id,
-                "correlation_id": ctx.correlation_id,
-                "tenant_id": ctx.tenant_id,
-                "user_id": ctx.user_id,
-                "session_id": ctx.session_id,
-                "conversation_id": ctx.conversation_id,
+                "request_id": request_id if request_id is not None else ctx.request_id,
+                "correlation_id": (
+                    correlation_id if correlation_id is not None else ctx.correlation_id
+                ),
+                "tenant_id": tenant_id if tenant_id is not None else ctx.tenant_id,
+                "user_id": user_id if user_id is not None else ctx.user_id,
+                "session_id": session_id if session_id is not None else ctx.session_id,
+                "conversation_id": (
+                    conversation_id if conversation_id is not None else ctx.conversation_id
+                ),
                 "recorded_at": datetime.now(timezone.utc),
                 "source": "runtime.execution",
             }
@@ -142,6 +152,12 @@ class OutcomeRecorder:
         response_completed: bool | None = None,
         persistence_success: bool | None = None,
         metadata: dict[str, Any] | None = None,
+        tenant_id: str | None = None,
+        user_id: str | None = None,
+        session_id: str | None = None,
+        conversation_id: str | None = None,
+        request_id: str | None = None,
+        correlation_id: str | None = None,
     ) -> dict[str, Any]:
         payload = self._execution_payload(
             trajectory_id,
@@ -156,6 +172,12 @@ class OutcomeRecorder:
             response_completed=response_completed,
             persistence_success=persistence_success,
             metadata=metadata,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            session_id=session_id,
+            conversation_id=conversation_id,
+            request_id=request_id,
+            correlation_id=correlation_id,
         )
         self._persist(payload)
         return payload
@@ -175,6 +197,12 @@ class OutcomeRecorder:
         response_completed: bool | None = None,
         persistence_success: bool | None = None,
         metadata: dict[str, Any] | None = None,
+        tenant_id: str | None = None,
+        user_id: str | None = None,
+        session_id: str | None = None,
+        conversation_id: str | None = None,
+        request_id: str | None = None,
+        correlation_id: str | None = None,
     ) -> dict[str, Any]:
         payload = self._execution_payload(
             trajectory_id,
@@ -189,6 +217,12 @@ class OutcomeRecorder:
             response_completed=response_completed,
             persistence_success=persistence_success,
             metadata=metadata,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            session_id=session_id,
+            conversation_id=conversation_id,
+            request_id=request_id,
+            correlation_id=correlation_id,
         )
         await self._persist_async(payload)
         return payload

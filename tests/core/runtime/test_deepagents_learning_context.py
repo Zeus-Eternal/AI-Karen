@@ -423,3 +423,63 @@ def test_stream_metadata_accumulates_only_runtime_learning_lineage():
     assert metadata["model_calls_observed"] == 3
     assert metadata["learned_memory_refs_included"] == 2
     assert "raw_memory" not in metadata
+
+
+@pytest.mark.asyncio
+async def test_record_execution_outcome_preserves_explicit_context_tenant_when_ambient_context_empty():
+    """Streaming finalization runs after request middleware resets ContextVars.
+
+    Outcome persistence must still carry explicit tenant/user/correlation scope
+    from ChatExecutionContext rather than failing with missing tenant_id.
+    """
+    import time
+    from ai_karen_engine.core.runtime.chat_runtime import ChatRuntime
+    from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
+    from ai_karen_engine.core.runtime.outcome.recorder import OutcomeRecorder
+    from ai_karen_engine.platform.observability.context import clear_correlation_context
+
+    clear_correlation_context()
+    saved_payloads = []
+
+    class CapturingStore:
+        async def save_outcome_async(self, payload):
+            if not payload.get("tenant_id"):
+                raise RuntimeError("Explicit tenant_id is required for outcome persistence")
+            saved_payloads.append(payload)
+
+    runtime = object.__new__(ChatRuntime)
+    runtime._outcome_recorder = OutcomeRecorder(store=CapturingStore())
+    ctx = ChatExecutionContext(
+        user_id="user-stream-1",
+        tenant_id="tenant-stream-1",
+        session_id="sess-stream-1",
+        conversation_id="conv-stream-1",
+        request_id="req-stream-1",
+        correlation_id="corr-stream-1",
+    )
+    await runtime._record_execution_outcome(
+        "traj-stream-1",
+        ExecutionDecision(topology=ExecutionTopology.DIRECT, intent="general"),
+        "obs-stream-1",
+        "Answer text",
+        time.time(),
+        SimpleNamespace(model_calls=1, tool_calls=0, reasoning_steps=0),
+        {},
+        success=True,
+        provider_meta={
+            "actual_provider": "ollama-local",
+            "actual_model": "qwen2.5-coder:1.5b",
+            "runtime_engine": "ollama",
+            "fallback_level": 0,
+        },
+        context=ctx,
+    )
+    assert len(saved_payloads) == 1
+    saved = saved_payloads[0]
+    assert saved["tenant_id"] == "tenant-stream-1"
+    assert saved["user_id"] == "user-stream-1"
+    assert saved["session_id"] == "sess-stream-1"
+    assert saved["conversation_id"] == "conv-stream-1"
+    assert saved["request_id"] == "req-stream-1"
+    assert saved["correlation_id"] == "corr-stream-1"
+    assert saved["outcome_store_status"] == "stored"

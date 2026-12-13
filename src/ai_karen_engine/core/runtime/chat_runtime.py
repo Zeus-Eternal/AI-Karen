@@ -1474,6 +1474,7 @@ class ChatRuntime:
                     memory_recall_meta,
                     success=False,
                     provider_meta=recovery_meta,
+                    context=request.context,
                 )
                 return fallback
             terminal_meta: Dict[str, Any] = {}
@@ -1511,6 +1512,7 @@ class ChatRuntime:
                 memory_recall_meta,
                 success=False,
                 provider_meta=terminal_meta,
+                context=request.context,
             )
             return ChatExecutionResult(
                 answer="",
@@ -1549,6 +1551,7 @@ class ChatRuntime:
                 trajectory.trajectory_id, decision, decision_observation_id,
                 "", start, meter, memory_recall_meta, success=False,
                 provider_meta=provider_meta,
+                context=request.context,
             )
             return ChatExecutionResult(
                 answer="",
@@ -1711,6 +1714,7 @@ class ChatRuntime:
             selected_strategy_decision=trajectory.metadata.get(
                 "selected_strategy_decision_observation_v1",
             ),
+            context=request.context,
         )
 
         if (
@@ -2894,6 +2898,7 @@ class ChatRuntime:
             selected_strategy_decision=trajectory.metadata.get(
                 "selected_strategy_decision_observation_v1",
             ),
+            context=request.context,
         )
 
         # Completion includes preprocessing, model/tool execution, memory and
@@ -10234,6 +10239,7 @@ class ChatRuntime:
         transcript_meta: Optional[Dict[str, Any]] = None,
         provider_meta: Optional[Dict[str, Any]] = None,
         selected_strategy_decision: Optional[Dict[str, Any]] = None,
+        context: Optional[ChatExecutionContext] = None,
     ) -> None:
         from ai_karen_engine.core.runtime.outcome.contracts import ExecutionStatus
 
@@ -10273,6 +10279,10 @@ class ChatRuntime:
             get_correlation_context,
         )
 
+        effective_correlation_id = (
+            getattr(context, "correlation_id", None)
+            or get_correlation_context().correlation_id
+        )
         observed_strategy = self._inspect_selected_strategy_execution(
             decision,
             provider_meta or {},
@@ -10280,14 +10290,14 @@ class ChatRuntime:
             success=success,
             transcript_status=transcript_status,
             observed_model_calls=observed_model_calls,
-            correlation_id=get_correlation_context().correlation_id,
+            correlation_id=effective_correlation_id,
         )
         # Record delivery binding separately from model-execution proof.
         assessment_delivery = self._inspect_premise_assessment_delivery(
             decision, provider_meta or {}, text=text, success=success,
             transcript_status=transcript_status,
             observed_model_calls=meter.model_calls,
-            correlation_id=get_correlation_context().correlation_id,
+            correlation_id=effective_correlation_id,
             execution_meter=meter,
         )
         # Link observed execution to the original persisted *strategy*
@@ -10324,6 +10334,17 @@ class ChatRuntime:
         ):
             linked_decision_id = selected_strategy_decision["decision_observation_id"]
 
+        identity_kwargs: Dict[str, Any] = {}
+        if context is not None:
+            identity_kwargs = {
+                "tenant_id": getattr(context, "tenant_id", None),
+                "user_id": getattr(context, "user_id", None),
+                "session_id": getattr(context, "session_id", None),
+                "conversation_id": getattr(context, "conversation_id", None),
+                "request_id": getattr(context, "request_id", None),
+                "correlation_id": getattr(context, "correlation_id", None),
+            }
+
         await self._outcome_recorder.record_execution_outcome_async(
             trajectory_id=trajectory_id,
             decision_observation_id=linked_decision_id,
@@ -10334,6 +10355,7 @@ class ChatRuntime:
             fallback_count=int((provider_meta or {}).get("fallback_level", 0) or 0),
             response_completed=bool(text),
             persistence_success=persistence_success,
+            **identity_kwargs,
             metadata={
                 "topology": decision.topology.value,
                 **(
