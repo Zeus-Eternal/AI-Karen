@@ -25,6 +25,7 @@ from ai_karen_engine.core.model_runtime.ollama_model_inventory import (
     capture_ollama_revision_inventory_fence,
     ollama_revision_inventory_fence_is_current,
     parse_ollama_revision_inventory,
+    parse_ollama_running_inventory,
 )
 from ai_karen_engine.core.model_runtime.provider_endpoint import (
     BUILTIN_PROVIDER_ENDPOINTS,
@@ -552,10 +553,12 @@ class ProviderRegistryService:
         observed_monotonic = time.monotonic()
         payload = read_provider_inventory_json(fence.inventory_url)
         observations = parse_ollama_revision_inventory(payload)
+        running_models = parse_ollama_running_inventory(payload) if source == "running" else None
         if not ollama_revision_inventory_fence_is_current(self, fence):
             raise ProviderExecutionError("revision_inventory_registration_changed")
         bound = BoundOllamaRevisionInventory(
             fence, observations, observed_monotonic=observed_monotonic,
+            running_models=running_models,
         )
         if not bound.is_current(self):
             raise ProviderExecutionError("revision_inventory_expired_or_changed")
