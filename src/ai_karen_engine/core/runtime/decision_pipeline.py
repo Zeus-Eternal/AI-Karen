@@ -358,11 +358,6 @@ class RuntimeDecisionPipeline:
         from ai_karen_engine.core.expression.settings import (
             get_expression_settings, resolve_default_execution_budget_ms,
         )
-        from ai_karen_engine.core.model_runtime.provider_registry_service import (
-            get_provider_registry_service,
-        )
-        from ai_karen_engine.core.model_runtime.workload_latency import message_content_bytes
-
         # Discard any cognitive/client-shaped copy of this operational evidence.
         constraints = dict(cognitive.policy_constraints or {})
         constraints.pop("workload_duration_recommendation", None)
@@ -389,6 +384,11 @@ class RuntimeDecisionPipeline:
         ):
             return cognitive
         try:
+            from ai_karen_engine.core.model_runtime.provider_registry_service import (
+                get_provider_registry_service,
+            )
+            from ai_karen_engine.core.model_runtime.workload_latency import message_content_bytes
+
             ctx = request.context
             ctx.require_authenticated_user()
             config = get_runtime_settings().llm
