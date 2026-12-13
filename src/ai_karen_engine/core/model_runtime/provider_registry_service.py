@@ -13,6 +13,7 @@ import math
 import os
 import threading
 import time
+from collections import OrderedDict
 from urllib.parse import urlsplit
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -26,6 +27,7 @@ from ai_karen_engine.core.model_runtime.ollama_model_inventory import (
     ollama_revision_inventory_fence_is_current,
     parse_ollama_revision_inventory,
     parse_ollama_running_inventory,
+    normalize_ollama_native_base_url,
 )
 from ai_karen_engine.core.model_runtime.provider_endpoint import (
     BUILTIN_PROVIDER_ENDPOINTS,
@@ -36,6 +38,7 @@ from ai_karen_engine.core.model_runtime.provider_endpoint import (
 from ai_karen_engine.core.model_runtime.provider_health_monitor import HealthStatus
 from ai_karen_engine.core.model_runtime.workload_latency import (
     WorkloadDurationRecommendation, WorkloadLatencyObservation, WorkloadLatencyWindow,
+    WorkloadResidencySignature,
 )
 from ai_karen_engine.core.model_runtime.runtime_engine import (
     EndpointKind,
@@ -163,6 +166,9 @@ class ProviderRegistryService:
         )
         self.health_monitor = ProviderHealthMonitor(registry=self)
         self._workload_latency = WorkloadLatencyWindow()
+        # Optional, principal-scoped snapshots from authenticated model discovery.
+        # No synthetic benchmark import or background polling.
+        self._workload_residency: OrderedDict[tuple[str, str, str], BoundOllamaRevisionInventory] = OrderedDict()
         self.llm_router = None
 
         self._lock = threading.RLock()
@@ -472,6 +478,96 @@ class ProviderRegistryService:
                 return None
             return registration
 
+    def refresh_workload_residency(
+        self, *, tenant_id: str, user_id: str, authorized_discovery_url: str,
+    ) -> None:
+        """Refresh optional hardware evidence from the existing discovery owner.
+
+        Caller owns authenticated inventory-read authorization. The requested
+        discovery URL can only match the registered local Ollama destination;
+        it never supplies the actual wire address. No chat inference is issued.
+        """
+        from ai_karen_engine.core.expression.settings import get_expression_settings
+        from ai_karen_engine.core.model_runtime.provider_execution import _resolve_base_url
+
+        if not (
+            get_expression_settings().policies.adaptive_timeout_enabled is True
+            and isinstance(tenant_id, str) and tenant_id
+            and isinstance(user_id, str) and user_id
+            and isinstance(authorized_discovery_url, str) and authorized_discovery_url
+        ):
+            return
+        with self._lock:
+            provider_id = self.canonicalize_provider_id("ollama")
+            endpoint = self._provider_endpoints.get(provider_id)
+            key = (tenant_id, user_id, provider_id)
+            self._workload_residency.pop(key, None)
+            if endpoint is None:
+                return
+            wire = _resolve_base_url(endpoint)
+            if not wire or (
+                normalize_ollama_native_base_url(wire)
+                != normalize_ollama_native_base_url(authorized_discovery_url)
+            ):
+                return
+        # Existing fenced /ps read owns destination safety and bounded response.
+        bound = self.observe_ollama_model_revisions(endpoint, source="running")
+        if bound.running_models is None or len(bound.running_models) > 128:
+            return
+        with self._lock:
+            if not self._workload_residency_is_current(endpoint, bound):
+                return
+            previous = self._workload_residency.get(key)
+            if previous is not None and previous.observed_monotonic > bound.observed_monotonic:
+                return
+            self._workload_residency[key] = bound
+            self._workload_residency.move_to_end(key)
+            while len(self._workload_residency) > 16:
+                self._workload_residency.popitem(last=False)
+
+    def _workload_residency_is_current(
+        self, endpoint: ProviderEndpoint, bound: BoundOllamaRevisionInventory,
+    ) -> bool:
+        # Already-read inventory only: no network or health probe on chat path.
+        age = time.monotonic() - bound.observed_monotonic
+        return (
+            0 <= age <= 30.0
+            and bound.fence.source == "running"
+            and bound.fence.endpoint == endpoint
+            and self.capture_endpoint_health_registration(
+                endpoint, wire_base_url=bound.fence.wire_base_url,
+            ) is bound.fence.registration
+            and 0 <= time.monotonic() - bound.observed_monotonic <= 30.0
+        )
+
+    def workload_residency_signature(
+        self, endpoint: ProviderEndpoint, *, tenant_id: str, user_id: str,
+        model_id: str, registration: object,
+    ) -> WorkloadResidencySignature | None:
+        """Match only fresh scoped allocation; missing fields remain unknown."""
+        with self._lock:
+            key = (tenant_id, user_id, endpoint.provider_id)
+            bound = self._workload_residency.get(key)
+            if bound is None:
+                return None
+            if not self._workload_residency_is_current(endpoint, bound):
+                self._workload_residency.pop(key, None)
+                return None
+            if bound.fence.registration is not registration:
+                return None
+            model = next((row for row in bound.running_models or () if row.model_id == model_id), None)
+            if (
+                model is None or model.manifest_sha256 is None
+                or model.reported_size_bytes is None or model.reported_vram_bytes is None
+                or model.reported_context_length is None
+                or model.reported_vram_bytes > model.reported_size_bytes
+            ):
+                return None
+            return WorkloadResidencySignature(
+                model.manifest_sha256, model.reported_size_bytes,
+                model.reported_vram_bytes, model.reported_context_length,
+            )
+
     def record_workload_latency(
         self, endpoint: ProviderEndpoint, sample: WorkloadLatencyObservation,
         *, wire_base_url: str,
@@ -530,6 +626,10 @@ class ProviderRegistryService:
                 transport=transport, input_bytes=input_bytes, output_limit=output_limit,
                 baseline_ms=baseline_ms,
                 endpoint_timeout_ms=int(endpoint.timeout_seconds * 1000),
+                residency=self.workload_residency_signature(
+                    endpoint, tenant_id=tenant_id, user_id=user_id, model_id=model_id,
+                    registration=registration,
+                ),
             )
 
     def observe_ollama_model_revisions(
