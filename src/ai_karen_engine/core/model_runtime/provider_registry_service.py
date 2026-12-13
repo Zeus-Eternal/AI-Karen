@@ -476,9 +476,14 @@ class ProviderRegistryService:
         *, wire_base_url: str,
     ) -> None:
         """Accept only current, shared local wire observations."""
+        from ai_karen_engine.core.model_runtime.provider_execution import (
+            provider_endpoint_requires_external_permission,
+        )
         with self._lock:
             if (
-                endpoint.locality is not Locality.LOCAL
+                sample.registration is None
+                or provider_endpoint_requires_external_permission(endpoint)
+                or endpoint.locality is not Locality.LOCAL
                 or endpoint.tenant_scoped is not False
                 or sample.provider_id != endpoint.provider_id
                 or self.capture_endpoint_health_registration(
@@ -494,7 +499,10 @@ class ProviderRegistryService:
         input_bytes: int, output_limit: int, baseline_ms: int,
     ) -> WorkloadDurationRecommendation | None:
         """No network probe, routing mutation or execution authorization."""
-        if not provider_id or not model_id or model_id.lower() == "auto":
+        from ai_karen_engine.core.model_runtime.provider_execution import (
+            provider_endpoint_requires_external_permission,
+        )
+        if not isinstance(provider_id, str) or not isinstance(model_id, str) or not provider_id or not model_id or model_id.lower() == "auto":
             return None
         canonical = self.canonicalize_provider_id(provider_id)
         if not canonical:
@@ -507,6 +515,7 @@ class ProviderRegistryService:
                 or endpoint.locality is not Locality.LOCAL
                 or endpoint.tenant_scoped is not False
                 or endpoint.protocol is not EndpointProtocol.OPENAI_COMPATIBLE
+                or provider_endpoint_requires_external_permission(endpoint)
                 or not math.isfinite(endpoint.timeout_seconds)
                 or endpoint.timeout_seconds <= 0
             ):
