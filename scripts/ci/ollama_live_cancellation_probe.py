@@ -27,6 +27,7 @@ import math
 import os
 import platform
 import re
+import subprocess
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -1094,8 +1095,54 @@ def _classify_execution_hardware(
     }
 
 
+def _verify_local_lab_endpoint_ownership(base_url: str) -> None:
+    """Protect developer host Ollama (11434) and verify optional expected PID ownership.
+
+    Note: process/listener inspection via lsof is boundary evidence, not an
+    atomic kernel socket lease; it prevents silent transfer to an unrelated
+    daemon across direct Python invocations.
+    """
+    parsed = urlsplit(base_url.strip())
+    if parsed.port == 11434 and os.environ.get("KAREN_LOCAL_OLLAMA_ALLOW_DEFAULT_PORT") != "true":
+        raise LiveInferenceProofError("local_laboratory_refuses_default_ollama_port")
+    expected_pid_raw = os.environ.get("KAREN_LOCAL_OLLAMA_EXPECTED_PID", "").strip()
+    if not expected_pid_raw:
+        return
+    if not re.fullmatch(r"[1-9][0-9]*", expected_pid_raw):
+        raise LiveInferenceProofError("local_laboratory_listener_ownership_unverified")
+    expected_pid = int(expected_pid_raw)
+    try:
+        os.kill(expected_pid, 0)
+    except OSError as exc:
+        raise LiveInferenceProofError("local_laboratory_listener_ownership_unverified") from exc
+    try:
+        proc = subprocess.run(
+            ["lsof", "-nP", f"-iTCP:{parsed.port}", "-sTCP:LISTEN", "-Fpn"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+    except OSError as exc:
+        raise LiveInferenceProofError("local_laboratory_listener_ownership_unverified") from exc
+    if proc.returncode != 0:
+        raise LiveInferenceProofError("local_laboratory_listener_ownership_unverified")
+    owners = 0
+    sockets = 0
+    expected_socket = f"n127.0.0.1:{parsed.port}"
+    for line in proc.stdout.splitlines():
+        if line == f"p{expected_pid}":
+            owners += 1
+        elif line == expected_socket:
+            sockets += 1
+        elif re.fullmatch(r"f[0-9]+", line):
+            continue
+        else:
+            raise LiveInferenceProofError("local_laboratory_listener_ownership_unverified")
+    if owners != 1 or sockets != 1:
+        raise LiveInferenceProofError("local_laboratory_listener_ownership_unverified")
+
+
 def _authorize_latency_diagnostic(
     *,
+    base_url: str,
     timeout_seconds: float,
     expected_manifest: str,
     structured_cost_mode: str | None,
@@ -1103,19 +1150,20 @@ def _authorize_latency_diagnostic(
     """Authorize isolated latency diagnostics for either hosted CI or local lab.
 
     Hosted CI and local laboratory environments are mutually exclusive: local
-    laboratory opt-in is strictly prohibited inside GitHub Actions so CI
-    safeguards cannot be weakened or bypassed, and local evidence always records
-    explicit non-CI provenance.
+    laboratory opt-in is strictly prohibited inside GitHub Actions or generic
+    CI so CI safeguards cannot be weakened or bypassed, and local evidence
+    always records explicit non-CI provenance.
     """
     github_actions = os.environ.get("GITHUB_ACTIONS") == "true"
+    generic_ci = os.environ.get("CI") == "true"
     github_hosted = github_actions and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
     ci_latency = os.environ.get("KAREN_CI_OLLAMA_LATENCY_PROOF") == "enabled"
     ci_scheduling_env = os.environ.get("KAREN_CI_OLLAMA_SCHEDULING_PROOF") == "enabled"
     local_lab = os.environ.get("KAREN_LOCAL_OLLAMA_DIAGNOSTIC") == "enabled"
 
-    if local_lab and github_actions:
+    if local_lab and (github_actions or generic_ci):
         raise LiveInferenceProofError("local_laboratory_diagnostic_prohibited_in_ci")
-    if local_lab and ci_scheduling_env:
+    if local_lab and (ci_scheduling_env or ci_latency):
         raise LiveInferenceProofError("ambiguous_diagnostic_execution_environment")
     if (
         not (ci_latency or local_lab)
@@ -1123,6 +1171,9 @@ def _authorize_latency_diagnostic(
         or not re.fullmatch(r"[0-9a-f]{64}", expected_manifest)
     ):
         raise LiveInferenceProofError("isolated_latency_diagnostic_not_authorized")
+
+    if local_lab:
+        _verify_local_lab_endpoint_ownership(base_url)
 
     if structured_cost_mode is not None:
         if structured_cost_mode not in _STRUCTURED_COST_MODES:
@@ -1166,6 +1217,7 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
                            structured_cost_mode: str | None = None,
                            semantic_case_id: str | None = None) -> dict:
     provenance = _authorize_latency_diagnostic(
+        base_url=base_url,
         timeout_seconds=timeout_seconds,
         expected_manifest=expected_manifest,
         structured_cost_mode=structured_cost_mode,
@@ -1236,6 +1288,8 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
     ) as native:
         try:
             async with asyncio.timeout(_LATENCY_SECONDS):
+                if provenance["execution_environment"] == "local_laboratory_not_ci_acceptance":
+                    _verify_local_lab_endpoint_ownership(base_url)
                 before = await _latency_manifest(native, model)
                 if before != expected_manifest:
                     raise LiveInferenceProofError("native_latency_revision_unverified")

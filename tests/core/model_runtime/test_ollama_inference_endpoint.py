@@ -554,16 +554,47 @@ async def test_local_laboratory_diagnostic_admission_and_ci_mutual_exclusion(mon
             semantic_case_id="quantity_support",
         )
 
-    # Mixing local lab and CI scheduling env flags is rejected as ambiguous.
+    # Mixing local lab and CI scheduling or CI latency env flags is rejected as ambiguous.
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
-    monkeypatch.setenv("KAREN_CI_OLLAMA_SCHEDULING_PROOF", "enabled")
-    with pytest.raises(probe.LiveInferenceProofError, match="ambiguous_diagnostic_execution_environment"):
+    monkeypatch.setenv("CI", "true")
+    with pytest.raises(probe.LiveInferenceProofError, match="local_laboratory_diagnostic_prohibited_in_ci"):
         await probe.diagnose_latency(
             base_url="http://127.0.0.1:11435/v1", model="fixture:latest",
-            timeout_seconds=30, report_path=tmp_path / "ambiguous.json",
+            timeout_seconds=30, report_path=tmp_path / "generic-ci-block.json",
             expected_manifest=manifest, structured_cost_mode="compact",
             semantic_case_id="quantity_support",
         )
+    monkeypatch.delenv("CI", raising=False)
+    for conflicting in ("KAREN_CI_OLLAMA_SCHEDULING_PROOF", "KAREN_CI_OLLAMA_LATENCY_PROOF"):
+        monkeypatch.setenv(conflicting, "enabled")
+        with pytest.raises(probe.LiveInferenceProofError, match="ambiguous_diagnostic_execution_environment"):
+            await probe.diagnose_latency(
+                base_url="http://127.0.0.1:11435/v1", model="fixture:latest",
+                timeout_seconds=30, report_path=tmp_path / f"ambiguous-{conflicting}.json",
+                expected_manifest=manifest, structured_cost_mode="compact",
+                semantic_case_id="quantity_support",
+            )
+        monkeypatch.delenv(conflicting, raising=False)
+
+    # Direct Python invocation in local-lab mode refuses default host Ollama port 11434.
+    with pytest.raises(probe.LiveInferenceProofError, match="local_laboratory_refuses_default_ollama_port"):
+        await probe.diagnose_latency(
+            base_url="http://127.0.0.1:11434/v1", model="fixture:latest",
+            timeout_seconds=30, report_path=tmp_path / "default-port-block.json",
+            expected_manifest=manifest, structured_cost_mode="compact",
+            semantic_case_id="quantity_support",
+        )
+
+    # Direct Python invocation rejects mismatched or dead expected listener PID.
+    monkeypatch.setenv("KAREN_LOCAL_OLLAMA_EXPECTED_PID", "99999999")
+    with pytest.raises(probe.LiveInferenceProofError, match="local_laboratory_listener_ownership_unverified"):
+        await probe.diagnose_latency(
+            base_url="http://127.0.0.1:11435/v1", model="fixture:latest",
+            timeout_seconds=30, report_path=tmp_path / "dead-pid-block.json",
+            expected_manifest=manifest, structured_cost_mode="compact",
+            semantic_case_id="quantity_support",
+        )
+    monkeypatch.delenv("KAREN_LOCAL_OLLAMA_EXPECTED_PID", raising=False)
 
     # Clean local laboratory execution succeeds with explicit non-CI provenance.
     monkeypatch.delenv("KAREN_CI_OLLAMA_SCHEDULING_PROOF", raising=False)
