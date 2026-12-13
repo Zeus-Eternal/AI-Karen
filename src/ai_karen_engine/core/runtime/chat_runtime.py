@@ -10334,16 +10334,9 @@ class ChatRuntime:
         ):
             linked_decision_id = selected_strategy_decision["decision_observation_id"]
 
-        identity_kwargs: Dict[str, Any] = {}
-        if context is not None:
-            identity_kwargs = {
-                "tenant_id": getattr(context, "tenant_id", None),
-                "user_id": getattr(context, "user_id", None),
-                "session_id": getattr(context, "session_id", None),
-                "conversation_id": getattr(context, "conversation_id", None),
-                "request_id": getattr(context, "request_id", None),
-                "correlation_id": getattr(context, "correlation_id", None),
-            }
+        identity_kwargs: Dict[str, Any] = (
+            {"execution_context": context} if context is not None else {}
+        )
 
         await self._outcome_recorder.record_execution_outcome_async(
             trajectory_id=trajectory_id,
