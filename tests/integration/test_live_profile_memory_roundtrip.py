@@ -108,3 +108,44 @@ async def test_live_profile_name_roundtrip_scope_and_consent():
         async with async_transaction_scope(tenant_id=str(tenant_id)) as session:
             await session.execute(delete(ProfileFact).where(ProfileFact.event_id == event_id))
             await session.execute(delete(MemoryEvent).where(MemoryEvent.event_id == event_id))
+
+async def test_live_memory_infrastructure_readiness_and_connection_failure():
+    """Real backing infrastructure only, without memory writes or test identities."""
+    from redis.asyncio import Redis
+    from ai_karen_engine.core.memory.memory_runtime_manager import MemoryRuntimeManager
+    from ai_karen_engine.platform.memory.redis.redis_connection_manager import RedisConnectionManager
+    from ai_karen_engine.platform.memory.redis.stm_adapter import RedisSTMAdapter
+
+    # This file runs only with the existing explicit isolated PG proof opt-in.
+    # Redis is the isolated service from that same workflow.
+    assert os.environ.get("REDIS_URL"), "isolated Redis endpoint required"
+    redis = RedisConnectionManager(redis_url=os.environ["REDIS_URL"])
+    client = Redis.from_url(os.environ["REDIS_URL"], decode_responses=True)
+    redis._client = client
+    manager = MemoryRuntimeManager(stm=RedisSTMAdapter(redis_manager=redis))
+    try:
+        result = await manager.operational_readiness()
+        assert result["ready"] is True, result
+        assert result["checks"] == {
+            "components": True, "ledger_schema": True, "stm_connection": True,
+        }
+        assert result["scope"] == "memory_infrastructure_only"
+        assert "durable_formation" in result["unverified_operations"]
+        # Retire the test connection; no global service state is changed.
+        await client.aclose()
+        redis._client = None
+        failed = await manager.operational_readiness()
+        assert failed["ready"] is False
+        assert failed["reason"] == "memory_stm_connection_unavailable"
+        replacement = Redis.from_url(os.environ["REDIS_URL"], decode_responses=True)
+        redis._client = replacement
+        try:
+            recovered = await manager.operational_readiness()
+            assert recovered["ready"] is True, recovered
+        finally:
+            await replacement.aclose()
+            redis._client = None
+    finally:
+        await client.aclose()
+        redis._client = None
+
