@@ -111,6 +111,112 @@ def test_kperf01a_authorized_plan_enforces_ceiling_on_direct_decision() -> None:
     assert plan.budget.max_duration_ms == MAX_EXECUTION_TIMEOUT_MS
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("requested", "expected"),
+    [(None, 90000), (0, 0), (5000, 5000), (600000, MAX_EXECUTION_TIMEOUT_MS),
+     (True, 0), (-1, 0), ("90000", 0)],
+)
+async def test_kperf01c_issuer_commits_duration_and_rejects_widened_plan(
+    requested, expected, monkeypatch,
+):
+    from dataclasses import replace
+    from ai_karen_engine.auth.models import UserData
+    from ai_karen_engine.core.runtime.policy import runtime_policy as policy_module
+
+    monkeypatch.setattr(policy_module, "resolve_default_execution_budget_ms", lambda: 90000)
+    issuer = policy_module.RuntimePolicyEnforcer()
+    user_id = "11111111-1111-4111-8111-111111111111"
+    tenant_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    context = ChatExecutionContext(
+        user_id=user_id, tenant_id=tenant_id, session_id="session-1",
+        conversation_id="22222222-2222-4222-8222-222222222222",
+        request_id="request-1", correlation_id="correlation-1",
+        authenticated_user=UserData(user_id=user_id, tenant_id=tenant_id),
+    )
+    decision = await issuer.evaluate(policy_module.PolicyEvaluationRequest(
+        user_id=user_id, tenant_id=tenant_id, session_id=context.session_id,
+        correlation_id=context.correlation_id, roles=["admin", "user"],
+        max_model_calls=2, requested_duration_ms=requested,
+    ))
+    assert decision.allowed
+    assert decision.runtime_constraints["max_duration_ms"] == expected
+    assert decision.authorized_duration_ms == expected
+    issuer.bind_chat_model_policy(context=context, decision=decision)
+    plan = decision.to_authorized_plan()
+    assert plan.budget.max_duration_ms == expected
+    assert issuer.verifies_chat_model_policy(context=context, plan=plan)
+
+    # Neither a reload nor a fresh first-bind meter can widen the issuer grant.
+    monkeypatch.setattr(policy_module, "resolve_default_execution_budget_ms", lambda: 180000)
+    assert decision.to_authorized_plan().budget.max_duration_ms == expected
+    widened = replace(plan, budget=replace(plan.budget, max_duration_ms=expected + 1))
+    assert not issuer.verifies_chat_model_policy(context=context, plan=widened)
+    with pytest.raises(PermissionError, match="runtime_model_execution_authority_invalid"):
+        context.bind_runtime_model_authority(widened, ExecutionBudgetMeter(widened.budget))
+
+    meter = ExecutionBudgetMeter(plan.budget)
+    context.bind_runtime_model_authority(plan, meter)
+    meter.start()
+    with pytest.raises(PermissionError, match="runtime_model_execution_authority_invalid"):
+        context.bind_runtime_model_authority(plan, ExecutionBudgetMeter(plan.budget))
+    if expected == 0:
+        assert not await meter.check_duration()
+        assert not await meter.consume_model_call()
+    decision.runtime_constraints["max_duration_ms"] = expected + 1
+    assert not issuer.verifies_chat_model_policy(context=context, plan=plan)
+
+
+def test_kperf01c_policy_projection_and_chat_plan_cannot_widen_duration():
+    from ai_karen_engine.core.runtime.decision_pipeline import RuntimeDecisionPipeline
+    from ai_karen_engine.core.runtime.policy.runtime_policy import PolicyDecision
+
+    cognitive = ExecutionDecision(
+        intent="chat", intent_confidence=1.0, risk_level=RiskLevel.LOW,
+        execution_mode=RuntimeExecutionMode.DIRECT, topology=ExecutionTopology.DIRECT,
+        time_budget_ms=120000,
+    )
+    policy = PolicyDecision(
+        decision_id="policy-1", policy_version="fixture", allowed=True,
+        runtime_constraints={"max_duration_ms": 25000},
+    )
+    authorized = RuntimeDecisionPipeline()._apply_execution_policy(cognitive, policy)
+    assert authorized.time_budget_ms == 25000
+    assert authorized.policy_constraints["max_duration_ms"] == 25000
+    from dataclasses import replace
+
+    request = ChatExecutionRequest(
+        context=ChatExecutionContext(
+            user_id="11111111-1111-4111-8111-111111111111",
+            tenant_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            session_id="session-1", request_id="req-1", correlation_id="corr-1",
+        ),
+        messages=[{"role": "user", "content": "hello"}],
+    )
+    runtime = ChatRuntime(composition=MagicMock())
+    assert runtime._build_authorized_plan(
+        request, replace(authorized, time_budget_ms=300000)
+    ).budget.max_duration_ms == 25000
+    assert runtime._build_authorized_plan(
+        request, replace(authorized, time_budget_ms=0)
+    ).budget.max_duration_ms == 0
+
+
+def test_kperf01c_explicit_resource_ceiling_is_preserved():
+    from ai_karen_engine.core.runtime.policy.runtime_policy import (
+        PolicyDecision, ResourceConstraints,
+    )
+
+    decision = PolicyDecision(
+        decision_id="policy-1", policy_version="fixture", allowed=True,
+        runtime_constraints={"max_duration_ms": 120000, "max_model_calls": 2},
+        resource_constraints=ResourceConstraints(max_wall_time_seconds=15),
+    )
+    assert decision.to_authorized_plan().budget.max_duration_ms == 15000
+    decision.runtime_constraints["max_duration_ms"] = True
+    assert decision.to_authorized_plan().budget.max_duration_ms == 0
+
+
 def test_kperf02_classify_stream_generation_failure_preserves_typed_codes() -> None:
     deadline_code, deadline_msg = ChatRuntime._classify_stream_generation_failure(
         ExecutionDeadlineExceeded("execution_budget_exhausted_duration")
