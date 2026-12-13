@@ -28,7 +28,7 @@ class RedisSTMAdapter(STMPort):
         max_slot_bytes: int | None = None,
     ) -> None:
         settings = get_memory_runtime_settings()
-        self.redis = redis_manager or get_redis_manager()
+        self._redis_manager = redis_manager
         self.default_ttl_seconds = int(
             default_ttl_seconds or settings.stm_session_ttl_seconds
         )
@@ -37,6 +37,12 @@ class RedisSTMAdapter(STMPort):
             raise ValueError("STM default TTL must be at least 60 seconds")
         if self.max_slot_bytes < 1024:
             raise ValueError("STM slot size limit must be at least 1024 bytes")
+
+    @property
+    def redis(self) -> RedisConnectionManager:
+        # The default STM may be composed before Redis startup or survive a
+        # canonical manager replacement. Never pin its pre-startup client.
+        return self._redis_manager if self._redis_manager is not None else get_redis_manager()
 
     def _key(self, scope: STMScope, slot: STMSlot) -> str:
         scope.validate()
@@ -141,10 +147,11 @@ class RedisSTMAdapter(STMPort):
         scoped STM writes, TTL and ordered episode semantics remain separate
         operational acceptance tests.
         """
-        if self.degraded():
+        manager = self.redis
+        if manager.is_degraded():
             return False
-        healthy = await self.redis.is_healthy()
-        return healthy is True and not self.degraded()
+        healthy = await manager.is_healthy()
+        return healthy is True and self.redis is manager and not manager.is_degraded()
 
     # Narrow compatibility surface for MemoryFormationService's current
     # EpisodeStateStore protocol. The episode remains a Core semantic object;
