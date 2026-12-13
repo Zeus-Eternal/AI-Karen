@@ -598,3 +598,72 @@ def test_kperf01b_pipeline_recommends_only_before_policy_and_preserves_explicit_
     assert recommend(request, cognitive).time_budget_ms == 120000
     registry.recommend_workload_duration.assert_not_called()
 
+def test_kperf01b_wire_observations_follow_registry_identity(monkeypatch):
+    import time
+    from dataclasses import replace
+    from ai_karen_engine.core.expression import settings as expression_settings
+    from ai_karen_engine.core.model_runtime import provider_registry_service
+    from ai_karen_engine.core.model_runtime.provider_endpoint import ProviderEndpoint, ProviderEndpointType
+    from ai_karen_engine.core.model_runtime.provider_execution import (
+        ProviderExecutionResult, _HttpExecutionObservation,
+    )
+    from ai_karen_engine.platform.observability.context import (
+        CorrelationContext, set_correlation_context, reset_correlation_context,
+    )
+
+    settings = ExpressionSettings(policies=ExpressionPolicyConfig(adaptive_timeout_enabled=True))
+    monkeypatch.setattr(expression_settings, "get_expression_settings", lambda: settings)
+    registry = provider_registry_service.ProviderRegistryService()
+    monkeypatch.setattr(provider_registry_service, "_provider_registry_service", registry)
+    endpoint = ProviderEndpoint(
+        provider_id="workload_fixture", display_name="Local test",
+        endpoint_type=ProviderEndpointType.OPENAI_COMPATIBLE,
+        base_url="http://127.0.0.1:1234/v1", tenant_scoped=False,
+        timeout_seconds=180,
+    )
+    registry.register_provider_endpoint(endpoint)
+    args = dict(
+        tenant_id="tenant-a", user_id="user-a", request_id="next",
+        provider_id=endpoint.provider_id, model_id="model", transport="text",
+        input_bytes=100, output_limit=1000, baseline_ms=120000,
+    )
+
+    def observe(request_id, *, finish_reason="stop", shared=True):
+        token = set_correlation_context(CorrelationContext(
+            tenant_id="tenant-a", user_id="user-a", request_id=request_id,
+        ))
+        try:
+            observer = _HttpExecutionObservation(endpoint, transport="text", shared=shared)
+            observer.handoff(endpoint.base_url)
+            observer.started = time.perf_counter() - 80
+            observer.response_status = 200
+            observer.record_workload_completion(
+                ProviderExecutionResult(
+                    text="answer", model="model", provider_id=endpoint.provider_id,
+                    runtime_engine=endpoint.runtime_engine.value,
+                    usage={"completion_tokens": 600}, finish_reason=finish_reason,
+                ),
+                messages=[{"content": "x" * 200}],
+                requested_model="model", max_tokens=1000,
+            )
+        finally:
+            reset_correlation_context(token)
+
+    observe("first")
+    observe("second")
+    observe("truncated", finish_reason="length")
+    observe("personal", shared=False)
+    assert registry.recommend_workload_duration(**args) is None
+    observe("third")
+    recommendation = registry.recommend_workload_duration(**args)
+    assert recommendation is not None and recommendation.sample_count == 3
+    assert 120000 < recommendation.duration_ms <= 185000
+
+    # A new registration cannot inherit old performance evidence.
+    registry.register_provider_endpoint(replace(endpoint, timeout_seconds=181))
+    assert registry.recommend_workload_duration(**args) is None
+    registry.register_provider_endpoint(endpoint)
+    assert registry.recommend_workload_duration(**args) is None
+    registry.register_provider_endpoint(replace(endpoint, base_url="https://example.com/v1"))
+    assert registry.recommend_workload_duration(**args) is None
+
