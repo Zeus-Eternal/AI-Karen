@@ -547,6 +547,7 @@ async def run_pair(
             provider_contract_status = "unobserved"
             provider_reported_label = None
             revision_corroborated = False
+            native_residency = {"status": "unavailable"}
             if len(evidence) == 1:
                 receipt = evidence[0]
                 projection = receipt.to_transport_projection()
@@ -572,6 +573,7 @@ async def run_pair(
                     provider_contract_status = projection["provider_contract_status"]
                     provider_reported_label = projection["provider_reported_label"]
                     revision_corroborated = True
+                    native_residency = running.running_model_diagnostics(registry, model_id=model)
             print(json.dumps({"semantic_calibration": {
                 "suite_version": SEMANTIC_CALIBRATION_VERSION,
                 "inventory_sha256": semantic_calibration_inventory_sha256(),
@@ -581,6 +583,7 @@ async def run_pair(
                 "provider_reported_label": provider_reported_label,
                 "model_calls": meter.model_calls,
                 "assessor_elapsed_ms": round(assessor_elapsed_ms, 2),
+                "native_residency": native_residency,
                 "matches": actual == expected and meter.model_calls == 1,
                 "provider_matches": raw == expected and meter.model_calls == 1,
                 "revision_scope": (
