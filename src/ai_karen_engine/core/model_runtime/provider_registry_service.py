@@ -9,6 +9,7 @@ fallback chains to ensure system resilience when providers are unavailable.
 """
 
 import asyncio
+import math
 import os
 import threading
 import time
@@ -32,6 +33,9 @@ from ai_karen_engine.core.model_runtime.provider_endpoint import (
     ProviderEndpointType,
 )
 from ai_karen_engine.core.model_runtime.provider_health_monitor import HealthStatus
+from ai_karen_engine.core.model_runtime.workload_latency import (
+    WorkloadDurationRecommendation, WorkloadLatencyObservation, WorkloadLatencyWindow,
+)
 from ai_karen_engine.core.model_runtime.runtime_engine import (
     EndpointKind,
     EndpointProtocol,
@@ -157,6 +161,7 @@ class ProviderRegistryService:
             ProviderHealthMonitor,
         )
         self.health_monitor = ProviderHealthMonitor(registry=self)
+        self._workload_latency = WorkloadLatencyWindow()
         self.llm_router = None
 
         self._lock = threading.RLock()
@@ -465,6 +470,57 @@ class ProviderRegistryService:
             ):
                 return None
             return registration
+
+    def record_workload_latency(
+        self, endpoint: ProviderEndpoint, sample: WorkloadLatencyObservation,
+        *, wire_base_url: str,
+    ) -> None:
+        """Accept only current, shared local wire observations."""
+        with self._lock:
+            if (
+                endpoint.locality is not Locality.LOCAL
+                or endpoint.tenant_scoped is not False
+                or sample.provider_id != endpoint.provider_id
+                or self.capture_endpoint_health_registration(
+                    endpoint, wire_base_url=wire_base_url,
+                ) is not sample.registration
+            ):
+                return
+            self._workload_latency.record(sample)
+
+    def recommend_workload_duration(
+        self, *, tenant_id: str, user_id: str, request_id: str,
+        provider_id: str, model_id: str, transport: str,
+        input_bytes: int, output_limit: int, baseline_ms: int,
+    ) -> WorkloadDurationRecommendation | None:
+        """No network probe, routing mutation or execution authorization."""
+        if not provider_id or not model_id or model_id.lower() == "auto":
+            return None
+        canonical = self.canonicalize_provider_id(provider_id)
+        if not canonical:
+            return None
+        with self._lock:
+            # Read only already-registered local endpoints; do not resolve cloud credentials.
+            endpoint = self._provider_endpoints.get(canonical)
+            if (
+                endpoint is None or not endpoint.enabled
+                or endpoint.locality is not Locality.LOCAL
+                or endpoint.tenant_scoped is not False
+                or endpoint.protocol is not EndpointProtocol.OPENAI_COMPATIBLE
+                or not math.isfinite(endpoint.timeout_seconds)
+                or endpoint.timeout_seconds <= 0
+            ):
+                return None
+            registration = self.capture_endpoint_health_registration(endpoint)
+            if registration is None:
+                return None
+            return self._workload_latency.recommend(
+                tenant_id=tenant_id, user_id=user_id, request_id=request_id,
+                provider_id=canonical, model_id=model_id, registration=registration,
+                transport=transport, input_bytes=input_bytes, output_limit=output_limit,
+                baseline_ms=baseline_ms,
+                endpoint_timeout_ms=int(endpoint.timeout_seconds * 1000),
+            )
 
     def observe_ollama_model_revisions(
         self, endpoint: ProviderEndpoint,
