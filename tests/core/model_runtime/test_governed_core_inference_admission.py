@@ -106,6 +106,7 @@ def _scope(
             "authorized_tenant_id": context.tenant_id,
             "authorized_session_id": context.session_id,
             "correlation_id": context.correlation_id,
+            "max_duration_ms": max_duration_ms,
             "max_model_calls": plan.budget.max_model_calls,
             "max_tool_calls": plan.budget.max_tool_calls,
             "allowed_tools": list(allowed_tools),
