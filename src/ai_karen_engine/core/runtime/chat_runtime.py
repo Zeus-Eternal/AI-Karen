@@ -5131,6 +5131,14 @@ class ChatRuntime:
         effective_budget_ms = resolve_effective_execution_budget_ms(
             decision.time_budget_ms
         )
+        # The cognitive decision can narrow, never widen, the issuer's grant.
+        constraints = decision.policy_constraints or {}
+        if "max_duration_ms" in constraints:
+            issued_duration = constraints["max_duration_ms"]
+            effective_budget_ms = min(
+                effective_budget_ms,
+                issued_duration if type(issued_duration) is int and issued_duration >= 0 else 0,
+            )
         budget = ExecutionBudget(
             max_duration_ms=effective_budget_ms,
             max_model_calls=decision.max_model_calls,
@@ -6231,7 +6239,7 @@ class ChatRuntime:
             preferred_model=request.preferred_model,
             max_tokens=120,
             temperature=0,
-            timeout_ms=decision.time_budget_ms,
+            timeout_ms=plan.budget.max_duration_ms,
             correlation_id=request.context.correlation_id,
             request_id=request.context.request_id,
             metadata={"execution_mode": "surface_layout_plan"},
@@ -6456,9 +6464,9 @@ class ChatRuntime:
                 observation_config.observation_synthesis_max_output_tokens,
             )
         generation_timeout_ms = (
-            min(decision.time_budget_ms,
+            min(plan.budget.max_duration_ms,
                 observation_config.observation_synthesis_timeout_ms)
-            if observation_config is not None else decision.time_budget_ms
+            if observation_config is not None else plan.budget.max_duration_ms
         )
         task = ExpressionTask(
             task_id=f"grounded_search_{request.context.correlation_id}",
@@ -6905,7 +6913,7 @@ class ChatRuntime:
             forbidden_capabilities=list(decision.forbidden_capabilities),
             preferred_provider=candidate.provider, preferred_model=candidate.model,
             max_tokens=self._resolve_chat_generation_max_tokens(request, plan),
-            temperature=0, timeout_ms=decision.time_budget_ms,
+            temperature=0, timeout_ms=plan.budget.max_duration_ms,
             correlation_id=context.correlation_id, request_id=context.request_id,
             metadata={"execution_mode": mode},
             response_schema=binding.to_response_schema(),
@@ -8112,7 +8120,7 @@ class ChatRuntime:
             budget=ReasoningBudget(
                 max_reasoning_steps=decision.max_steps,
                 max_model_calls=plan.budget.max_model_calls,
-                max_duration_ms=decision.time_budget_ms,
+                max_duration_ms=plan.budget.max_duration_ms,
                 max_output_tokens=plan.budget.max_output_tokens,
             ),
             metadata={
