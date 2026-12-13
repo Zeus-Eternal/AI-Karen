@@ -667,3 +667,131 @@ def test_kperf01b_wire_observations_follow_registry_identity(monkeypatch):
     registry.register_provider_endpoint(replace(endpoint, base_url="https://example.com/v1"))
     assert registry.recommend_workload_duration(**args) is None
 
+def test_kperf01b2c_residency_cohorts_never_mix_known_and_unknown(monkeypatch):
+    from dataclasses import replace
+    from ai_karen_engine.core.model_runtime import workload_latency as workload
+
+    monkeypatch.setattr(workload.time, "monotonic", lambda: 1000.0)
+    window = workload.WorkloadLatencyWindow()
+    signature = workload.WorkloadResidencySignature("a" * 64, 100, 50, 4096)
+    sample = workload.WorkloadLatencyObservation(
+        tenant_id="tenant", user_id="user", request_id="first",
+        provider_id="ollama-local", model_id="model", registration=object(),
+        transport="text", input_bytes=5000, output_count=800, output_limit=1536,
+        elapsed_ms=80000, observed_at=999.0, residency=signature,
+    )
+    args = dict(
+        tenant_id="tenant", user_id="user", request_id="current",
+        provider_id="ollama-local", model_id="model", registration=sample.registration,
+        transport="text", input_bytes=2000, output_limit=1536,
+        baseline_ms=120000, endpoint_timeout_ms=180000, residency=signature,
+    )
+    for i in range(3):
+        window.record(replace(sample, request_id=f"unknown-{i}", residency=None))
+    assert window.recommend(**args) is None
+    assert window.recommend(**{**args, "residency": None}).source == "scoped_http_workload_v1"
+
+    for i in range(3):
+        window.record(replace(sample, request_id=f"known-{i}"))
+    result = window.recommend(**args)
+    assert result is not None and result.sample_count == 3
+    assert result.duration_ms == 185000
+    assert result.source == "scoped_http_residency_cohort_v2"
+    for changed in (
+        replace(signature, manifest_sha256="b" * 64),
+        replace(signature, vram_bytes=0),
+        replace(signature, size_bytes=120),
+        replace(signature, context_length=8192),
+    ):
+        assert window.recommend(**{**args, "residency": changed}) is None
+
+
+def test_kperf01b2c_discovery_to_handoff_residency_is_scoped_and_fenced(monkeypatch):
+    import time
+    from dataclasses import replace
+    from ai_karen_engine.core.expression import settings as expression_settings
+    from ai_karen_engine.core.model_runtime import provider_registry_service, provider_execution
+    from ai_karen_engine.platform.observability.context import (
+        CorrelationContext, set_correlation_context, reset_correlation_context,
+    )
+
+    config = ExpressionSettings(policies=ExpressionPolicyConfig(adaptive_timeout_enabled=True))
+    monkeypatch.setattr(expression_settings, "get_expression_settings", lambda: config)
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1")
+    registry = provider_registry_service.ProviderRegistryService()
+    monkeypatch.setattr(provider_registry_service, "_provider_registry_service", registry)
+    endpoint = registry.get_provider_endpoint("ollama-local")
+    assert endpoint is not None
+    endpoint = replace(endpoint, timeout_seconds=180)
+    registry.register_provider_endpoint(endpoint)
+    calls = []
+    allocation = {"name": "model", "digest": "a" * 64, "size": 100,
+                  "size_vram": 50, "context_length": 4096}
+
+    def inventory(url):
+        calls.append(url)
+        return {"models": [dict(allocation)]}
+
+    monkeypatch.setattr(provider_execution, "read_provider_inventory_json", inventory)
+    refresh_args = dict(tenant_id="tenant", user_id="user",
+                        authorized_discovery_url="http://127.0.0.1:11434")
+    lookup = dict(tenant_id="tenant", user_id="user", model_id="model",
+                  registration=registry.capture_endpoint_registration(endpoint))
+    # Isolated native diagnostics never seed the production recommendation window.
+    registry.observe_ollama_model_revisions(endpoint, source="running")
+    assert registry.workload_residency_signature(endpoint, **lookup) is None
+    registry.refresh_workload_residency(**{**refresh_args, "authorized_discovery_url":
+                                          "http://127.0.0.1:11435"})
+    assert len(calls) == 1
+    registry.refresh_workload_residency(**refresh_args)
+    known = registry.workload_residency_signature(endpoint, **lookup)
+    assert known is not None and known.vram_bytes == 50
+    assert registry.workload_residency_signature(endpoint, **{**lookup, "user_id": "other"}) is None
+    assert registry.workload_residency_signature(endpoint, **{**lookup, "tenant_id": "other"}) is None
+
+    args = dict(tenant_id="tenant", user_id="user", request_id="next",
+                provider_id="ollama", model_id="model", transport="text",
+                input_bytes=100, output_limit=1000, baseline_ms=120000)
+    for request_id in ("first", "second", "third"):
+        token = set_correlation_context(CorrelationContext(
+            tenant_id="tenant", user_id="user", request_id=request_id,
+        ))
+        try:
+            observer = provider_execution._HttpExecutionObservation(
+                endpoint, transport="text", shared=True,
+            )
+            observer.handoff("http://127.0.0.1:11434/v1", model_id="model")
+            assert observer.workload_residency == known
+            observer.started = time.perf_counter() - 80
+            observer.response_status = 200
+            observer.record_workload_completion(
+                provider_execution.ProviderExecutionResult(
+                    text="answer", model="model", provider_id=endpoint.provider_id,
+                    runtime_engine=endpoint.runtime_engine.value,
+                    usage={"completion_tokens": 600}, finish_reason="stop",
+                ), messages=[{"content": "x" * 200}],
+                requested_model="model", max_tokens=1000,
+            )
+        finally:
+            reset_correlation_context(token)
+    recommendation = registry.recommend_workload_duration(**args)
+    assert recommendation is not None
+    assert recommendation.source == "scoped_http_residency_cohort_v2"
+    assert len(calls) == 2  # No handoff or recommendation network reads.
+
+    allocation["size_vram"] = 100
+    registry.refresh_workload_residency(**refresh_args)
+    assert registry.recommend_workload_duration(**args) is None
+    assert len(calls) == 3
+
+    # Freshness includes the original read and never extends at use.
+    now = time.monotonic()
+    monkeypatch.setattr(provider_registry_service.time, "monotonic", lambda: now + 31)
+    assert registry.workload_residency_signature(endpoint, **lookup) is None
+    assert registry.recommend_workload_duration(**args) is None
+    registry.refresh_workload_residency(**refresh_args)
+    assert registry.workload_residency_signature(endpoint, **lookup) is not None
+    registry.register_provider_endpoint(replace(endpoint, timeout_seconds=181))
+    assert registry.workload_residency_signature(endpoint, **lookup) is None
+    assert registry.recommend_workload_duration(**args) is None
+
