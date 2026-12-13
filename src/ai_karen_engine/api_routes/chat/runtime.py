@@ -901,11 +901,40 @@ async def _ag_ui_sse(
         ))
         yield f"data: {json.dumps(event, ensure_ascii=False, allow_nan=False)}\n\n"
     except ChatRunCancellationRequested:
-        async for packet in error_frames(
-            "CHAT_STREAM_CANCELLED", "This chat run was cancelled.",
-        ):
-            yield packet
+        # When cancellation is detected during a mid-stream event append
+        # (before ChatRunCoordinator.stream() has committed terminal status),
+        # retire the upstream stream and commit durable 'cancelled' state FIRST
+        # so TEXT_MESSAGE_END and RUN_ERROR journal cleanly with zero errors.
+        retirement_unverified = False
+        if canonical_stream is not None:
+            stream_to_close, canonical_stream = canonical_stream, None
+            try:
+                await stream_to_close.aclose()
+            except NativeRetirementUnverified:
+                retirement_unverified = True
+        if retirement_unverified:
+            event = {
+                "type": "RUN_ERROR",
+                "code": "CHAT_NATIVE_RETIREMENT_UNVERIFIED",
+                "message": "Native execution retirement is unverified. Check run status before retrying.",
+            }
+            projection.project(ChatStreamChunk(
+                type=ChatStreamEventType.ERROR,
+                content=event["message"],
+                correlation_id=runtime_request.context.correlation_id,
+                metadata={"error_code": event["code"]},
+            ))
+            yield f"data: {json.dumps(event, ensure_ascii=False, allow_nan=False)}\n\n"
+        else:
+            async for packet in error_frames(
+                "CHAT_STREAM_CANCELLED", "This chat run was cancelled.",
+            ):
+                yield packet
     except ChatRunLeaseLost as exc:
+        if canonical_stream is not None:
+            stream_to_close, canonical_stream = canonical_stream, None
+            with suppress(Exception):
+                await stream_to_close.aclose()
         logger.error(
             "Fenced AG-UI run ended without authorized terminal",
             extra={
