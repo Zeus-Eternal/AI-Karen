@@ -478,3 +478,123 @@ async def test_kinfra01_memory_subsystem_probe_uses_canonical_readiness_contract
         unhealthy = await MemorySubsystemProbe().check()
         assert unhealthy.status == DependencyStatus.UNHEALTHY
         assert unhealthy.reason == "missing_memory_components:recall_service"
+
+def test_kperf01b_workload_recommendation_is_scoped_bounded_and_evidence_based(monkeypatch):
+    from dataclasses import replace
+    from ai_karen_engine.core.model_runtime import workload_latency as workload
+
+    monkeypatch.setattr(workload.time, "monotonic", lambda: 1000.0)
+    window = workload.WorkloadLatencyWindow()
+    registration = object()
+    sample = workload.WorkloadLatencyObservation(
+        tenant_id="tenant-a", user_id="user-a", request_id="prior-1",
+        provider_id="ollama-local", model_id="model-a", registration=registration,
+        transport="text", input_bytes=5000, output_count=800, output_limit=1536,
+        elapsed_ms=80000.0, observed_at=999.0,
+    )
+    args = dict(
+        tenant_id="tenant-a", user_id="user-a", request_id="current",
+        provider_id="ollama-local", model_id="model-a", registration=registration,
+        transport="text", input_bytes=2000, output_limit=1536,
+        baseline_ms=120000, endpoint_timeout_ms=180000,
+    )
+    window.record(sample)
+    window.record(sample)  # Multiple receipts from one request are not independent samples.
+    window.record(replace(sample, request_id="prior-2"))
+    assert window.recommend(**args) is None
+    window.record(replace(sample, request_id="prior-3"))
+    result = window.recommend(**args)
+    assert result is not None
+    assert result.sample_count == 3
+    assert result.duration_ms == 185000
+    assert result.transport_cap_limited
+    assert result.source == "scoped_http_workload_v1"
+
+    for mismatch in (
+        {"tenant_id": "tenant-b"}, {"user_id": "user-b"},
+        {"registration": object()}, {"model_id": "model-b"},
+        {"provider_id": "other"}, {"transport": "sse"},
+        {"input_bytes": 6000}, {"output_limit": 1600},
+        {"request_id": "prior-1"},
+    ):
+        assert window.recommend(**{**args, **mismatch}) is None
+    assert window.recommend(**{**args, "baseline_ms": 300000}).duration_ms == 300000
+    assert window.recommend(**{**args, "endpoint_timeout_ms": 120000}).duration_ms == 125000
+    monkeypatch.setattr(workload.time, "monotonic", lambda: 1601.0)
+    assert window.recommend(**args) is None
+
+
+def test_kperf01b_invalid_and_short_workload_samples_do_not_increase_budget(monkeypatch):
+    from dataclasses import replace
+    from ai_karen_engine.core.model_runtime import workload_latency as workload
+
+    monkeypatch.setattr(workload.time, "monotonic", lambda: 1000.0)
+    window = workload.WorkloadLatencyWindow()
+    registration = object()
+    row = workload.WorkloadLatencyObservation(
+        tenant_id="tenant", user_id="user", request_id="request",
+        provider_id="ollama-local", model_id="model", registration=registration,
+        transport="sse", input_bytes=5000, output_count=1, output_limit=1536,
+        elapsed_ms=1000.0, observed_at=999.0,
+    )
+    for i in range(3):
+        window.record(replace(row, request_id=f"short-{i}"))
+        window.record(replace(row, request_id=f"invalid-{i}", output_count=800, elapsed_ms=float("nan")))
+        window.record(replace(row, request_id=f"future-{i}", output_count=800, observed_at=1001.0))
+    assert window.recommend(
+        tenant_id="tenant", user_id="user", request_id="current",
+        provider_id="ollama-local", model_id="model", registration=registration,
+        transport="sse", input_bytes=1000, output_limit=1536,
+        baseline_ms=120000, endpoint_timeout_ms=180000,
+    ) is None
+    assert workload.message_content_bytes([{"content": "é"}]) == 2
+    assert workload.message_content_bytes([{"content": [{"type": "image"}]}]) is None
+
+
+def test_kperf01b_pipeline_recommends_only_before_policy_and_preserves_explicit_budget(monkeypatch):
+    from dataclasses import replace
+    from ai_karen_engine.auth.models import UserData
+    from ai_karen_engine.core.expression import settings as expression_settings
+    from ai_karen_engine.core.model_runtime import provider_registry_service
+    from ai_karen_engine.core.model_runtime.workload_latency import WorkloadDurationRecommendation
+    from ai_karen_engine.core.runtime.decision_pipeline import RuntimeDecisionPipeline
+
+    settings = ExpressionSettings(policies=ExpressionPolicyConfig(
+        default_timeout_ms=120000, adaptive_timeout_enabled=True,
+    ))
+    monkeypatch.setattr(expression_settings, "get_expression_settings", lambda: settings)
+    registry = MagicMock()
+    registry.recommend_workload_duration.return_value = WorkloadDurationRecommendation(
+        duration_ms=150000, sample_count=3, estimated_transport_ms=145000,
+        transport_cap_limited=False,
+    )
+    monkeypatch.setattr(provider_registry_service, "get_provider_registry_service", lambda: registry)
+    ctx = ChatExecutionContext(
+        user_id="11111111-1111-4111-8111-111111111111",
+        tenant_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        request_id="req", correlation_id="corr", session_id="session",
+        authenticated_user=UserData(
+            user_id="11111111-1111-4111-8111-111111111111",
+            tenant_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        ),
+    )
+    request = ChatExecutionRequest(
+        context=ctx, messages=[{"role": "user", "content": "hello"}],
+        preferred_provider="ollama", preferred_model="model", max_tokens=1000,
+    )
+    cognitive = ExecutionDecision(time_budget_ms=120000)
+    recommend = RuntimeDecisionPipeline._recommend_workload_duration
+    chosen = recommend(request, cognitive)
+    assert chosen.time_budget_ms == 150000
+    assert chosen.policy_constraints["workload_duration_recommendation"]["sample_count"] == 3
+    assert registry.recommend_workload_duration.call_args.kwargs["tenant_id"] == ctx.tenant_id
+    assert registry.recommend_workload_duration.call_args.kwargs["output_limit"] == 1000
+    registry.reset_mock()
+
+    assert recommend(replace(request, metadata={"time_budget_ms": 120000}), cognitive).time_budget_ms == 120000
+    assert recommend(request, replace(cognitive, time_budget_ms=0)).time_budget_ms == 0
+    assert recommend(request, replace(cognitive, reasoning_modes=["verification"])).time_budget_ms == 120000
+    settings.policies.adaptive_timeout_enabled = False
+    assert recommend(request, cognitive).time_budget_ms == 120000
+    registry.recommend_workload_duration.assert_not_called()
+
