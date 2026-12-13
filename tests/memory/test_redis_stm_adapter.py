@@ -301,3 +301,27 @@ async def test_live_redis_ordered_episode_writers():
         await adapters[0].delete_slot(scope=scope, slot=STMSlot.ACTIVE_EPISODE)
         for manager in managers:
             await manager._client.aclose()
+
+@pytest.mark.asyncio
+async def test_default_stm_observes_replaced_canonical_redis_manager(monkeypatch):
+    from unittest.mock import AsyncMock
+    from ai_karen_engine.platform.memory.redis import stm_adapter
+
+    before, after = FakeRedisManager(), FakeRedisManager()
+    before.is_healthy = AsyncMock(return_value=False)
+    after.is_healthy = AsyncMock(return_value=True)
+    current = [before]
+    monkeypatch.setattr(stm_adapter, "get_redis_manager", lambda: current[0])
+    default = RedisSTMAdapter()
+    explicit = RedisSTMAdapter(redis_manager=before)
+    assert await default.probe_connection_readiness() is False
+    current[0] = after
+    assert await default.probe_connection_readiness() is True
+    assert await explicit.probe_connection_readiness() is False
+    scope = STMScope(tenant_id="tenant", user_id="user", session_id="session")
+    assert await default.put_slot(scope=scope, slot=STMSlot.WORKING_STATE, value={"ok": True})
+    assert not before.values
+    assert len(after.values) == 1
+    after._degraded = True
+    assert await default.probe_connection_readiness() is False
+
