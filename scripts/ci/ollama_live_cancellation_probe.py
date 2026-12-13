@@ -25,6 +25,7 @@ import asyncio
 import json
 import math
 import os
+import platform
 import re
 import time
 from dataclasses import dataclass, replace
@@ -1017,21 +1018,80 @@ async def _latency_manifest(client: httpx.AsyncClient, model: str) -> str:
     return matches[0].manifest_sha256
 
 
+_STRUCTURED_COST_MODES = frozenset({
+    "schema",
+    "unconstrained",
+    "compact",
+    "formalization",
+    "formalization-compact",
+    "formalization-typed",
+})
+
+
+def _authorize_latency_diagnostic(
+    *,
+    timeout_seconds: float,
+    expected_manifest: str,
+    structured_cost_mode: str | None,
+) -> dict:
+    """Authorize isolated latency diagnostics for either hosted CI or local lab.
+
+    Hosted CI and local laboratory environments are mutually exclusive: local
+    laboratory opt-in is strictly prohibited inside GitHub Actions so CI
+    safeguards cannot be weakened or bypassed, and local evidence always records
+    explicit non-CI provenance.
+    """
+    github_actions = os.environ.get("GITHUB_ACTIONS") == "true"
+    github_hosted = github_actions and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+    ci_latency = os.environ.get("KAREN_CI_OLLAMA_LATENCY_PROOF") == "enabled"
+    ci_scheduling_env = os.environ.get("KAREN_CI_OLLAMA_SCHEDULING_PROOF") == "enabled"
+    local_lab = os.environ.get("KAREN_LOCAL_OLLAMA_DIAGNOSTIC") == "enabled"
+
+    if local_lab and github_actions:
+        raise LiveInferenceProofError("local_laboratory_diagnostic_prohibited_in_ci")
+    if local_lab and ci_scheduling_env:
+        raise LiveInferenceProofError("ambiguous_diagnostic_execution_environment")
+    if (
+        not (ci_latency or local_lab)
+        or timeout_seconds != _LATENCY_SECONDS
+        or not re.fullmatch(r"[0-9a-f]{64}", expected_manifest)
+    ):
+        raise LiveInferenceProofError("isolated_latency_diagnostic_not_authorized")
+
+    if structured_cost_mode is not None:
+        if structured_cost_mode not in _STRUCTURED_COST_MODES:
+            raise LiveInferenceProofError("isolated_structured_cost_not_authorized")
+        ci_structured_authorized = ci_scheduling_env and github_hosted
+        if not (ci_structured_authorized or local_lab):
+            raise LiveInferenceProofError("isolated_structured_cost_not_authorized")
+
+    if local_lab:
+        execution_environment = "local_laboratory_not_ci_acceptance"
+    elif github_hosted:
+        execution_environment = "github_hosted_ci"
+    else:
+        execution_environment = "isolated_non_ci_probe"
+
+    return {
+        "execution_environment": execution_environment,
+        "execution_platform": {
+            "system": platform.system(),
+            "machine": platform.machine(),
+        },
+        "ci_acceptance_eligible": False,
+        "ci_hosted_provenance": github_hosted and not local_lab,
+    }
+
+
 async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
                            report_path: Path, expected_manifest: str,
                            structured_cost_mode: str | None = None,
                            semantic_case_id: str | None = None) -> dict:
-    if (os.environ.get("KAREN_CI_OLLAMA_LATENCY_PROOF") != "enabled"
-            or timeout_seconds != _LATENCY_SECONDS
-            or not re.fullmatch(r"[0-9a-f]{64}", expected_manifest)):
-        raise LiveInferenceProofError("isolated_latency_diagnostic_not_authorized")
-    if structured_cost_mode is not None and (
-        structured_cost_mode not in {"schema", "unconstrained", "compact", "formalization", "formalization-compact", "formalization-typed"}
-        or os.environ.get("KAREN_CI_OLLAMA_SCHEDULING_PROOF") != "enabled"
-        or os.environ.get("GITHUB_ACTIONS") != "true"
-        or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
-    ):
-        raise LiveInferenceProofError("isolated_structured_cost_not_authorized")
+    provenance = _authorize_latency_diagnostic(
+        timeout_seconds=timeout_seconds,
+        expected_manifest=expected_manifest,
+        structured_cost_mode=structured_cost_mode,
+    )
     semantic_fixture = None
     formalization_mode = structured_cost_mode in {"formalization", "formalization-compact", "formalization-typed"}
     if formalization_mode and semantic_case_id is None:
@@ -1055,6 +1115,7 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
         "representative_resident": {"status": "not_run"},
         "structured_resident": {"status": "not_run"},
         "queue_duration_proven": False, "executed_model_revision_proven": False,
+        **provenance,
     }
     if structured_cost_mode is not None:
         report["structured_cost_mode"] = structured_cost_mode

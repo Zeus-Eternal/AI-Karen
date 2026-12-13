@@ -516,3 +516,120 @@ async def test_compact_diagnostic_never_claims_canonical_conformance(terminal_re
     assert result.get("synthetic_expected_label_matched", False) is (terminal_reason == "stop")
     assert result["generated_content_utf8_bytes"] == len(raw.encode())
     assert raw not in str(result)
+
+
+@pytest.mark.asyncio
+async def test_local_laboratory_diagnostic_admission_and_ci_mutual_exclusion(monkeypatch, tmp_path):
+    import json
+    import httpx
+    from scripts.ci import ollama_live_cancellation_probe as probe
+
+    manifest = "e" * 64
+    for var in (
+        "GITHUB_ACTIONS",
+        "RUNNER_ENVIRONMENT",
+        "KAREN_CI_OLLAMA_LATENCY_PROOF",
+        "KAREN_CI_OLLAMA_SCHEDULING_PROOF",
+        "KAREN_LOCAL_OLLAMA_DIAGNOSTIC",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    # Without opt-in, structured cost mode remains rejected.
+    with pytest.raises(probe.LiveInferenceProofError, match="isolated_latency_diagnostic_not_authorized"):
+        await probe.diagnose_latency(
+            base_url="http://127.0.0.1:11435/v1", model="fixture:latest",
+            timeout_seconds=30, report_path=tmp_path / "unauth.json",
+            expected_manifest=manifest, structured_cost_mode="compact",
+            semantic_case_id="quantity_support",
+        )
+
+    # Local lab opt-in is strictly prohibited inside GitHub Actions.
+    monkeypatch.setenv("KAREN_LOCAL_OLLAMA_DIAGNOSTIC", "enabled")
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    with pytest.raises(probe.LiveInferenceProofError, match="local_laboratory_diagnostic_prohibited_in_ci"):
+        await probe.diagnose_latency(
+            base_url="http://127.0.0.1:11435/v1", model="fixture:latest",
+            timeout_seconds=30, report_path=tmp_path / "ci-block.json",
+            expected_manifest=manifest, structured_cost_mode="compact",
+            semantic_case_id="quantity_support",
+        )
+
+    # Mixing local lab and CI scheduling env flags is rejected as ambiguous.
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setenv("KAREN_CI_OLLAMA_SCHEDULING_PROOF", "enabled")
+    with pytest.raises(probe.LiveInferenceProofError, match="ambiguous_diagnostic_execution_environment"):
+        await probe.diagnose_latency(
+            base_url="http://127.0.0.1:11435/v1", model="fixture:latest",
+            timeout_seconds=30, report_path=tmp_path / "ambiguous.json",
+            expected_manifest=manifest, structured_cost_mode="compact",
+            semantic_case_id="quantity_support",
+        )
+
+    # Clean local laboratory execution succeeds with explicit non-CI provenance.
+    monkeypatch.delenv("KAREN_CI_OLLAMA_SCHEDULING_PROOF", raising=False)
+    resident = False
+    raw = '{"label":"supported","evidence_ordinals":[0]}'
+
+    def handler(request):
+        nonlocal resident
+        if request.url.path == "/api/tags":
+            return httpx.Response(200, json={"models": [
+                {"name": "fixture:latest", "model": "fixture:latest", "digest": manifest},
+            ]})
+        if request.url.path == "/api/ps":
+            return httpx.Response(200, json={"models": [
+                {"name": "fixture:latest", "size": 123}
+            ] if resident else []})
+        if request.url.path == "/api/generate":
+            resident = False
+            return httpx.Response(200, json={})
+        payload = json.loads(request.content)
+        resident = True
+        if payload.get("stream"):
+            terminal = _native_latency_payload()
+            terminal["message"]["content"] = ""
+            events = [
+                {"model": "fixture:latest", "done": False, "message": {"role": "assistant", "content": raw}},
+                terminal,
+            ]
+            return httpx.Response(200, content="\n".join(json.dumps(e) for e in events).encode())
+        return httpx.Response(200, json=_native_latency_payload())
+
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        probe.httpx,
+        "AsyncClient",
+        lambda **kwargs: original_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    report_path = tmp_path / "local-lab.json"
+    report = await probe.diagnose_latency(
+        base_url="http://127.0.0.1:11435/v1", model="fixture:latest",
+        timeout_seconds=30, report_path=report_path, expected_manifest=manifest,
+        structured_cost_mode="compact", semantic_case_id="quantity_support",
+    )
+    assert report["execution_environment"] == "local_laboratory_not_ci_acceptance"
+    assert report["ci_hosted_provenance"] is False
+    assert report["ci_acceptance_eligible"] is False
+    assert report["governed_execution_proven"] is False
+    assert report["production_qualification"] is False
+    assert report["execution_platform"]["system"]
+    assert report["execution_platform"]["machine"]
+    assert report["structured_resident"]["status"] == "observed"
+    assert report["structured_resident"]["observed_label"] == "supported"
+    assert report["structured_resident"]["synthetic_expected_label_matched"] is True
+
+    # Hosted CI admission remains functional and stamps hosted provenance.
+    monkeypatch.delenv("KAREN_LOCAL_OLLAMA_DIAGNOSTIC", raising=False)
+    monkeypatch.setenv("KAREN_CI_OLLAMA_LATENCY_PROOF", "enabled")
+    monkeypatch.setenv("KAREN_CI_OLLAMA_SCHEDULING_PROOF", "enabled")
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("RUNNER_ENVIRONMENT", "github-hosted")
+    ci_report = await probe.diagnose_latency(
+        base_url="http://127.0.0.1:11434/v1", model="fixture:latest",
+        timeout_seconds=30, report_path=tmp_path / "ci-lab.json", expected_manifest=manifest,
+        structured_cost_mode="compact", semantic_case_id="quantity_support",
+    )
+    assert ci_report["execution_environment"] == "github_hosted_ci"
+    assert ci_report["ci_hosted_provenance"] is True
+    assert ci_report["ci_acceptance_eligible"] is False
+
