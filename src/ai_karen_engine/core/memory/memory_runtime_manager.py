@@ -9,6 +9,7 @@ backend-neutral contracts; platform implementations are wired here.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -77,13 +78,20 @@ class MemoryRuntimeManager:
         self._shadow_evaluator = shadow_evaluator or MemoryShadowEvaluator(
             self._formation_evaluator
         )
+        # Readiness evidence must describe the actual composed adapters. A
+        # replaced or injected service cannot borrow the default PG proof.
+        self._readiness_components = (
+            (self._neuro_recall, self._formation_service, self._control_service)
+            if recall_service is None and formation_service is None and control_service is None
+            else None
+        )
 
     @property
     def control_service(self) -> MemoryControlService:
         return self._control_service
 
     def readiness_status(self) -> dict[str, Any]:
-        """Canonical public readiness contract for memory subsystem health probes."""
+        """Component construction status only, not operational health."""
         components = {
             "control_service": self._control_service is not None,
             "recall_service": self._neuro_recall is not None,
@@ -94,8 +102,79 @@ class MemoryRuntimeManager:
         return {
             "ready": ready,
             "components": components,
+            "scope": "component_initialization_only",
             "reason": None if ready else f"missing_memory_components:{','.join(missing)}",
         }
+
+    async def operational_readiness(self) -> dict[str, Any]:
+        """Observe backing infrastructure without user data or memory mutations.
+
+        This is a necessary readiness gate, not a proof of scoped recall,
+        formation, writeback, consent, projection recovery or deletion.
+        Those operations require their own authorized executable journeys.
+        """
+        from ai_karen_engine.platform.memory.postgres.readiness import (
+            probe_memory_ledger_schema,
+        )
+
+        initialization = self.readiness_status()
+        checks = {"components": initialization["ready"], "ledger_schema": False,
+                  "stm_connection": False}
+        def report(reason: str | None) -> dict[str, Any]:
+            return {
+                "ready": reason is None and all(checks.values()),
+                "scope": "memory_infrastructure_only",
+                "checks": dict(checks),
+                "reason": reason,
+                "unverified_operations": [
+                    "authorized_recall", "durable_formation", "writeback",
+                    "projection_recovery", "consent_enforcement", "deletion",
+                ],
+            }
+
+        if not initialization["ready"]:
+            return report(initialization["reason"])
+        composed = self._readiness_components
+        if composed is None or any(
+            actual is not expected
+            for actual, expected in zip(
+                (self._neuro_recall, self._formation_service, self._control_service), composed,
+            )
+        ):
+            return report("memory_adapter_readiness_unverified")
+        stm = self._stm
+        probe_stm = getattr(stm, "probe_connection_readiness", None)
+        if not callable(probe_stm):
+            return report("memory_stm_readiness_unavailable")
+
+        async def observe(probe: Any) -> bool:
+            try:
+                # Same short dependency-observation budget as Redis durability.
+                async with asyncio.timeout(3.0):
+                    return await probe() is True
+            except Exception as exc:
+                logger.debug("memory_infrastructure_probe_failed", extra={
+                    "error_type": type(exc).__name__,
+                })
+                return False
+
+        checks["ledger_schema"], checks["stm_connection"] = await asyncio.gather(
+            observe(probe_memory_ledger_schema), observe(probe_stm),
+        )
+        # A compatibility setter or backing replacement during observation
+        # invalidates the result rather than publishing stale readiness.
+        if self._stm is not stm or any(
+            actual is not expected
+            for actual, expected in zip(
+                (self._neuro_recall, self._formation_service, self._control_service), composed,
+            )
+        ):
+            return report("memory_adapter_readiness_unverified")
+        if not checks["ledger_schema"]:
+            return report("memory_ledger_schema_unavailable")
+        if not checks["stm_connection"]:
+            return report("memory_stm_connection_unavailable")
+        return report(None)
 
     @staticmethod
     def _build_stm() -> Any:
