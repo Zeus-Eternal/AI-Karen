@@ -795,3 +795,43 @@ def test_kperf01b2c_discovery_to_handoff_residency_is_scoped_and_fenced(monkeypa
     assert registry.workload_residency_signature(endpoint, **lookup) is None
     assert registry.recommend_workload_duration(**args) is None
 
+def test_kperf01b2c_duplicate_refresh_and_failure_do_not_publish_stale_residency(monkeypatch):
+    from ai_karen_engine.core.expression import settings as expression_settings
+    from ai_karen_engine.core.model_runtime import provider_registry_service, provider_execution
+
+    config = ExpressionSettings(policies=ExpressionPolicyConfig(adaptive_timeout_enabled=True))
+    monkeypatch.setattr(expression_settings, "get_expression_settings", lambda: config)
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1")
+    registry = provider_registry_service.ProviderRegistryService()
+    endpoint = registry.get_provider_endpoint("ollama-local")
+    assert endpoint is not None
+    args = dict(tenant_id="tenant", user_id="user",
+                authorized_discovery_url="http://127.0.0.1:11434")
+    lookup = dict(tenant_id="tenant", user_id="user", model_id="model",
+                  registration=registry.capture_endpoint_registration(endpoint))
+    calls = []
+
+    def inventory(url):
+        calls.append(url)
+        # A concurrent same-scope refresh cannot dispatch another read.
+        registry.refresh_workload_residency(**args)
+        return {"models": [{"name": "model", "digest": "a" * 64,
+                            "size": 100, "size_vram": 0, "context_length": 2048}]}
+
+    monkeypatch.setattr(provider_execution, "read_provider_inventory_json", inventory)
+    registry.refresh_workload_residency(**args)
+    assert len(calls) == 1
+    assert registry.workload_residency_signature(endpoint, **lookup) is not None
+
+    def unavailable(url):
+        raise RuntimeError("inventory unavailable")
+
+    monkeypatch.setattr(provider_execution, "read_provider_inventory_json", unavailable)
+    with pytest.raises(RuntimeError, match="inventory unavailable"):
+        registry.refresh_workload_residency(**args)
+    assert registry.workload_residency_signature(endpoint, **lookup) is None
+    monkeypatch.setattr(provider_execution, "read_provider_inventory_json", inventory)
+    registry.refresh_workload_residency(**args)
+    assert len(calls) == 2
+    assert registry.workload_residency_signature(endpoint, **lookup) is not None
+
