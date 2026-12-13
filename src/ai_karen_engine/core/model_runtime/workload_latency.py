@@ -24,6 +24,16 @@ FINALIZATION_RESERVE_MS = 5000
 
 
 @dataclass(frozen=True, slots=True)
+class WorkloadResidencySignature:
+    """Reported allocation at an inventory boundary, not execution placement."""
+
+    manifest_sha256: str
+    size_bytes: int
+    vram_bytes: int
+    context_length: int
+
+
+@dataclass(frozen=True, slots=True)
 class WorkloadLatencyObservation:
     tenant_id: str
     user_id: str
@@ -37,6 +47,7 @@ class WorkloadLatencyObservation:
     output_limit: int
     elapsed_ms: float
     observed_at: float
+    residency: WorkloadResidencySignature | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +91,7 @@ class WorkloadLatencyWindow:
             ))
             or sample.registration is None
             or sample.transport not in {"text", "sse"}
+            or (sample.residency is not None and type(sample.residency) is not WorkloadResidencySignature)
             or type(sample.input_bytes) is not int
             or not 0 < sample.input_bytes <= 2_000_000
             or type(sample.output_count) is not int
@@ -107,6 +119,7 @@ class WorkloadLatencyWindow:
         provider_id: str, model_id: str, registration: object,
         transport: str, input_bytes: int, output_limit: int,
         baseline_ms: int, endpoint_timeout_ms: int,
+        residency: WorkloadResidencySignature | None = None,
     ) -> WorkloadDurationRecommendation | None:
         if (
             not all(isinstance(value, str) and value for value in (
@@ -137,7 +150,8 @@ class WorkloadLatencyWindow:
                 row.tenant_id != tenant_id or row.user_id != user_id
                 or row.request_id == request_id or row.provider_id != provider_id
                 or row.model_id != model_id or row.registration is not registration
-                or row.transport != transport or row.input_bytes < input_bytes
+                or row.transport != transport or row.residency != residency
+                or row.input_bytes < input_bytes
                 or row.output_limit < output_limit
                 or row.output_count * MAX_EXTRAPOLATION < output_limit
             ):
@@ -155,4 +169,6 @@ class WorkloadLatencyWindow:
             duration_ms=duration, sample_count=len(per_request),
             estimated_transport_ms=transport_ms,
             transport_cap_limited=predicted > endpoint_timeout_ms,
+            source=("scoped_http_residency_cohort_v2" if residency is not None
+                    else "scoped_http_workload_v1"),
         )
