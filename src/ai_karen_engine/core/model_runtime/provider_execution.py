@@ -181,6 +181,48 @@ class _HttpExecutionObservation:
         if self.response_status is not None and 200 <= self.response_status < 300:
             self._record("success")
 
+    def record_workload_completion(
+        self, result: ProviderExecutionResult, *, messages, requested_model: str | None,
+        max_tokens: int,
+    ) -> None:
+        """Publish only observed normal shared-local HTTP completions."""
+        try:
+            from ai_karen_engine.core.expression.settings import get_expression_settings
+            from ai_karen_engine.core.model_runtime.provider_registry_service import get_provider_registry_service
+            from ai_karen_engine.core.model_runtime.workload_latency import (
+                WorkloadLatencyObservation, message_content_bytes,
+            )
+            from ai_karen_engine.platform.observability.context import get_correlation_context
+
+            if not (
+                get_expression_settings().policies.adaptive_timeout_enabled
+                and self.shared and self.registration is not None
+                and self.endpoint.locality is Locality.LOCAL
+                and self.started is not None and self.wire_base_url
+                and self.response_status is not None and 200 <= self.response_status < 300
+                and requested_model and requested_model != "auto"
+                and result.model == requested_model and result.provider_id == self.endpoint.provider_id
+                and result.finish_reason == "stop" and result.usage
+            ):
+                return
+            ctx = get_correlation_context()
+            input_bytes = message_content_bytes(messages)
+            if not (ctx.tenant_id and ctx.user_id and ctx.request_id and input_bytes):
+                return
+            get_provider_registry_service().record_workload_latency(
+                self.endpoint, WorkloadLatencyObservation(
+                    tenant_id=ctx.tenant_id, user_id=ctx.user_id, request_id=ctx.request_id,
+                    provider_id=self.endpoint.provider_id, model_id=requested_model,
+                    registration=self.registration, transport=self.transport,
+                    input_bytes=input_bytes, output_count=result.usage.get("completion_tokens", 0),
+                    output_limit=max_tokens, elapsed_ms=(time.perf_counter() - self.started) * 1000,
+                    observed_at=time.monotonic(),
+                ), wire_base_url=self.wire_base_url,
+            )
+        except Exception:
+            # Advisory evidence cannot interrupt model execution.
+            return
+
     def __exit__(
         self, exc_type: type[BaseException] | None,
         exc: BaseException | None, traceback: TracebackType | None,
@@ -1096,6 +1138,10 @@ async def execute_provider_endpoint(
             )
             completed_monotonic = time.monotonic()
             observation.complete()
+            if response_schema is None:
+                observation.record_workload_completion(
+                    result, messages=messages, requested_model=model, max_tokens=max_tokens,
+                )
             return result, observation, completed_monotonic
 
     if admission is None:
@@ -1393,14 +1439,15 @@ async def stream_provider_endpoint(
             raise ProviderExecutionError("provider_stream_unverified_completion")
 
         observation.complete()
-        yield ProviderStreamEvent(
-            kind="complete",
-            result=ProviderExecutionResult(
-                text=text,
-                model=actual_model,
-                provider_id=endpoint.provider_id,
-                runtime_engine=endpoint.runtime_engine.value,
-                usage=usage or None,
-                finish_reason=finish_reason,
-            ),
+        result = ProviderExecutionResult(
+            text=text,
+            model=actual_model,
+            provider_id=endpoint.provider_id,
+            runtime_engine=endpoint.runtime_engine.value,
+            usage=usage or None,
+            finish_reason=finish_reason,
         )
+        observation.record_workload_completion(
+            result, messages=messages, requested_model=model, max_tokens=max_tokens,
+        )
+        yield ProviderStreamEvent(kind="complete", result=result)
