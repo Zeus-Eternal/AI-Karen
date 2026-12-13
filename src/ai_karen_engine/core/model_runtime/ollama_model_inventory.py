@@ -116,6 +116,10 @@ def parse_ollama_running_inventory(
     the existing revision parser rather than concealing ambiguity.
     """
     revisions = parse_ollama_revision_inventory(payload)
+    # Narrow the wire envelope for typed consumers. The shared revision
+    # parser has already validated every model identity and record shape.
+    if not isinstance(payload, Mapping) or not isinstance(payload.get("models"), list):
+        raise ValueError("invalid Ollama revision inventory")
     by_name = {row.model_id: row for row in revisions}
     observed: dict[str, OllamaRunningModelObservation] = {}
     for item in payload["models"]:
