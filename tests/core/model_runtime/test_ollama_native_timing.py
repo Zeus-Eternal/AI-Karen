@@ -87,3 +87,60 @@ def test_existing_native_diagnostic_uses_canonical_projection():
         _latency_metrics(_terminal(eval_duration=-1), "fixture:latest")
     with pytest.raises(LiveInferenceProofError, match="native_latency_terminal_unverified"):
         _latency_metrics(_terminal(model="other"), "fixture:latest")
+
+def _pair_fixture():
+    cold = {
+        "status": "observed", "pre_request_residency": "not_listed",
+        "wall_ms": 11000.0, **_parse(_terminal()).to_diagnostics(),
+    }
+    resident = {
+        "status": "observed", "pre_request_residency": "listed",
+        "wall_ms": 9000.0, **_parse(_terminal(
+            total_duration=8_000_000_000, load_duration=500_000_000,
+        )).to_diagnostics(),
+    }
+    return {"revision_consistent": True, "cold": cold, "resident": resident}
+
+
+def test_native_pair_comparison_preserves_phase_deltas_without_causal_claim():
+    from scripts.ci.ollama_live_cancellation_probe import _compare_native_residency_pair
+
+    report = _pair_fixture()
+    comparison = _compare_native_residency_pair(report)
+    assert comparison["status"] == "observed"
+    assert comparison["cold_minus_resident_ms"] == {
+        "wall_ms": 2000.0, "total_duration_ms": 2000.0,
+        "load_duration_ms": 1500.0, "prompt_eval_duration_ms": 0.0,
+        "eval_duration_ms": 0.0,
+    }
+    assert comparison["same_reported_prompt_count"] is True
+    assert comparison["same_reported_generated_count"] is True
+    assert comparison["causal_load_savings_proven"] is False
+    assert comparison["queue_duration_proven"] is False
+    report["resident"]["generated_tokens"] = 30
+    assert _compare_native_residency_pair(report)["same_reported_generated_count"] is False
+
+
+@pytest.mark.parametrize("mutation", [
+    {"revision_consistent": False},
+    {"resident": {"status": "deadline_exceeded"}},
+    {"resident": {"finish_reason": "length"}},
+    {"resident": {"pre_request_residency": "unknown"}},
+    {"resident": {"wall_ms": float("inf")}},
+    {"resident": {"load_duration_ms": True}},
+    {"resident": {"wall_ms": 10**1000}},
+    {"cold": {"generated_tokens": 0}},
+])
+def test_native_pair_comparison_rejects_unverified_or_censored_trials(mutation):
+    from scripts.ci.ollama_live_cancellation_probe import _compare_native_residency_pair
+
+    report = _pair_fixture()
+    for key, value in mutation.items():
+        if isinstance(value, dict):
+            report[key].update(value)
+        else:
+            report[key] = value
+    comparison = _compare_native_residency_pair(report)
+    assert comparison["status"] == "unavailable"
+    assert "cold_minus_resident_ms" not in comparison
+
