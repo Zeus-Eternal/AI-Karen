@@ -236,39 +236,18 @@ _LATENCY_PROMPT = "In one sentence, explain what a lighthouse does for ships at 
 def _latency_metrics(
     payload: dict, model: str, *, content_observed: bool = False,
 ) -> dict:
-    message = payload.get("message")
-    if not (
-        payload.get("model") == model and payload.get("done") is True
-        and payload.get("done_reason") in ("stop", "length")
-        and isinstance(message, dict) and message.get("role") == "assistant"
-        and isinstance(message.get("content"), str)
-        and (content_observed or message["content"].strip())
-    ):
-        raise LiveInferenceProofError("native_latency_terminal_unverified")
-    keys = ("total_duration", "load_duration", "prompt_eval_duration",
-            "eval_duration", "prompt_eval_count", "eval_count")
-    if any(type(payload.get(key)) is not int or payload[key] < 0
-           or payload[key] > 10**15 for key in keys):
-        raise LiveInferenceProofError("native_latency_metrics_unverified")
-    if not 0 < payload["eval_count"] <= _LATENCY_OUTPUT_TOKENS:
-        raise LiveInferenceProofError("native_latency_metrics_unverified")
-    if any(payload[key] > payload["total_duration"]
-           for key in ("load_duration", "prompt_eval_duration", "eval_duration")):
-        raise LiveInferenceProofError("native_latency_metrics_unverified")
-    result = {key + "_ms": round(payload[key] / 1_000_000, 3)
-              for key in keys[:4]}
-    result.update(prompt_tokens=payload["prompt_eval_count"],
-                  generated_tokens=payload["eval_count"],
-                  finish_reason=payload["done_reason"])
-    for prefix, count, duration in (
-        ("prompt", "prompt_eval_count", "prompt_eval_duration"),
-        ("generation", "eval_count", "eval_duration"),
-    ):
-        result[prefix + "_tokens_per_second"] = (
-            round(payload[count] * 1_000_000_000 / payload[duration], 3)
-            if payload[duration] > 0 else None
+    from ai_karen_engine.core.model_runtime.ollama_native_timing import (
+        NativeTimingEvidenceError, parse_ollama_native_timing,
+    )
+
+    try:
+        observation = parse_ollama_native_timing(
+            payload, model=model, max_output_tokens=_LATENCY_OUTPUT_TOKENS,
+            content_observed=content_observed,
         )
-    return result
+    except NativeTimingEvidenceError as exc:
+        raise LiveInferenceProofError(str(exc)) from None
+    return observation.to_diagnostics()
 
 
 def _representative_latency_messages() -> list[dict[str, str]]:
@@ -1073,7 +1052,11 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
                 if (await _is_loaded(native, model))[0]:
                     raise LiveInferenceProofError("native_latency_cold_unverified")
             report["manifest_sha256"] = before
-            report["cold"] = await _measure_native_latency(native, model)
+            report["cold"] = {
+                **await _measure_native_latency(native, model),
+                "pre_request_residency": "not_listed",
+                "residency_scope": "native_inventory_before_dispatch_not_execution_attestation",
+            }
             # A cancelled or invalid request is not known to have retired.
             # Do not dispatch another trial after such a result.
             if report["cold"]["status"] == "observed":
@@ -1084,7 +1067,11 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
                     if resident:
                         report["resident"] = {"status": "eligible"}
                 if report["resident"]["status"] == "eligible":
-                    report["resident"] = await _measure_native_latency(native, model)
+                    report["resident"] = {
+                        **await _measure_native_latency(native, model),
+                        "pre_request_residency": "listed",
+                        "residency_scope": "native_inventory_before_dispatch_not_execution_attestation",
+                    }
             # Compare the completed small resident request with a synthetic
             # assembled-shape request. Never dispatch after an uncertain
             # terminal, lost residency, or changed installed manifest.
