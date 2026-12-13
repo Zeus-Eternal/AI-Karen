@@ -238,9 +238,10 @@ else
   daemon_backend_label="native_local_ollama_serve"
 fi
 
-# The port availability preflight is not a lease. Check the actual listener
-# before contacting it; a failed child startup must never authorize unload/pull
-# against a different daemon. This is boundary evidence, not an atomic socket lease.
+# The port availability preflight is not a lease. Check actual endpoint
+# ownership before contacting it; a failed child startup or replaced container
+# must never authorize unload/pull against a different daemon. This is boundary
+# evidence, not an atomic kernel socket lease.
 native_listener_owned() {
   [[ "$backend" == native ]] || return 0
   [[ "$trial_pid" =~ ^[0-9]+$ ]] && kill -0 "$trial_pid" 2>/dev/null || return 1
@@ -257,9 +258,53 @@ native_listener_owned() {
   [[ "$owners" -eq 1 && "$sockets" -eq 1 ]]
 }
 
-require_native_listener() {
-  if ! native_listener_owned; then
-    echo "native diagnostic loopback listener ownership unverified" >&2
+docker_container_owned() {
+  [[ "$backend" == docker ]] || return 0
+  [[ "$trial_id" =~ ^[0-9a-f]{64}$ && "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+  "$python_bin" - "$trial_id" "$image_id" "$port" <<'PY' >/dev/null 2>&1
+import json, subprocess, sys
+container_id, expected_image, port = sys.argv[1], sys.argv[2], sys.argv[3]
+proc = subprocess.run(
+    ["docker", "inspect", "--type", "container", container_id],
+    capture_output=True, text=True, timeout=5, check=False,
+)
+if proc.returncode != 0:
+    sys.exit(1)
+rows = json.loads(proc.stdout)
+if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+    sys.exit(1)
+c = rows[0]
+bindings = ((c.get("NetworkSettings") or {}).get("Ports") or {}).get("11434/tcp")
+ok = (
+    c.get("Id") == container_id
+    and isinstance(c.get("State"), dict)
+    and c["State"].get("Running") is True
+    and c.get("Image") == expected_image
+    and isinstance(bindings, list)
+    and len(bindings) == 1
+    and isinstance(bindings[0], dict)
+    and bindings[0].get("HostIp") == "127.0.0.1"
+    and bindings[0].get("HostPort") == port
+)
+sys.exit(0 if ok else 1)
+PY
+}
+
+endpoint_owned() {
+  if [[ "$backend" == docker ]]; then
+    docker_container_owned
+  else
+    native_listener_owned
+  fi
+}
+
+require_endpoint_ownership() {
+  if ! endpoint_owned; then
+    if [[ "$backend" == docker ]]; then
+      echo "docker diagnostic container ownership unverified" >&2
+    else
+      echo "native diagnostic loopback listener ownership unverified" >&2
+    fi
     return 1
   fi
 }
@@ -500,10 +545,15 @@ report = {
     "git_dirty": git_dirty == "true",
     "loopback_port": int(port),
     "volume_scope": volume_scope,
+    "model_store_write_protection": (
+        "no_pull_requested_by_adapter_not_os_readonly_enforcement"
+        if volume_scope == "explicit_existing_model_store_fresh_daemon_per_trial"
+        else "diagnostic_owned_model_store"
+    ),
     "manifest_expectation_source": manifest_expectation_source,
     "listener_ownership_scope": (
         "boundary_lsof_pid_check_not_atomic_socket_lease"
-        if backend == "native" else "dedicated_docker_container_port_publish"
+        if backend == "native" else "boundary_docker_container_inspect_not_atomic_socket_lease"
     ),
     "model": os.environ["OLLAMA_CI_MODEL"],
     **({"image_pin": os.environ["OLLAMA_CI_IMAGE"], "image_id": image_id} if image_id else {"ollama_version": daemon_version}),
@@ -610,7 +660,7 @@ PY
         echo "native diagnostic daemon exited before readiness" >&2
         exit 1
       fi
-      if native_listener_owned && curl --noproxy "*" --max-redirs 0 --fail --silent --max-time 3 --max-filesize 4194304 \
+      if endpoint_owned && curl --noproxy "*" --max-redirs 0 --fail --silent --max-time 3 --max-filesize 4194304 \
         "http://127.0.0.1:$port/api/tags" >/dev/null; then
         ready=true
         break
@@ -618,14 +668,14 @@ PY
       sleep 1
     done
     [[ "$ready" == true ]]
-    require_native_listener
+    require_endpoint_ownership
 
     if ! model_installed; then
       if [[ "$backend" == native && "$volume_scope" == explicit_existing_model_store_fresh_daemon_per_trial ]]; then
         echo "model missing from explicit existing model store; refusing to pull into it" >&2
         exit 1
       fi
-      require_native_listener
+      require_endpoint_ownership
       echo "Pulling model $OLLAMA_CI_MODEL into laboratory store..."
       if [[ "$backend" == docker ]]; then
         docker exec "$trial_id" ollama pull "$OLLAMA_CI_MODEL"
@@ -633,7 +683,7 @@ PY
         OLLAMA_HOST="127.0.0.1:$port" "$ollama_bin" pull "$OLLAMA_CI_MODEL"
       fi
     fi
-    require_native_listener
+    require_endpoint_ownership
     observed_manifest="$(capture_manifest)"
     [[ "$observed_manifest" =~ ^[0-9a-f]{64}$ ]]
     if [[ -z "$expected_manifest" ]]; then
@@ -666,17 +716,30 @@ else:
 Path(path).write_text(json.dumps(payload, sort_keys=True, indent=2) + "\n")
 PY
 
-    require_native_listener
+    require_endpoint_ownership
     snapshot_host "$arm/host-before.json"
-    require_native_listener
-    KAREN_LOCAL_OLLAMA_DIAGNOSTIC=enabled \
-    KAREN_LOCAL_OLLAMA_BACKEND="$backend" \
-    KAREN_LOCAL_OLLAMA_EXPECTED_PID="$trial_pid" \
-      "$python_bin" "$exec_root/scripts/ci/ollama_live_cancellation_probe.py" \
-        --diagnose-latency --base-url "http://127.0.0.1:$port/v1" \
-        --model "$OLLAMA_CI_MODEL" --timeout-seconds 30 \
-        --expected-manifest "$expected_manifest" --report "$arm/latency.json" "${cost_args[@]}" >/dev/null
-    require_native_listener
+    require_endpoint_ownership
+    if [[ "$backend" == docker ]]; then
+      env -u KAREN_LOCAL_OLLAMA_EXPECTED_PID \
+        KAREN_LOCAL_OLLAMA_DIAGNOSTIC=enabled \
+        KAREN_LOCAL_OLLAMA_BACKEND=docker \
+        KAREN_LOCAL_OLLAMA_EXPECTED_CONTAINER="$trial_id" \
+        KAREN_LOCAL_OLLAMA_EXPECTED_IMAGE="$image_id" \
+        "$python_bin" "$exec_root/scripts/ci/ollama_live_cancellation_probe.py" \
+          --diagnose-latency --base-url "http://127.0.0.1:$port/v1" \
+          --model "$OLLAMA_CI_MODEL" --timeout-seconds 30 \
+          --expected-manifest "$expected_manifest" --report "$arm/latency.json" "${cost_args[@]}" >/dev/null
+    else
+      env -u KAREN_LOCAL_OLLAMA_EXPECTED_CONTAINER -u KAREN_LOCAL_OLLAMA_EXPECTED_IMAGE \
+        KAREN_LOCAL_OLLAMA_DIAGNOSTIC=enabled \
+        KAREN_LOCAL_OLLAMA_BACKEND=native \
+        KAREN_LOCAL_OLLAMA_EXPECTED_PID="$trial_pid" \
+        "$python_bin" "$exec_root/scripts/ci/ollama_live_cancellation_probe.py" \
+          --diagnose-latency --base-url "http://127.0.0.1:$port/v1" \
+          --model "$OLLAMA_CI_MODEL" --timeout-seconds 30 \
+          --expected-manifest "$expected_manifest" --report "$arm/latency.json" "${cost_args[@]}" >/dev/null
+    fi
+    require_endpoint_ownership
     snapshot_host "$arm/host-after.json"
 
     "$python_bin" - "$arm/latency.json" "$expected_manifest" "${cost_args[@]}" <<'PY'
@@ -709,7 +772,7 @@ if len(sys.argv) > 3:
         assert report["production_qualification"] is False
 PY
 
-    require_native_listener
+    require_endpoint_ownership
     [[ "$(capture_manifest)" == "$expected_manifest" ]]
     if [[ "$backend" == docker ]]; then
       docker rm -f "$trial_id" >/dev/null

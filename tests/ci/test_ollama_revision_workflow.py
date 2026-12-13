@@ -1635,7 +1635,32 @@ elif args[0] == "create":
     (root / "slots").write_text(slots)
     print(os.environ["FIXTURE_CONTAINER"])
 elif args[0] == "inspect":
-    if "{{.Image}}" in args:
+    if "--type" in args and "container" in args:
+        mode = os.environ.get("FIXTURE_DOCKER_INSPECT_MODE", "owned")
+        port = os.environ.get("KAREN_LOCAL_OLLAMA_PORT", "18435")
+        img = os.environ["FIXTURE_IMAGE"]
+        running = True
+        host_ip = "127.0.0.1"
+        host_port = port
+        if mode == "wrong_image":
+            img = "sha256:" + "0" * 64
+        elif mode == "wrong_port":
+            host_port = "19999"
+        elif mode == "stopped":
+            running = False
+        elif mode == "replace_after_ready":
+            cnt_path = root / "docker-inspect-count"
+            n = int(cnt_path.read_text()) + 1 if cnt_path.exists() else 1
+            cnt_path.write_text(str(n))
+            if n > 2:
+                running = False
+        print(json.dumps([{
+            "Id": os.environ["FIXTURE_CONTAINER"],
+            "Image": img,
+            "State": {"Running": running},
+            "NetworkSettings": {"Ports": {"11434/tcp": [{"HostIp": host_ip, "HostPort": host_port}]}},
+        }]))
+    elif "{{.Image}}" in args:
         print(os.environ["FIXTURE_IMAGE"])
     elif "{{.HostConfig.NanoCpus}}" in " ".join(args):
         print("0 0 ")
@@ -1652,6 +1677,16 @@ if args and args[0].endswith("ollama_live_cancellation_probe.py"):
     assert os.environ.get("KAREN_LOCAL_OLLAMA_DIAGNOSTIC") == "enabled"
     assert os.environ.get("GITHUB_ACTIONS") != "true"
     assert os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
+    backend = os.environ.get("KAREN_LOCAL_OLLAMA_BACKEND")
+    assert backend in {{"docker", "native"}}
+    if backend == "docker":
+        assert os.environ.get("KAREN_LOCAL_OLLAMA_EXPECTED_CONTAINER") == os.environ["FIXTURE_CONTAINER"]
+        assert os.environ.get("KAREN_LOCAL_OLLAMA_EXPECTED_IMAGE") == os.environ["FIXTURE_IMAGE"]
+        assert not os.environ.get("KAREN_LOCAL_OLLAMA_EXPECTED_PID")
+    else:
+        assert os.environ.get("KAREN_LOCAL_OLLAMA_EXPECTED_PID", "").isdigit()
+        assert not os.environ.get("KAREN_LOCAL_OLLAMA_EXPECTED_CONTAINER")
+        assert not os.environ.get("KAREN_LOCAL_OLLAMA_EXPECTED_IMAGE")
     with (root / "calls.jsonl").open("a") as stream:
         stream.write(json.dumps(["probe", *args]) + "\\n")
     report_path = Path(args[args.index("--report") + 1])
@@ -1749,9 +1784,26 @@ os.execv({sys.executable!r}, [{sys.executable!r}, *args])
             self.assertFalse(experiment["ci_hosted_provenance"])
             self.assertFalse(experiment["ci_acceptance_eligible"])
             self.assertEqual(experiment["loopback_port"], 18435)
+            self.assertEqual(
+                experiment["listener_ownership_scope"],
+                "boundary_docker_container_inspect_not_atomic_socket_lease",
+            )
+            self.assertEqual(experiment["model_store_write_protection"], "diagnostic_owned_model_store")
             summary = json.loads((out_dir / "semantic-compact" / "summary.json").read_text())
             self.assertEqual(len(summary["trials"]), 4)
             self.assertEqual(experiment["manifest_expectation_source"], "first_observed_during_run_not_independent_pin")
+
+            # Docker container replacement mid-run fails closed and cleans up.
+            docker_repl_out = root / "out-docker-replace"
+            docker_repl = subprocess.run(
+                ["bash", str(script), "semantic-compact"], cwd=ROOT,
+                env={**env, "FIXTURE_DOCKER_INSPECT_MODE": "replace_after_ready",
+                     "KAREN_LOCAL_DIAG_OUT": str(docker_repl_out)},
+                text=True, capture_output=True, timeout=15,
+            )
+            self.assertNotEqual(docker_repl.returncode, 0)
+            self.assertIn("docker diagnostic container ownership unverified", docker_repl.stderr)
+            self.assertTrue((docker_repl_out / "termination.json").is_file())
 
             # Reusing an existing evidence directory must fail closed without dispatching.
             before = (root / "calls.jsonl").read_bytes()
@@ -1884,6 +1936,11 @@ else:
                                         env=shared_env, text=True, capture_output=True, timeout=15)
             self.assertNotEqual(shared_res.returncode, 0)
             self.assertIn("refusing to pull into it", shared_res.stderr)
+            shared_exp = json.loads((root / "out-shared-missing" / "semantic-compact" / "experiment.json").read_text())
+            self.assertEqual(
+                shared_exp["model_store_write_protection"],
+                "no_pull_requested_by_adapter_not_os_readonly_enforcement",
+            )
 
             # Independent expected manifest mismatch fails closed.
             mismatch_res = subprocess.run(
