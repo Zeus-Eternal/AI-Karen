@@ -550,6 +550,7 @@ class RuntimeDecisionPipeline:
                 },
             )
 
+        authorized_budget = policy.authorized_budget()
         allowed_modes = list(policy.allowed_reasoning_modes)
         requested_modes = list(cognitive.reasoning_modes)
         memory_write_requested = bool(
@@ -593,7 +594,9 @@ class RuntimeDecisionPipeline:
             topology=topology,
             reasoning_modes=allowed_modes,
             memory_write_allowed=memory_write_allowed,
-            time_budget_ms=min(cognitive.time_budget_ms, policy.authorized_duration_ms),
+            time_budget_ms=min(cognitive.time_budget_ms, authorized_budget.max_duration_ms),
+            max_steps=min(cognitive.max_steps, authorized_budget.max_reasoning_steps),
+            max_model_calls=min(cognitive.max_model_calls, authorized_budget.max_model_calls),
             required_capabilities=allowed_capabilities,
             forbidden_capabilities=list(
                 dict.fromkeys(
@@ -609,7 +612,8 @@ class RuntimeDecisionPipeline:
             policy_constraints={
                 **cognitive.policy_constraints,
                 "memory_write_authorized": memory_write_allowed,
-                "max_duration_ms": policy.authorized_duration_ms,
+                "max_duration_ms": authorized_budget.max_duration_ms,
+                "max_output_tokens": authorized_budget.max_output_tokens,
                 "max_tool_calls": policy.runtime_constraints.get(
                     "max_tool_calls", chat_tool_call_limit(cognitive.tool_requirements),
                 ),
