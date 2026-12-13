@@ -62,6 +62,9 @@ from ai_karen_engine.core.runtime.policy import (
 )
 
 
+LIVE_PROOF_DURATION_MS = 30_000
+
+
 class LiveStrategyProofError(RuntimeError):
     """A required observed, authorized execution receipt is absent."""
 
@@ -133,7 +136,8 @@ def require_authorized_execution(
         )
         and plan.budget.max_model_calls == 2
         and plan.budget.max_reasoning_steps >= 2
-        and plan.budget.max_duration_ms > 0
+        and type(plan.budget.max_duration_ms) is int
+        and plan.budget.max_duration_ms == LIVE_PROOF_DURATION_MS
         and plan.budget.max_output_tokens > 0
         and not plan.allowed_tools
         and not plan.allowed_plugins
@@ -395,6 +399,7 @@ async def _prepare_execution(
             permissions=list(principal.permissions),
             requested_reasoning_modes=modes,
             max_model_calls=2,
+            requested_duration_ms=LIVE_PROOF_DURATION_MS,
             risk_signals={"score": 0.0, "categories": []},
             execution_topology={
                 "reasoning_modes": modes,
