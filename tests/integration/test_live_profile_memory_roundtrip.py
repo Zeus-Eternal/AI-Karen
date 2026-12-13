@@ -11,9 +11,11 @@ import uuid
 from types import SimpleNamespace
 
 import pytest
+import pytest_asyncio
 from sqlalchemy import delete, select
 
 from ai_karen_engine.core.memory.signals import MemorySignal
+from ai_karen_engine.persistence.postgres import get_postgres_engine
 from ai_karen_engine.persistence.postgres.transactions import async_transaction_scope
 from ai_karen_engine.platform.memory.postgres.derived_projector import PostgresDerivedMemoryProjector
 from ai_karen_engine.platform.memory.postgres.ledger_models import MemoryEvent, ProfileFact
@@ -27,6 +29,15 @@ pytestmark = [
         reason="Requires an explicitly enabled, isolated migrated PostgreSQL test database",
     ),
 ]
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def retire_postgres_connections_on_owner_loop():
+    """Retire the shared test pool before pytest closes its owning event loop."""
+    try:
+        yield
+    finally:
+        await get_postgres_engine().async_engine.dispose()
 
 
 async def test_live_profile_name_roundtrip_scope_and_consent():
