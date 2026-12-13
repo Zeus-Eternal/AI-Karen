@@ -250,6 +250,51 @@ def _latency_metrics(
     return observation.to_diagnostics()
 
 
+def _compare_native_residency_pair(report: dict) -> dict:
+    """Compare the existing same-prompt pair without inferring causation.
+
+    Failed, truncated, unverified or revision-drifted trials cannot become
+    successful cold/warm comparisons. Differences are descriptive only:
+    output length, queueing, cache use and device work may still differ.
+    """
+    import math
+
+    scope = "isolated_same_prompt_native_pair_not_causal_or_production_proof"
+    unavailable = {"status": "unavailable", "scope": scope}
+    cold, resident = report.get("cold"), report.get("resident")
+    if not (
+        report.get("revision_consistent") is True
+        and isinstance(cold, dict) and isinstance(resident, dict)
+        and cold.get("status") == resident.get("status") == "observed"
+        and cold.get("finish_reason") == resident.get("finish_reason") == "stop"
+        and cold.get("pre_request_residency") == "not_listed"
+        and resident.get("pre_request_residency") == "listed"
+    ):
+        return unavailable
+    fields = ("wall_ms", "total_duration_ms", "load_duration_ms",
+              "prompt_eval_duration_ms", "eval_duration_ms")
+    for row in (cold, resident):
+        if any(type(row.get(key)) not in (int, float)
+               or not 0 <= row[key] <= 10**12 or not math.isfinite(row[key])
+               for key in fields):
+            return unavailable
+        if any(type(row.get(key)) is not int or not 0 <= row[key] <= 10**15
+               for key in ("prompt_tokens", "generated_tokens")):
+            return unavailable
+        if row["generated_tokens"] <= 0:
+            return unavailable
+    return {
+        "status": "observed", "scope": scope,
+        "cold_minus_resident_ms": {
+            key: round(cold[key] - resident[key], 3) for key in fields
+        },
+        "same_reported_prompt_count": cold["prompt_tokens"] == resident["prompt_tokens"],
+        "same_reported_generated_count": cold["generated_tokens"] == resident["generated_tokens"],
+        "causal_load_savings_proven": False,
+        "queue_duration_proven": False,
+    }
+
+
 def _representative_latency_messages() -> list[dict[str, str]]:
     """Synthetic ordinary-chat shape; never capture a consumer prompt.
 
@@ -1158,6 +1203,7 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
             report["diagnostic_status"] = "unavailable"
     if report["resident"]["status"] == "eligible":
         report["resident"] = {"status": "not_run"}
+    report["cold_resident_comparison"] = _compare_native_residency_pair(report)
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(json.dumps(report, sort_keys=True, indent=2) + "\n",
                            encoding="utf-8")
