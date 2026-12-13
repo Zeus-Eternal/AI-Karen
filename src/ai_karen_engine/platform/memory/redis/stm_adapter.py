@@ -134,6 +134,18 @@ class RedisSTMAdapter(STMPort):
     def degraded(self) -> bool:
         return self.redis.is_degraded()
 
+    async def probe_connection_readiness(self) -> bool:
+        """Verify the actual backing connection, not fallback-cache success.
+
+        No keys are read or written. This proves active connectivity only;
+        scoped STM writes, TTL and ordered episode semantics remain separate
+        operational acceptance tests.
+        """
+        if self.degraded():
+            return False
+        healthy = await self.redis.is_healthy()
+        return healthy is True and not self.degraded()
+
     # Narrow compatibility surface for MemoryFormationService's current
     # EpisodeStateStore protocol. The episode remains a Core semantic object;
     # Redis only stores it through the canonical STM slot.
