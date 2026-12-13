@@ -433,51 +433,90 @@ async def test_kinfra01_memory_subsystem_probe_uses_canonical_readiness_contract
     assert "_neuro_recall" not in probe_source
     assert "_formation_service" not in probe_source
 
-    ready_service = SimpleNamespace(
-        readiness_status=lambda: {
+    service = SimpleNamespace(
+        readiness_status=lambda: {"ready": True},
+        operational_readiness=AsyncMock(return_value={
+            "scope": "memory_infrastructure_only",
             "ready": True,
-            "components": {
-                "control_service": True,
-                "recall_service": True,
-                "formation_service": True,
-            },
+            "checks": {"components": True, "ledger_schema": True, "stm_connection": True},
             "reason": None,
-        }
+        }),
     )
     with patch(
         "ai_karen_engine.core.memory.runtime_gateway.resolve_memory_runtime",
-        new=AsyncMock(
-            return_value=MemoryRuntimeResolution(
-                available=True, service=ready_service, reason="ok"
-            )
-        ),
+        new=AsyncMock(return_value=MemoryRuntimeResolution(
+            available=True, service=service, reason="ok",
+        )),
     ):
         health = await MemorySubsystemProbe().check()
         assert health.status == DependencyStatus.HEALTHY
         assert health.reason is None
+        assert health.evidence_scope == "memory_infrastructure_only"
+        service.operational_readiness.assert_awaited_once()
 
-    not_ready_service = SimpleNamespace(
-        readiness_status=lambda: {
-            "ready": False,
-            "components": {
-                "control_service": True,
-                "recall_service": False,
-                "formation_service": True,
-            },
+        service.operational_readiness.return_value = {
+            "scope": "memory_infrastructure_only", "ready": False,
+            "checks": {"components": False, "ledger_schema": False, "stm_connection": False},
             "reason": "missing_memory_components:recall_service",
         }
-    )
-    with patch(
-        "ai_karen_engine.core.memory.runtime_gateway.resolve_memory_runtime",
-        new=AsyncMock(
-            return_value=MemoryRuntimeResolution(
-                available=True, service=not_ready_service, reason="ok"
-            )
-        ),
-    ):
         unhealthy = await MemorySubsystemProbe().check()
         assert unhealthy.status == DependencyStatus.UNHEALTHY
-        assert unhealthy.reason == "missing_memory_components:recall_service"
+        assert unhealthy.reason == "memory_components_not_ready"
+
+        # A constructed service alone, or a contradictory readiness result,
+        # cannot masquerade as observed infrastructure health.
+        service.operational_readiness.return_value = {
+            "scope": "memory_infrastructure_only", "ready": True,
+            "checks": {"components": True, "ledger_schema": False, "stm_connection": True},
+            "reason": None,
+        }
+        assert (await MemorySubsystemProbe().check()).status == DependencyStatus.UNHEALTHY
+        service.operational_readiness.side_effect = RuntimeError("private database DSN")
+        failure = await MemorySubsystemProbe().check()
+        assert failure.status == DependencyStatus.UNHEALTHY
+        assert failure.reason == "memory_operational_readiness_unavailable"
+        del service.operational_readiness
+        assert (await MemorySubsystemProbe().check()).status == DependencyStatus.UNHEALTHY
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ledger_ok,stm_ok,expected", [
+    (True, True, None),
+    (False, True, "memory_ledger_schema_unavailable"),
+    (True, False, "memory_stm_connection_unavailable"),
+])
+async def test_kinfra02_manager_observes_backing_infrastructure(
+    monkeypatch, ledger_ok, stm_ok, expected,
+):
+    from ai_karen_engine.core.memory.memory_runtime_manager import MemoryRuntimeManager
+    from ai_karen_engine.platform.memory.postgres import readiness
+
+    manager = object.__new__(MemoryRuntimeManager)
+    manager._neuro_recall = object()
+    manager._formation_service = object()
+    manager._control_service = object()
+    manager._readiness_components = (
+        manager._neuro_recall, manager._formation_service, manager._control_service,
+    )
+    manager._stm = SimpleNamespace(probe_connection_readiness=AsyncMock(return_value=stm_ok))
+    ledger = AsyncMock(return_value=ledger_ok)
+    monkeypatch.setattr(readiness, "probe_memory_ledger_schema", ledger)
+    result = await manager.operational_readiness()
+    assert result["ready"] is (expected is None)
+    assert result["reason"] == expected
+    assert result["scope"] == "memory_infrastructure_only"
+    assert "durable_formation" in result["unverified_operations"]
+    assert "authorized_recall" in result["unverified_operations"]
+    ledger.assert_awaited_once()
+    manager._stm.probe_connection_readiness.assert_awaited_once()
+
+    ledger.reset_mock()
+    manager._neuro_recall = object()
+    replaced = await manager.operational_readiness()
+    assert replaced["ready"] is False
+    assert replaced["reason"] == "memory_adapter_readiness_unverified"
+    ledger.assert_not_awaited()
+
 
 def test_kperf01b_workload_recommendation_is_scoped_bounded_and_evidence_based(monkeypatch):
     from dataclasses import replace
