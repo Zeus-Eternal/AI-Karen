@@ -56,7 +56,10 @@ def message_content_bytes(messages) -> int | None:
     for message in messages:
         if not isinstance(message, dict) or not isinstance(message.get("content"), str):
             return None
-        total += len(message["content"].encode("utf-8"))
+        try:
+            total += len(message["content"].encode("utf-8"))
+        except UnicodeError:
+            return None
         if total > 2_000_000:
             return None
     return total or None
@@ -82,8 +85,10 @@ class WorkloadLatencyWindow:
             or type(sample.output_count) is not int
             or type(sample.output_limit) is not int
             or not 0 < sample.output_count <= sample.output_limit <= 131072
+            or type(sample.elapsed_ms) not in {float, int}
             or not math.isfinite(sample.elapsed_ms)
             or not 0 < sample.elapsed_ms <= MAX_EXECUTION_TIMEOUT_MS
+            or type(sample.observed_at) not in {float, int}
             or not math.isfinite(sample.observed_at)
         ):
             return
@@ -91,6 +96,10 @@ class WorkloadLatencyWindow:
         if not 0 <= now - sample.observed_at <= WINDOW_SECONDS:
             return
         with self._lock:
+            self._samples = deque(
+                (row for row in self._samples if 0 <= now - row.observed_at <= WINDOW_SECONDS),
+                maxlen=MAX_OBSERVATIONS,
+            )
             self._samples.append(sample)
 
     def recommend(
@@ -113,7 +122,7 @@ class WorkloadLatencyWindow:
             return None
         now = time.monotonic()
         with self._lock:
-            # Purge expired evidence even if the process is otherwise idle.
+            # Expired evidence cannot contribute to a new recommendation.
             self._samples = deque(
                 (row for row in self._samples if 0 <= now - row.observed_at <= WINDOW_SECONDS),
                 maxlen=MAX_OBSERVATIONS,
