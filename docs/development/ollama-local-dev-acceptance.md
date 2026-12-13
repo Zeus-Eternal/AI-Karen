@@ -322,6 +322,19 @@ bash scripts/ci/ollama_local_diagnostic.sh semantic-formalization-compact
 
 Use `KAREN_LOCAL_OLLAMA_BACKEND=docker` (default) for digest-pinned Linux container parity and `OLLAMA_CI_MODEL=qwen3:4b-instruct` (default) for hosted-reference model matching. Local laboratory evidence is explicitly non-admissible for governed runtime acceptance (`ci_acceptance_eligible: false`, `governed_execution_proven: false`, `production_qualification: false`). Production HOLD.
 
+### KPERF / KINFRA / KIQ — Laboratory Isolation, Runtime Governance, Durable Projection & Transfer Comparison
+
+Reconciled three staged branches cleanly onto `fix/kperf-kinfra-stabilization` (preserving existing workload-aware duration logic and local overrides):
+
+1. **P0 Local Laboratory Isolation (`kperf/local-lab-isolation-staged` `405c837d7a` + direct-probe hardening):** Enforced `umask 077`, fresh non-existing evidence directory requirement (`mkdir "$out_root"` / `mkdir "$arm"`), `lsof -nP -iTCP:$port -sTCP:LISTEN -Fpn` single-owner PID verification before readiness/pull/probe/cleanup (`boundary_lsof_pid_check_not_atomic_socket_lease`), proxy/redirect prohibition (`--noproxy "*" --max-redirs 0`), refusal to mutate externally supplied shared model stores (`KAREN_LOCAL_OLLAMA_MODELS_DIR`), independent caller manifest pinning (`KAREN_LOCAL_EXPECTED_MANIFEST`), mutual exclusion with `GITHUB_ACTIONS=true` / `CI=true` / `KAREN_CI_OLLAMA_SCHEDULING_PROOF` / `KAREN_CI_OLLAMA_LATENCY_PROOF`, and direct Python probe refusal of default port `11434` + `KAREN_LOCAL_OLLAMA_EXPECTED_PID` verification.
+2. **P1 Runtime Resource Governance (`kperf/timeout-validation-staged` `2b0cc18386`, reconciled KPERF-01A dimensions + KPERF-01B..01E):** Added `ExecutionBudget.allows_budget()`, `PolicyDecision.authorized_budget()`, shared reasoning-step reservation in `ReasoningExecutor.execute(..., execution_meter=meter)`, conservative HTTP output capacity reservation on `ExecutionBudgetMeter.reserve_model_execution(..., output_token_limit=...)`, separation of per-generation `max_tokens` from issuer aggregate `max_output_tokens`, and ordinary chat + SSE admission through `GovernedToolModelAdmission` with mid-stream scope/deadline rechecks.
+3. **P1 Durable Memory Projection Acknowledgment (`kinfra/memory-operation-evidence-staged` `f5a1661218`, KINFRA-02B):** Required explicit shared Redis write acknowledgment (`allow_fallback=False`) for event-backed STM projections so process-local fallback never reports shared projection completion. Verified with 60/60 unit/live-Redis tests and 4/4 live disposable PostgreSQL + Redis roundtrip/projection tests.
+4. **P1 Controlled 11-Case Transfer Comparison (`qwen2.5-coder:1.5b`, manifest `6d3abb8d…`, `30 s` / `512` tokens, local `Darwin x86_64` CPU, isolated port `11435`):**
+   - `semantic-transfer-compact`: 11/11 timely (15.53–25.24 s), 6/11 proposed, 5/11 canonical rejections (`3 candidate_unbound`, `2 premise_unbound_to_candidate_fragment`), 0/2 abstention (`1` false support on `incomplete_net_change_0`), 3/9 deduction match, **0/11 qualified**.
+   - `semantic-transfer-typed`: 11/11 timely (13.58–25.33 s), 10/11 proposed, 1/11 schema rejection (`negative_state_0`), 0/2 abstention, 2/9 deduction match (`2` false refutations, `1` false support), **0/11 qualified**.
+   - Finding: Typed JSON schema reduces syntax/binding rejections (5/11 → 1/11) but does not resolve semantic translation fidelity (0/11) or unrepresentable-premise abstention (0/2). Production HOLD.
+
+
 
 ### KMODEL-EVAL-02D: complete observed performance projection
 
