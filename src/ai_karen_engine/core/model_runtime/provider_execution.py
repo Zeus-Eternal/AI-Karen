@@ -700,9 +700,30 @@ def _resolve_api_key(endpoint: ProviderEndpoint) -> str | None:
 _MAX_COMPLETION_RESPONSE_BYTES = 2 * 1024 * 1024
 
 
+def require_bound_provider_enablement(provider_id: str) -> None:
+    """Recheck a bound Ollama identity before a new transport attempt.
+
+    This is not authorization, cross-process reload, or in-flight cancellation.
+    Unbound compatibility identities retain their existing contract.
+    """
+    if provider_id not in {"ollama", "ollama-local"}:
+        return
+    try:
+        from ai_karen_engine.config.provider_execution_resolver import (
+            get_bound_provider_enablement,
+        )
+
+        enabled = get_bound_provider_enablement(provider_id)
+    except Exception:
+        raise ProviderExecutionError("provider_enablement_unavailable") from None
+    if enabled is not True:
+        raise ProviderExecutionError("provider_configuration_disabled")
+
+
 def _provider_headers(
     endpoint: ProviderEndpoint, personal_key: str | None, *, accept: str,
 ) -> dict[str, str]:
+    require_bound_provider_enablement(endpoint.provider_id)
     headers = {"Accept": accept, "Content-Type": "application/json"}
     api_key = personal_key if personal_key is not None else _resolve_api_key(endpoint)
     if endpoint.api_key_env and not api_key:
@@ -786,6 +807,7 @@ async def _post_chat_completions(
     try:
         async with asyncio.timeout(total_seconds):
             async with _provider_http_client(total_seconds) as client:
+                require_bound_provider_enablement(endpoint.provider_id)
                 if observation is not None:
                     observation.handoff(base_url, model_id=payload.get("model"))
                 wire_started = time.perf_counter()
@@ -1430,6 +1452,7 @@ async def stream_provider_endpoint(
         try:
             async with asyncio.timeout(total_seconds):
                 async with _provider_http_client(total_seconds) as client:
+                    require_bound_provider_enablement(endpoint.provider_id)
                     observation.handoff(base_url, model_id=selected_model)
                     async with client.stream(
                         "POST", f"{base_url}/chat/completions",
