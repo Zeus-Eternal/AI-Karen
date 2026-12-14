@@ -369,11 +369,19 @@ export function useKarenPersistedDraft(conversationId: string) {
 
   const startSave = useCallback((): Promise<boolean> => {
     if (pendingSaveRef.current) return pendingSaveRef.current;
-    const pending = save();
+    // Clear pendingSaveRef inside the same async completion frame BEFORE
+    // returning so an awaiter (e.g. Enter/Send flushSubmission) that resumes
+    // and immediately triggers a follow-up CAS save never receives the
+    // already-resolved prior promise.
+    let pending: Promise<boolean>;
+    pending = (async () => {
+      try {
+        return await save();
+      } finally {
+        if (pendingSaveRef.current === pending) pendingSaveRef.current = null;
+      }
+    })();
     pendingSaveRef.current = pending;
-    void pending.finally(() => {
-      if (pendingSaveRef.current === pending) pendingSaveRef.current = null;
-    });
     return pending;
   }, [save]);
 
