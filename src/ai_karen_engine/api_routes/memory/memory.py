@@ -4,6 +4,7 @@ Production-ready memory management with CRUD operations, tenant isolation, and R
 """
 
 import logging
+import uuid
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 

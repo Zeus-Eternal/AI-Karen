@@ -838,6 +838,7 @@ class PostgresNeuroVault(VaultPort):
         reason: str,
         context: VaultContext,
         now: datetime,
+        require_active: bool = False,
     ) -> tuple[bool, str | None, MemoryEvent | None]:
         """Stage a scoped tombstone in the active transaction without committing."""
         assertion = await self._scoped_assertion(
@@ -850,10 +851,14 @@ class PostgresNeuroVault(VaultPort):
         source_event_id: uuid.UUID | None = None
         prior_content: str | None = None
         if assertion is not None:
-            if assertion.valid_to is not None and assertion.valid_to <= now:
+            if require_active and assertion.valid_to is not None and assertion.valid_to <= now:
                 return False, None, None
             prior_content = str(assertion.content or "")
-            assertion.valid_to = now
+            assertion.valid_to = (
+                min(assertion.valid_to, now)
+                if assertion.valid_to is not None
+                else now
+            )
             source_event_id = assertion.event_id
         else:
             pf_result = await session.execute(
@@ -868,10 +873,14 @@ class PostgresNeuroVault(VaultPort):
             profile_fact = pf_result.scalar_one_or_none()
             if profile_fact is None:
                 return False, None, None
-            if profile_fact.valid_to is not None and profile_fact.valid_to <= now:
+            if require_active and profile_fact.valid_to is not None and profile_fact.valid_to <= now:
                 return False, None, None
             prior_content = f"{profile_fact.attribute}: {profile_fact.value}"
-            profile_fact.valid_to = now
+            profile_fact.valid_to = (
+                min(profile_fact.valid_to, now)
+                if profile_fact.valid_to is not None
+                else now
+            )
             profile_fact.updated_at = now
             source_event_id = profile_fact.event_id
 
@@ -1016,6 +1025,7 @@ class PostgresNeuroVault(VaultPort):
                     reason=reason,
                     context=context,
                     now=now,
+                    require_active=True,
                 )
                 if not found or tombstone_event is None:
                     return VaultWriteReceipt(
