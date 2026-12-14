@@ -256,9 +256,11 @@ export function KarenCopilotControlledChat({
     // CopilotKit may echo the existing controlled value after send or stream
     // teardown. Only a real edit may dismiss a visible persistence/run error.
     if (value === readDraftText()) return;
-    // An optimistic empty clear dispatched by CopilotKit's input handler during
-    // message send must not clobber the authoritative draft or mark it dirty.
-    if ((submitPending.current || sdkSubmitClearFence.current) && value === "") return;
+    // An optimistic empty clear (or Enter-key newline echo) dispatched by
+    // CopilotKit's input handler during message send must not clobber the
+    // authoritative draft or mark it dirty while its CAS flush is in flight.
+    if ((submitPending.current || sdkSubmitClearFence.current) &&
+        (value === "" || value.trim() === readDraftText().trim())) return;
     if (!finalityHoldRef.current) setError(null);
     setDraftText(value);
   }, [readDraftText, setDraftText]);

@@ -710,3 +710,38 @@ it("D6: flushes final typed text cleanly when Enter/submit races an in-flight de
     attachment_references: [],
   });
 });
+
+
+it("D6: drains trailing newline echo during Enter flush without rejecting the submission", async () => {
+  let finishFirstPut!: (receipt: {
+    text: string;
+    revision: number;
+    attachment_references: { source_id: string; revision: string }[];
+  }) => void;
+  backend.put
+    .mockImplementationOnce(() => new Promise(resolve => { finishFirstPut = resolve; }))
+    .mockImplementationOnce(
+      async (_path: string, payload: { text: string; expected_revision: number; attachment_references: [] }) => ({
+        text: payload.text,
+        revision: payload.expected_revision + 1,
+        attachment_references: payload.attachment_references,
+      }),
+    );
+
+  render(<Surface />);
+  await waitFor(() => expect(screen.getByTestId("draft-status").textContent).toBe("ready"));
+  const input = screen.getByRole("textbox", { name: "Saved draft" }) as HTMLTextAreaElement;
+
+  fireEvent.change(input, { target: { value: "Immediate enter prompt" } });
+  fireEvent.click(screen.getByRole("button", { name: "Prepare governed submission" }));
+  expect(backend.put).toHaveBeenCalledTimes(1);
+
+  // Simulate Enter inserting a trailing newline while PUT #1 is in flight
+  fireEvent.change(input, { target: { value: "Immediate enter prompt\n" } });
+  await act(async () => {
+    finishFirstPut({ text: "Immediate enter prompt", revision: 5, attachment_references: [] });
+  });
+
+  await waitFor(() => expect(screen.getByTestId("submission-id").textContent).toBe("draft-v1-6"));
+  expect(backend.put).toHaveBeenCalledTimes(2);
+});
