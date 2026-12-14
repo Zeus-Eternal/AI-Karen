@@ -504,6 +504,49 @@ class MemoryRuntimeManager:
             except Exception:
                 logger.debug("stm_session_invalidation_skipped", exc_info=True)
 
+    _EXPLICIT_PROHIBITED_PII_TYPES = frozenset({
+        "ssn",
+        "credit_card",
+        "phone",
+        "email",
+        "address",
+        "ip_address",
+    })
+    _EXPLICIT_SECRET_PATTERNS = (
+        r"\b(?:password|passphrase|secret\s+key|api\s*key|access\s+token|private\s+key|"
+        r"recovery\s+code|seed\s+phrase|social\s+security\s+number|pin\s+code)\b",
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+        r"\b(?:sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b",
+    )
+
+    def _enforce_explicit_memory_privacy(self, text: str) -> str:
+        """Enforce canonical privacy/secret rules on explicit memory writes.
+
+        Returns the sensitivity classification ('confidential' or 'normal'), or
+        raises PermissionError when prohibited credentials or high-risk PII are
+        present.
+        """
+        import re as _re
+
+        classifier = getattr(self._formation_evaluator, "_privacy_classifier", None)
+        pii_types: set[str] = set()
+        if classifier is not None and callable(getattr(classifier, "extract_safe_metadata", None)):
+            meta = classifier.extract_safe_metadata(text) or {}
+            pii_types = {
+                str(item).casefold()
+                for item in list(meta.get("pii_types") or [])
+                if str(item).strip()
+            }
+        prohibited = sorted(pii_types & self._EXPLICIT_PROHIBITED_PII_TYPES)
+        if prohibited:
+            raise PermissionError(
+                f"explicit_memory_privacy_prohibited:{','.join(prohibited)}"
+            )
+        for pattern in self._EXPLICIT_SECRET_PATTERNS:
+            if _re.search(pattern, text, _re.IGNORECASE):
+                raise PermissionError("explicit_memory_privacy_prohibited:secret_or_credential")
+        return "confidential" if "name" in pii_types else "normal"
+
     async def commit_explicit_memory(
         self,
         *,
@@ -547,17 +590,18 @@ class MemoryRuntimeManager:
         if shadow_mode or not learning_enabled:
             return {
                 "id": "",
-                "success": True,
+                "success": False,
                 "persisted": False,
                 "shadowed": True,
                 "message": "Memory learning is in shadow mode; no durable write was performed",
                 "write_authority": "disabled_or_shadow",
             }
 
+        sensitivity = self._enforce_explicit_memory_privacy(cleaned)
+
         req_id = str(request_id or _uuid.uuid4())
         corr_id = str(correlation_id or req_id)
         effective_policy = dict(policy_context or {})
-        effective_policy.setdefault("memory_write_authorized", True)
 
         custom_meta = dict(metadata or {})
         custom_meta.setdefault("source_type", source_type)
@@ -565,6 +609,7 @@ class MemoryRuntimeManager:
         custom_meta["decay_tier"] = str(decay or "short")
         custom_meta.setdefault("consent_scope", "memory.write")
         custom_meta.setdefault("scope", "user")
+        custom_meta.setdefault("sensitivity_class", sensitivity)
 
         entry = MemoryEntry(
             id=str(_uuid.uuid4()),
@@ -627,7 +672,7 @@ class MemoryRuntimeManager:
         session_id: str | None = None,
         policy_context: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Governed memory update: tombstone superseded record, persist new version."""
+        """Governed atomic memory update: tombstone and replace in one transaction."""
         import uuid as _uuid
         from ai_karen_engine.core.memory.protocols import VaultContext
         from ai_karen_engine.core.memory.types import (
@@ -638,11 +683,32 @@ class MemoryRuntimeManager:
         )
 
         resolved_tenant, resolved_user = self._validate_explicit_scope(tenant_id, user_id)
+        shadow_mode = self.flags.is_enabled(
+            "memory_shadow_mode_enabled", resolved_tenant, resolved_user
+        )
+        learning_enabled = self.flags.is_enabled(
+            "memory_learning_enabled", resolved_tenant, resolved_user
+        )
+        if shadow_mode or not learning_enabled:
+            return {
+                "success": False,
+                "found": False,
+                "persisted": False,
+                "shadowed": True,
+                "memory_id": memory_id,
+                "message": "Memory learning is in shadow mode; no durable write was performed",
+                "write_authority": "disabled_or_shadow",
+            }
+
+        if text is not None:
+            cleaned_override = str(text).strip()
+            if not cleaned_override:
+                raise ValueError("Updated memory content must not be empty")
+            self._enforce_explicit_memory_privacy(cleaned_override)
+
         req_id = str(request_id or _uuid.uuid4())
         corr_id = str(correlation_id or req_id)
         effective_policy = dict(policy_context or {})
-        effective_policy.setdefault("memory_write_authorized", True)
-        effective_policy.setdefault("memory_delete_authorized", True)
 
         vault_ctx = VaultContext(
             tenant_id=resolved_tenant,
@@ -654,67 +720,67 @@ class MemoryRuntimeManager:
             policy_context=effective_policy,
         )
         vault = self._vault_for_tenant(resolved_tenant)
-        tombstone_receipt = await vault.tombstone(
+
+        def _build_replacement(prior_content: str | None) -> MemoryEntry:
+            new_content = (
+                str(text).strip()
+                if text is not None
+                else str(prior_content or "").strip()
+            )
+            if not new_content:
+                raise ValueError("Updated memory content is required")
+            sensitivity = self._enforce_explicit_memory_privacy(new_content)
+            custom_meta: dict[str, Any] = {
+                "source_type": "chat_user",
+                "api_operation": "memory_update",
+                "source_ref": memory_id,
+                "consent_scope": "memory.write",
+                "scope": "user",
+                "supersedes": memory_id,
+                "sensitivity_class": sensitivity,
+            }
+            if decay is not None:
+                custom_meta["decay_tier"] = str(decay)
+            return MemoryEntry(
+                id=str(_uuid.uuid4()),
+                parent_id=memory_id,
+                content=new_content,
+                memory_type=MemoryType.SEMANTIC,
+                namespace=MemoryNamespace.LONG_TERM,
+                importance=float(importance if importance is not None else 5),
+                confidence=0.95,
+                metadata=MemoryMetadata(
+                    user_id=resolved_user,
+                    tenant_id=resolved_tenant,
+                    session_id=session_id,
+                    source="chat_user",
+                    tags=list(tags or []),
+                    custom=custom_meta,
+                ),
+            )
+
+        receipt = await vault.replace(
             memory_id,
+            _build_replacement,
             reason="superseded_by_user_update",
             context=vault_ctx,
         )
-        if not tombstone_receipt.persisted:
+        if not receipt.persisted:
             return {
                 "success": False,
                 "found": False,
                 "memory_id": memory_id,
                 "message": "Memory not found in authorized scope",
             }
-
-        prior_content = tombstone_receipt.metadata.get("prior_content")
-        new_content = str(text).strip() if text is not None else str(prior_content or "").strip()
-        if not new_content:
-            return {
-                "success": False,
-                "found": True,
-                "memory_id": memory_id,
-                "message": "Updated memory content is required",
-            }
-
-        custom_meta: dict[str, Any] = {
-            "source_type": "chat_user",
-            "api_operation": "memory_update",
-            "source_ref": memory_id,
-            "consent_scope": "memory.write",
-            "scope": "user",
-            "supersedes": memory_id,
-        }
-        if decay is not None:
-            custom_meta["decay_tier"] = str(decay)
-
-        entry = MemoryEntry(
-            id=str(_uuid.uuid4()),
-            parent_id=memory_id,
-            content=new_content,
-            memory_type=MemoryType.SEMANTIC,
-            namespace=MemoryNamespace.LONG_TERM,
-            importance=float(importance if importance is not None else 5),
-            confidence=0.95,
-            metadata=MemoryMetadata(
-                user_id=resolved_user,
-                tenant_id=resolved_tenant,
-                session_id=session_id,
-                source="chat_user",
-                tags=list(tags or []),
-                custom=custom_meta,
-            ),
-        )
-        persist_receipt = await vault.persist(entry, context=vault_ctx)
         await self._invalidate_stm_scope(
             tenant_id=resolved_tenant, user_id=resolved_user, session_id=session_id,
         )
         return {
-            "success": bool(persist_receipt.persisted),
+            "success": True,
             "found": True,
-            "memory_id": persist_receipt.memory_id,
+            "memory_id": receipt.memory_id,
             "superseded_memory_id": memory_id,
-            "event_id": persist_receipt.metadata.get("event_id"),
+            "event_id": receipt.metadata.get("event_id"),
             "message": f"Memory {memory_id} updated successfully",
             "write_authority": "neurovault",
         }
@@ -741,7 +807,6 @@ class MemoryRuntimeManager:
         req_id = str(request_id or _uuid.uuid4())
         corr_id = str(correlation_id or req_id)
         effective_policy = dict(policy_context or {})
-        effective_policy.setdefault("memory_delete_authorized", True)
 
         vault_ctx = VaultContext(
             tenant_id=resolved_tenant,

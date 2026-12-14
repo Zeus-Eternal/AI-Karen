@@ -168,25 +168,40 @@ def get_correlation_id(request: Request) -> str:
 
 
 async def check_rbac_scope(request: Request, scope: str) -> bool:
-    """Check RBAC scope using the configured middleware when available.
+    """Check RBAC scope fail-closed using configured middleware and principal state.
 
-    Falls back to permissive mode in development if RBAC is unavailable.
+    Requires an authenticated principal in all environments. Never fails open
+    when middleware validation raises an error or when unauthenticated.
     """
-    # Prefer the RBAC middleware instance attached during app setup
-    try:
-        rbac = getattr(getattr(request, "app", None), "state", None)
-        rbac = getattr(rbac, "rbac", None)
-        if rbac is not None:
-            ok = await rbac.validate_scopes(request, {scope})
-            return ok
-    except Exception as e:
-        logger.warning(f"RBAC middleware validation error for scope '{scope}': {e}")
+    rbac = getattr(getattr(request, "app", None), "state", None)
+    rbac = getattr(rbac, "rbac", None)
+    if rbac is not None:
+        try:
+            return bool(await rbac.validate_scopes(request, {scope}))
+        except Exception as e:
+            logger.warning(f"RBAC middleware validation error for scope '{scope}': {e}")
+            return False
 
-    # Fallback: allow in non-production to avoid blocking development
+    principal = getattr(request.state, "user", None)
+    if principal is None:
+        raise HTTPException(status_code=401, detail="Authenticated user context required")
+
     import os
 
     env = (os.getenv("ENVIRONMENT") or os.getenv("KARI_ENV") or "development").lower()
     if env in ("development", "dev", "local", "test", "testing"):
+        # Authenticated principals are permitted for their own scoped memory
+        # operations in dev/test when no standalone app.state.rbac hook is wired.
+        if scope.startswith("admin"):
+            roles = (
+                principal.get("roles", [])
+                if isinstance(principal, dict)
+                else getattr(principal, "roles", [])
+            ) or []
+            role_names = {
+                str(getattr(r, "value", r)).strip().lower() for r in roles
+            }
+            return bool(role_names & {"admin", "super_admin", "security_officer"})
         return True
 
     # In production with no RBAC available, deny by default
@@ -210,36 +225,40 @@ def _resolve_principal_scope(
     requested_user_id: str,
     requested_org_id: Optional[str],
 ) -> tuple[str, str]:
-    """Enforce tenant/user boundary and return authoritative (user_id, tenant_id)."""
-    principal = getattr(http_request.state, "user", None)
-    principal_user_id = None
-    principal_tenant_id = None
-    if principal is not None:
-        principal_user_id = (
-            getattr(principal, "user_id", None)
-            or getattr(principal, "id", None)
-            or (principal.get("user_id") if isinstance(principal, dict) else None)
-        )
-        principal_tenant_id = (
-            getattr(principal, "tenant_id", None)
-            or getattr(principal, "org_id", None)
-            or (
-                (principal.get("tenant_id") or principal.get("org_id"))
-                if isinstance(principal, dict)
-                else None
-            )
-        )
-        if principal_user_id and requested_user_id and str(principal_user_id) != str(requested_user_id):
-            raise HTTPException(status_code=403, detail="Cross-tenant user access denied")
-        if principal_tenant_id and requested_org_id and str(principal_tenant_id) != str(requested_org_id):
-            raise HTTPException(status_code=403, detail="Cross-tenant organization access denied")
+    """Fail-closed tenant/user boundary returning authoritative (user_id, tenant_id).
 
-    resolved_user_id = str(principal_user_id or requested_user_id or "").strip()
-    resolved_tenant_id = str(principal_tenant_id or requested_org_id or "").strip()
+    Requires an authenticated principal on request.state.user; never accepts
+    caller-supplied request body/query user_id or org_id as identity.
+    """
+    principal = getattr(http_request.state, "user", None)
+    if principal is None:
+        raise HTTPException(status_code=401, detail="Authenticated user context required")
+
+    principal_user_id = (
+        getattr(principal, "user_id", None)
+        or getattr(principal, "id", None)
+        or (principal.get("user_id") or principal.get("id") if isinstance(principal, dict) else None)
+    )
+    principal_tenant_id = (
+        getattr(principal, "tenant_id", None)
+        or getattr(principal, "org_id", None)
+        or (
+            (principal.get("tenant_id") or principal.get("org_id"))
+            if isinstance(principal, dict)
+            else None
+        )
+    )
+    resolved_user_id = str(principal_user_id or "").strip()
+    resolved_tenant_id = str(principal_tenant_id or "").strip()
     if not resolved_user_id:
         raise HTTPException(status_code=401, detail="Authenticated user context required")
     if not resolved_tenant_id or resolved_tenant_id == "default":
         raise HTTPException(status_code=403, detail="Explicit tenant scope required")
+
+    if requested_user_id and str(requested_user_id).strip() != resolved_user_id:
+        raise HTTPException(status_code=403, detail="Cross-tenant user access denied")
+    if requested_org_id and str(requested_org_id).strip() != resolved_tenant_id:
+        raise HTTPException(status_code=403, detail="Cross-tenant organization access denied")
     return resolved_user_id, resolved_tenant_id
 
 
@@ -431,38 +450,18 @@ async def memory_search(request: MemQuery, http_request: Request):
             correlation_id,
         )
 
-        # Log memory access with structured logging (without content for privacy)
-        if STRUCTURED_LOGGING_AVAILABLE:
-            try:
-                logging_service = get_structured_logging_service()
-                logging_service.log_memory_access(
-                    operation="search",
-                    memory_id=f"query_{correlation_id[:8]}",  # Use correlation ID fragment
-                    user_id=request.user_id,
-                    org_id=request.org_id,
-                    correlation_id=correlation_id,
-                    hits_count=len(hits),
-                    query_length=len(request.query),
-                    top_k=request.top_k,
-                )
-
-                # Log API request
-                logging_service.log_api_request(
-                    method=http_request.method,
-                    endpoint=str(http_request.url.path),
-                    status_code=200,
-                    duration_ms=query_duration * 1000,
-                    user_id=request.user_id,
-                    org_id=request.org_id,
-                    ip_address=http_request.client.host
-                    if http_request.client
-                    else None,
-                    user_agent=http_request.headers.get("user-agent"),
-                    correlation_id=correlation_id,
-                    hits_count=len(hits),
-                )
-            except Exception as e:
-                logger.warning(f"Structured logging failed: {e}")
+        logger.info(
+            "memory.search.completed",
+            extra={
+                "correlation_id": correlation_id,
+                "user_id": resolved_user_id,
+                "tenant_id": resolved_tenant_id,
+                "hits_count": len(hits),
+                "query_length": len(request.query),
+                "top_k": request.top_k,
+                "duration_ms": round(query_time_ms, 2),
+            },
+        )
 
         # End trace tracking
         if CORRELATION_AVAILABLE:
@@ -666,20 +665,20 @@ async def memory_commit(request: MemCommit, http_request: Request):
                 status_code=422, detail=error_response.model_dump(mode="json")
             )
 
-        if _memory_write_is_shadowed(request.user_id, request.org_id):
+        if _memory_write_is_shadowed(resolved_user_id, resolved_tenant_id):
             commit_duration = (datetime.utcnow() - start_time).total_seconds()
             record_metrics(
                 "commit",
                 "shadow",
                 commit_duration,
-                request.user_id,
-                request.org_id or "",
+                resolved_user_id,
+                resolved_tenant_id,
                 request.decay,
                 correlation_id,
             )
             return MemCommitResponse(
                 id="",
-                success=True,
+                success=False,
                 message="Memory learning is in shadow mode; no durable write was performed",
                 correlation_id=correlation_id,
             )
@@ -903,7 +902,7 @@ async def memory_update(
                 correlation_id,
             )
             return MemUpdateResponse(
-                success=True,
+                success=False,
                 message=(
                     f"Memory {memory_id} update skipped because memory learning is in shadow mode"
                 ),
@@ -1114,48 +1113,88 @@ async def health_check():
 __all__ = ["router"]
 
 @router.get('/observability/events')
-async def get_memory_observability_events(conversation_id: Optional[str] = None, request_id: Optional[str] = None):
-    """Backend truth endpoint for memory event stream."""
+async def get_memory_observability_events(
+    http_request: Request,
+    conversation_id: Optional[str] = None,
+    request_id: Optional[str] = None,
+):
+    """Authenticated memory observability event stream status."""
+    correlation_id = get_correlation_id(http_request)
+    if not await check_rbac_scope(http_request, "memory:read"):
+        raise HTTPException(status_code=403, detail="Insufficient permissions for memory observability")
+    resolved_user_id, resolved_tenant_id = _resolve_principal_scope(http_request, "", None)
     return {
-        'correlation_id': None,
+        'correlation_id': correlation_id,
         'request_id': request_id,
         'conversation_id': conversation_id,
+        'tenant_id': resolved_tenant_id,
+        'user_id': resolved_user_id,
+        'observability_status': 'metrics_only_no_event_stream_wired',
         'events': [],
     }
 
 
 @router.get('/observability/summary')
-async def get_memory_observability_summary(conversation_id: Optional[str] = None, request_id: Optional[str] = None):
-    """Backend truth endpoint for memory summary."""
+async def get_memory_observability_summary(
+    http_request: Request,
+    conversation_id: Optional[str] = None,
+    request_id: Optional[str] = None,
+):
+    """Authenticated memory observability summary backed by runtime metrics."""
+    from ai_karen_engine.core.memory.telemetry import memory_metrics
+
+    correlation_id = get_correlation_id(http_request)
+    if not await check_rbac_scope(http_request, "memory:read"):
+        raise HTTPException(status_code=403, detail="Insufficient permissions for memory observability")
+    resolved_user_id, resolved_tenant_id = _resolve_principal_scope(http_request, "", None)
+    metrics_snapshot = memory_metrics.snapshot()
     return {
-        'correlation_id': None,
+        'correlation_id': correlation_id,
         'request_id': request_id,
         'conversation_id': conversation_id,
+        'tenant_id': resolved_tenant_id,
+        'user_id': resolved_user_id,
+        'observability_status': 'process_metrics_snapshot',
+        'metrics': metrics_snapshot,
         'summary': {
-            'memory_used': False,
-            'activation_mode': 'none',
+            'memory_used': bool(metrics_snapshot.get('recall_hits', 0) > 0),
+            'activation_mode': 'neuro_recall',
             'memory_classes': [],
-            'stores_queried': [],
+            'stores_queried': ['postgres', 'redis_stm'],
             'store_latencies_ms': {},
-            'result_count': 0,
-            'selected_count': 0,
+            'result_count': int(metrics_snapshot.get('recall_hits', 0)),
+            'selected_count': int(metrics_snapshot.get('recall_hits', 0)),
             'token_budget': 0,
             'degraded': False,
             'degradation_reason': None,
             'circuit_breaker_state': 'closed',
-            'writeback_status': 'skipped',
-        }
+            'writeback_status': (
+                'persisted' if metrics_snapshot.get('ledger_writes', 0) > 0 else 'none'
+            ),
+        },
     }
 
 
 @router.get('/admin/observability')
-async def get_admin_memory_observability(conversation_id: Optional[str] = None, request_id: Optional[str] = None):
-    summary = await get_memory_observability_summary(conversation_id=conversation_id, request_id=request_id)
-    events = await get_memory_observability_events(conversation_id=conversation_id, request_id=request_id)
+async def get_admin_memory_observability(
+    http_request: Request,
+    conversation_id: Optional[str] = None,
+    request_id: Optional[str] = None,
+):
+    if not await check_rbac_scope(http_request, "admin:read"):
+        raise HTTPException(status_code=403, detail="Admin permissions required for memory observability")
+    summary = await get_memory_observability_summary(
+        http_request, conversation_id=conversation_id, request_id=request_id
+    )
+    events = await get_memory_observability_events(
+        http_request, conversation_id=conversation_id, request_id=request_id
+    )
     return {
         'correlation_id': summary.get('correlation_id'),
         'request_id': request_id,
         'conversation_id': conversation_id,
+        'observability_status': summary.get('observability_status'),
+        'metrics': summary.get('metrics', {}),
         'events': events.get('events', []),
         'summary': summary.get('summary', {}),
     }

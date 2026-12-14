@@ -137,3 +137,87 @@ async def test_d8_stale_cache_cannot_authorize_disabled_unverified_or_downgraded
     state["row"] = None
     assert await svc.get_user_by_id(str(uid)) is None
     assert str(uid) not in svc._user_cache
+
+
+@pytest.mark.asyncio
+async def test_d8_existing_session_jwt_reflects_role_downgrade_and_revocation_immediately():
+    from datetime import datetime, timedelta
+    import jwt as pyjwt
+
+    uid = uuid.uuid4()
+    tenant_id = "57cb36a9-28c0-4531-bc86-c4b5540cfe56"
+    secret = "test-secret-key-for-d8-unit-only-32b"
+    svc = AuthService(AuthConfig(jwt_secret_key=secret))
+    svc._initialized = True
+
+    token = pyjwt.encode(
+        {
+            "sub": str(uid),
+            "tenant_id": tenant_id,
+            "roles": ["admin"],
+            "iss": "ai-karen",
+            "aud": "ai-karen-users",
+            "exp": datetime.utcnow() + timedelta(hours=1),
+        },
+        secret,
+        algorithm="HS256",
+    )
+    active_session = SimpleNamespace(
+        session_token="sess-1",
+        user_id=uid,
+        access_token=token,
+        is_active=True,
+        expires_in=3600,
+        created_at=datetime.utcnow(),
+        device_fingerprint="",
+        last_accessed=datetime.utcnow(),
+    )
+    state: dict = {
+        "session": active_session,
+        "user": _db_row(uid, is_active=True, is_verified=True, roles=["admin"]),
+    }
+
+    class _SessionAndUserFakeDB:
+        def __init__(self):
+            self._calls = 0
+
+        async def execute(self, _stmt):
+            self._calls += 1
+            if self._calls == 1:
+                return _ScalarResult(state["session"])
+            return _ScalarResult(state["user"])
+
+        async def flush(self):
+            return None
+
+    @asynccontextmanager
+    async def _scope():
+        yield _SessionAndUserFakeDB()
+
+    svc._session_scope = _scope  # type: ignore[method-assign]
+
+    # 1. Valid active admin session succeeds
+    u1 = await svc.validate_session(token)
+    assert u1 is not None
+    assert UserRole.ADMIN in u1.roles
+
+    # 2. DB role downgrade propagates immediately on the SAME existing JWT
+    state["user"] = _db_row(uid, is_active=True, is_verified=True, roles=["user"])
+    u2 = await svc.validate_session(token)
+    assert u2 is not None
+    assert u2.roles == [UserRole.USER]
+    assert UserRole.ADMIN not in u2.roles
+
+    # 3. DB verification revocation immediately invalidates existing JWT and evicts cache
+    state["user"] = _db_row(uid, is_active=True, is_verified=False, roles=["user"])
+    assert await svc.validate_session(token) is None
+    assert str(uid) not in svc._user_cache
+
+    # 4. DB account deactivation immediately invalidates existing JWT
+    state["user"] = _db_row(uid, is_active=False, is_verified=True, roles=["user"])
+    assert await svc.validate_session(token) is None
+
+    # 5. Session deactivation (e.g. password change / logout) immediately invalidates existing JWT
+    state["user"] = _db_row(uid, is_active=True, is_verified=True, roles=["user"])
+    state["session"] = None
+    assert await svc.validate_session(token) is None
