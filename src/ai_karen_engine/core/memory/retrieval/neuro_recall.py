@@ -89,6 +89,7 @@ class RecallResult:
     provenance: tuple[dict[str, Any], ...] = ()
     # Diagnostic metadata only: no query text, retrieved contents or exception messages.
     source_health: tuple[dict[str, Any], ...] = ()
+    retrieval_strategy: str = "full"
 
 
 @runtime_checkable
@@ -155,10 +156,43 @@ class NeuroRecall:
             top_k=effective_top_k,
         )
 
-        tasks = [
-            asyncio.create_task(retriever.recall(query))
-            for retriever in self._retrievers
-        ]
+        # Targeted strategy: an exact personal predicate (one resolved
+        # attribute, no unsupported historical/unresolved context) is
+        # certified by the profile-predicate source alone, whose SQL filters
+        # by attribute before LIMIT and emits a batch-completeness receipt.
+        # Running every composed retriever for such a question only adds
+        # pool/graph/STM contention under the shared deadline, and an
+        # unrelated slow source must not invalidate independently sufficient
+        # evidence. All other questions use the full composition unchanged.
+        retrieval_strategy = "full"
+        active_indices = list(range(len(self._retrievers)))
+        try:
+            from ai_karen_engine.core.intelligence.profile_attribute import (
+                requested_profile_query,
+            )
+
+            intent = requested_profile_query(request.query)
+        except Exception:
+            intent = None
+        if (
+            intent is not None
+            and intent.attribute
+            and not intent.unsupported_context
+        ):
+            targeted = [
+                index
+                for index, retriever in enumerate(self._retrievers)
+                if getattr(retriever, "PREDICATE_SOURCE", None) == "profile_fact"
+            ]
+            if targeted:
+                active_indices = targeted
+                retrieval_strategy = "targeted_profile"
+
+        tasks_by_index = {
+            index: asyncio.create_task(self._retrievers[index].recall(query))
+            for index in active_indices
+        }
+        tasks = [tasks_by_index[index] for index in active_indices]
         done, pending = await asyncio.wait(
             tasks,
             timeout=latency_budget_ms / 1000.0,
@@ -177,6 +211,7 @@ class NeuroRecall:
                     "request_id": request.request_id,
                     "retriever_count": len(self._retrievers),
                     "timed_out_retriever_count": len(pending),
+                    "retrieval_strategy": retrieval_strategy,
                     "latency_budget_ms": latency_budget_ms,
                     "latency_ms": (time.perf_counter() - started) * 1000,
                 },
@@ -185,11 +220,20 @@ class NeuroRecall:
         failures: list[BaseException] = []
         raw_candidates: list[MemoryEntry] = []
         source_health: list[dict[str, Any]] = []
-        for index, task in enumerate(tasks):
+        for index, retriever in enumerate(self._retrievers):
             source = {
                 "index": index,
-                "retriever": type(self._retrievers[index]).__name__,
+                "retriever": type(retriever).__name__,
             }
+            task = tasks_by_index.get(index)
+            if task is None:
+                # Not run under the targeted strategy; neither a failure nor
+                # evidence. Recorded so health receipts stay exhaustive.
+                source_health.append({
+                    **source, "status": "skipped", "candidate_count": 0,
+                    "reason": "targeted_profile_strategy",
+                })
+                continue
             if task not in done:
                 source_health.append({**source, "status": "timeout", "candidate_count": 0})
                 continue
@@ -241,6 +285,7 @@ class NeuroRecall:
                 degradation_reason=reason,
                 provenance=(),
                 source_health=tuple(source_health),
+                retrieval_strategy=retrieval_strategy,
             )
 
         selected_by_id: dict[str, MemoryEntry] = {}
@@ -548,6 +593,7 @@ class NeuroRecall:
                 "result_count": len(selected),
                 "degraded": degraded,
                 "latency_budget_ms": latency_budget_ms,
+                "retrieval_strategy": retrieval_strategy,
             },
         )
         return RecallResult(
@@ -560,6 +606,7 @@ class NeuroRecall:
             degradation_reason=degradation_reason,
             provenance=provenance,
             source_health=tuple(source_health),
+            retrieval_strategy=retrieval_strategy,
         )
 
     @staticmethod

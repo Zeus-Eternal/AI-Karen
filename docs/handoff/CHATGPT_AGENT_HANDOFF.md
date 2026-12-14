@@ -33,3 +33,41 @@ Rules for the agent are in `/AGENTS.md`. This file is the work queue and evidenc
 
 ## Local team will return
 Browser certification of #1555 on an integrated build (`verify/klocal-03-integrated` = #1549 + #1551–#1555), screenshots and a receipt posted as PR comments.
+
+## P0 recovery continuation — 2026-12-14 (audit at main `53205cc4`, PR #1579)
+
+Implemented in working tree (uncommitted, local-only config untouched):
+1. **Targeted NeuroRecall** (`core/memory/retrieval/neuro_recall.py`): exact
+   personal predicates (one `requested_profile_query` attribute, no unsupported
+   context) run only the profile-predicate source; others receipted `skipped`.
+   No deadline change (still 300 ms default). Full composition unchanged otherwise.
+2. **Profile SQL predicate filter** (`platform/memory/postgres/profile_retriever.py`):
+   resolved attribute now filters in SQL before LIMIT (was ordering-only unless
+   qualifiers). Broad summary queries stay unfiltered.
+3. **Automation continuity** (`core/runtime/direct_capability_executor.py`):
+   continuing an offered `action_proposal.automation.create` now stages the bound
+   confirmation proposal (auto-recommended agent/timezone) instead of re-asking
+   for purpose/agent ID. Persistence still requires the confirm turn.
+
+Verified: 13 new tests pass; 178 recall/sufficiency + 217 planner/automation
+regressions pass; `tests/core/memory` 754 passed / 18 failed, and the same 18
+fail on unmodified baseline (pre-existing). Two collection-error files pre-existing.
+Live in `ai-karen-api` (restarted, `postgres_pool_warmup_ready`): isolated-tenant
+governed formation persisted+projected `favorite_color: black`; targeted recall
+21.7 ms cold-in-process / 15.5 ms warm, `degraded=False`; unknown favorite food
+truthfully empty at 12.7 ms; full summary 88.7 ms. Probe rows cleaned (verified
+zero residue). Frontend: `tsc --noEmit` clean, 31 Personal Facts/context-rail
+tests pass in `ai-karen-web`.
+
+Root-cause note: pool warm-up already used the canonical engine and succeeded;
+the 300 ms failures are consistent with full-composition contention (5 retrievers,
+Hybrid = sequential STM/graph/entity work) plus sufficiency requiring Hybrid
+success in degraded mode. Targeted mode removes both for exact predicates
+without weakening completeness/consent/conflict checks.
+
+Still outstanding (do not close incident): browser automation journey to
+execution/delivery (live persistence probe blocked on provisioned-tenant FK —
+needs a real account fixture); model-assisted extraction dispatch
+(`review_model_memory_candidate_output` + prompt exist, no production caller;
+blocked on a qualified `memory_extraction` model — `qwen2.5-coder:1.5b` remains
+unqualified); Personal Facts durable contradiction workflow. PRODUCTION_HOLD=true.

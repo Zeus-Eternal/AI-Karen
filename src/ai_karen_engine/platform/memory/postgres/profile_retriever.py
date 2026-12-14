@@ -29,6 +29,10 @@ from .ledger_models import MemoryEvent, ProfileFact
 class PostgresProfileRecallRetriever:
     """Return current profile facts as scoped NeuroRecall candidates."""
 
+    # NeuroRecall targeted-strategy marker: this source alone can certify an
+    # exact personal predicate when its batch-completeness receipt holds.
+    PREDICATE_SOURCE = "profile_fact"
+
     async def recall(self, query: MemoryQuery) -> list[MemoryEntry]:
         # CORTEX/Intelligence has already resolved typed profile predicates.
         # Do not let NeuroRecall's older lexical activation heuristics discard
@@ -80,13 +84,13 @@ class PostgresProfileRecallRetriever:
                 )
                 .limit(top_k + 1)
             )
-            if intent.qualifiers or (
-                preferred_attribute is not None
-                and preferred_attribute.startswith("personal_relation.")
-            ):
-                # Exact open-domain profile queries must never retrieve
-                # unrelated sensitive profile facts merely because no matching
-                # relation exists. SQL applies this predicate before LIMIT.
+            if preferred_attribute is not None:
+                # An exact resolved predicate (favorite_*, preferred_name,
+                # current_location, personal_relation.*, ...) must filter in
+                # SQL before LIMIT. Ordering alone lets unrelated facts fill
+                # the bounded batch and crowd the requested fact out, which
+                # then invalidates batch completeness downstream. Broad
+                # profile summaries (no resolved attribute) stay unfiltered.
                 stmt = stmt.where(ProfileFact.attribute == preferred_attribute)
             if intent.qualifiers:
                 # Narrow before LIMIT: a global high-ranked profile fact must
