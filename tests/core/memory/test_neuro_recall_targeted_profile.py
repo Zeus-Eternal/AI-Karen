@@ -212,11 +212,19 @@ def test_incomplete_targeted_batch_still_fails_closed():
 
 class _CapturingSession:
     def __init__(self):
-        self.statement = None
+        # Conflict-aware recall issues additional bounded reads after the
+        # fact query; contract assertions target the fact query (first).
+        self.statements: list = []
 
     async def execute(self, statement):
-        self.statement = statement
-        return SimpleNamespace(all=lambda: [])
+        self.statements.append(statement)
+        return SimpleNamespace(
+            all=lambda: [], scalars=lambda: SimpleNamespace(all=lambda: []),
+        )
+
+    @property
+    def statement(self):
+        return self.statements[0]
 
 
 @pytest.mark.asyncio
