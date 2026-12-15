@@ -1,7 +1,7 @@
 """Governed belief-conflict lifecycle helpers for PostgreSQL projections.
 
 This module materializes the durable side of the existing pure belief policy
-(``core/memory/belief_resolution.py``). It never decides whether evidence is
+(`core/memory/belief_resolution.py`). It never decides whether evidence is
 eligible — NeuroVault and the formation evaluator retain that authority — and
 it never invents provenance: every conflict row is bound to actual committed
 assertion rows read inside the projector's transaction.
