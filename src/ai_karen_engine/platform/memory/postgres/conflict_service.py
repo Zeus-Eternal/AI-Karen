@@ -916,7 +916,7 @@ class PostgresBeliefConflictService:
         if outcome == "mutation_rejected":
             # Pre-mutation rejection by the canonical projection lane:
             # stale expected revision, lost claim, closed conflict or scope
-                       # mismatch. No belief changed and the claim is released above.
+            # mismatch. No belief changed and the claim is released above.
             return BeliefConflictResolutionError(
                 str(result.get("reason") or "mutation_rejected")
             )
