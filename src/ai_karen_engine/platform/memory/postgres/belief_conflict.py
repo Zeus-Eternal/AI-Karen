@@ -36,6 +36,87 @@ PROFILE_PROJECTION_STORE = "profile_fact"
 # must never present claim internals as a resolution decision.
 CLAIM_NOTE_PREFIX = "__claim__:"
 
+# A durable claim older than this is a candidate for interruption recovery.
+# The age alone proves nothing about whether the mutation occurred: recovery
+# (belief_recovery.recover_interrupted_resolution_claims) must inspect the
+# durable canonical outcomes before finalizing or releasing. A generous
+# threshold keeps recovery from racing a slow-but-live resolution.
+CLAIM_STALENESS_THRESHOLD_SECONDS = 300.0
+
+# Durable claim lifecycle phases, advanced transactionally by the conflict
+# service. They are observability hints for recovery; the recovery decision
+# always inspects canonical facts first (an expired claim is not proof the
+# mutation never occurred, and a recorded phase is not proof that it did).
+CLAIM_PHASE_CLAIMED = "claimed"
+CLAIM_PHASE_EVIDENCE_PERSISTED = "evidence_persisted"
+CLAIM_PHASE_PROJECTION_COMMITTED = "projection_committed"
+
+
+class BeliefMutationRejected(Exception):
+    """A guarded belief mutation was rejected BEFORE any mutation occurred.
+
+    Raised by the canonical projector inside the locked projection lane when
+    a conflict-resolution mutation guard fails its compare-and-set check
+    (stale expected revision, lost claim, closed conflict, scope mismatch).
+    The projection transaction rolls back untouched: no fact changes, no
+    conflict closure, no receipt. This is the primary concurrency
+    protection; post-mutation verification remains a secondary proof.
+    """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def encode_resolution_claim(payload: dict[str, Any]) -> str:
+    """Encode one durable resolution-claim payload into the note field.
+
+    The claim is the existing authority's in-band state: the same
+    contradiction_event row, no parallel store, no schema extension. The
+    payload is compact JSON with sorted keys for deterministic parsing.
+    """
+    return f"{CLAIM_NOTE_PREFIX}{json.dumps(dict(payload or {}), sort_keys=True, separators=(",", ":"))}"
+
+
+def parse_resolution_claim(note: str | None) -> dict[str, Any] | None:
+    """Parse a durable resolution claim from a conflict row's note.
+
+    Returns ``None`` when the note is not a claim. Legacy claims written as a
+    bare token (``__claim__:<token>``) are still recognized so rows written
+    before the structured encoding remain recoverable; they carry no
+    payload, so recovery treats them as inspect-and-release claims.
+    """
+    text = str(note or "")
+    if not text.startswith(CLAIM_NOTE_PREFIX):
+        return None
+    raw = text[len(CLAIM_NOTE_PREFIX):]
+    try:
+        payload = json.loads(raw)
+    except (json.JSONDecodeError, ValueError):
+        if raw.strip():
+            return {"token": raw.strip(), "legacy": True}
+        return None
+    if not isinstance(payload, dict) or not payload.get("token"):
+        return None
+    return payload
+
+
+def claim_age_seconds(claim: dict[str, Any] | None, *, now: datetime | None = None) -> float | None:
+    """Age of a claim in seconds, or ``None`` when unknowable.
+
+    An unparseable or missing ``claimed_at`` is not treated as fresh: callers
+    combine this with CLAIM_STALENESS_THRESHOLD_SECONDS and let recovery's
+    canonical-outcome inspection decide, never the timestamp alone.
+    """
+    if not isinstance(claim, dict):
+        return None
+    try:
+        claimed_at = datetime.fromisoformat(str(claim["claimed_at"]))
+    except (KeyError, TypeError, ValueError):
+        return None
+    reference = now or datetime.utcnow()
+    return max(0.0, (reference - claimed_at).total_seconds())
+
 STATUS_COMPLETED = "completed"
 STATUS_CONFLICT_RECORDED = "conflict_recorded"
 STATUS_QUARANTINED_UNCERTAIN = "quarantined_uncertain"
@@ -300,8 +381,8 @@ async def close_conflicts_for_slot(
     only the lifecycle state of the conflict records advances.
     """
     stmt = select(ContradictionEvent).where(
-        ContradictionEvent.tenant_id == tenant_uuid,
-        ContradictionEvent.user_id == user_uuid,
+        ContradictionEvent.tenant_uuid == tenant_uuid,
+        ContradictionEvent.user_uuid == user_uuid,
         ContradictionEvent.category == category,
         ContradictionEvent.attribute == attribute,
         ContradictionEvent.resolution_status.in_(("open", "deferred")),
@@ -591,6 +672,14 @@ def _conflict_consumer_payload(
 
 __all__ = [
     "CLAIM_NOTE_PREFIX",
+    "CLAIM_STALENESS_THRESHOLD_SECONDS",
+    "CLAIM_PHASE_CLAIMED",
+    "CLAIM_PHASE_EVIDENCE_PERSISTED",
+    "CLAIM_PHASE_PROJECTION_COMMITTED",
+    "BeliefMutationRejected",
+    "encode_resolution_claim",
+    "parse_resolution_claim",
+    "claim_age_seconds",
     "PROFILE_PROJECTION_STORE",
     "STATUS_COMPLETED",
     "STATUS_CONFLICT_RECORDED",
