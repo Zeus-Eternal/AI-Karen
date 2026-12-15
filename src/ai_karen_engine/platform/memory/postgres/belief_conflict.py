@@ -381,8 +381,8 @@ async def close_conflicts_for_slot(
     only the lifecycle state of the conflict records advances.
     """
     stmt = select(ContradictionEvent).where(
-        ContradictionEvent.tenant_uuid == tenant_uuid,
-        ContradictionEvent.user_uuid == user_uuid,
+        ContradictionEvent.tenant_id == tenant_uuid,
+        ContradictionEvent.user_id == user_uuid,
         ContradictionEvent.category == category,
         ContradictionEvent.attribute == attribute,
         ContradictionEvent.resolution_status.in_(("open", "deferred")),
