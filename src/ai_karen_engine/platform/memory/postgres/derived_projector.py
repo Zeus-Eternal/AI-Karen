@@ -13,7 +13,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 
 from ai_karen_engine.core.memory.belief_resolution import (
     BeliefResolutionReason,
@@ -53,7 +53,6 @@ from .belief_conflict import (
 from .consent_filter import (
     eligible_assertion_event_join,
     lock_consent_authorization,
-    memory_event_consent_scope,
     recallable_memory_event,
 )
 from .ledger_models import (
@@ -381,8 +380,9 @@ class PostgresDerivedMemoryProjector:
         mutation_guard: dict[str, Any] | None = None,
     ) -> None:
         # Row locks cannot serialize the first insert when no current row
-        # exists. Lock the tenant/user/category/attribute projection lane for
-        # this PostgreSQL transaction before checking replay or current state.
+        # exists. Lock the tenant/user/category/attribute projection lane
+        # for this PostgreSQL transaction before checking replay or current
+        # state.
         category = str(
             metadata.get("category")
             or ("identity" if signal.signal_type == "identity_fact" else "preference")
@@ -432,31 +432,33 @@ class PostgresDerivedMemoryProjector:
                 last_error="assertion_identity_invalid_at_projection",
             )
             return
-        # Serialize the current scope grant/revoke, including absence of a
-        # ConsentScope row. Read the exact scoped event under a share lock so
-        # its scope cannot change between selecting the lane and rechecking.
-        scope_name = (
+        gate_now = datetime.utcnow()
+        # BEL-09 residual: serialize against consent grant/revocation for
+        # the exact (tenant, user, scope) lane this evidence depends on.
+        # The consent predicate reads ConsentScope (which consent
+        # management updates or inserts independently, including the
+        # previously-absent-row case); the FOR SHARE locks below only
+        # cover the assertion/event rows. The event's declared consent
+        # scope is immutable at formation, so read it and take the shared
+        # canonical authorization lock BEFORE evaluating eligibility --
+        # a revocation that commits before this boundary is observed
+        # here; one that waits applies only after this transaction.
+        declared_consent_scope = (
             await session.execute(
-                select(memory_event_consent_scope())
-                .where(
-                    MemoryEvent.event_id == event_uuid,
-                    MemoryEvent.tenant_id == tenant_uuid,
-                    MemoryEvent.user_id == user_uuid,
-                )
-                .with_for_update(read=True, of=MemoryEvent)
-                .limit(1)
+                select(
+                    func.coalesce(
+                        MemoryEvent.payload["vault"]["consent_scope"].astext,
+                        "memory.write",
+                    )
+                ).where(MemoryEvent.event_id == event_uuid).limit(1)
             )
         ).scalar_one_or_none()
-        if not isinstance(scope_name, str) or not scope_name.strip():
-            await record_profile_projection_status(
-                session, event_uuid=event_uuid, status=STATUS_FAILED,
-                last_error="evidence_not_authorized_at_projection",
-            )
-            return
         await lock_consent_authorization(
-            session, tenant_id=tenant_uuid, user_id=user_uuid, scope_name=scope_name,
+            session,
+            tenant_id=tenant_uuid,
+            user_id=user_uuid,
+            scope_name=str(declared_consent_scope or "memory.write"),
         )
-        gate_now = datetime.utcnow()
         eligible_assertion = (
             await session.execute(
                 select(MemoryAssertion.assertion_id)
@@ -475,7 +477,8 @@ class PostgresDerivedMemoryProjector:
         if eligible_assertion is None:
             # No new belief state may be derived from evidence that is not
             # currently authorized. The failure is durable so recovery and
-            # reconciliation can observe it; the evidence ledger stays intact.
+            # reconciliation can observe it; the evidence ledger stays
+            # intact.
             await record_profile_projection_status(
                 session,
                 event_uuid=event_uuid,
@@ -507,10 +510,10 @@ class PostgresDerivedMemoryProjector:
             if metadata.get(key) is not None:
                 value[key] = metadata.get(key)
         # Access-scope annotations are not semantic qualifiers. A "scope"
-        # value of "user"/"global" describes where the assertion may be used,
-        # not which belief slot it belongs to; leaving it in the projected
-        # value would split one predicate into inconsistent slots purely on
-        # classifier annotation variance (KPERSONAL-01H).
+        # value of "user"/"global" describes where the assertion may be
+        # used, not which belief slot it belongs to; leaving it in the
+        # projected value would split one predicate into inconsistent slots
+        # purely on classifier annotation variance (KPERSONAL-01H).
         if str(value.get("scope") or "").strip().casefold() in {"user", "global"}:
             value.pop("scope", None)
         if signal.keywords:
@@ -519,7 +522,8 @@ class PostgresDerivedMemoryProjector:
             value["entities"] = list(signal.entities)
 
         # Evidence events remain intact. ProfileFact is only a rebuildable
-        # current-state projection and must not expire unrelated scoped facts.
+        # current-state projection and must not expire unrelated scoped
+        # facts.
         candidate_rows = (
             await session.execute(
                 select(ProfileFact)
@@ -534,9 +538,9 @@ class PostgresDerivedMemoryProjector:
                 .with_for_update()
             )
         ).scalars().all()
-        # Validate the incoming cardinality even when this user's profile has
-        # no historical rows. Never let an unsupported cardinality silently
-        # create an ungoverned unique projection slot.
+        # Validate the incoming cardinality even when this user's profile
+        # has no historical rows. Never let an unsupported cardinality
+        # silently create an ungoverned unique projection slot.
         projection_key = profile_projection_key(
             tenant_id=str(tenant_uuid),
             user_id=str(user_uuid),
@@ -560,7 +564,7 @@ class PostgresDerivedMemoryProjector:
         # and claim-bound expected active revision to THIS mutation. Inside
         # the lane lock the expected revision is re-checked before any
         # change to the belief: a stale or superseded request is rejected
-        # here, before mutation — never changed-then-failed. This is the
+        # here, before mutation -- never changed-then-failed. This is the
         # primary concurrency protection; the service's postcondition
         # verification stays as a secondary proof.
         if mutation_guard is not None:
@@ -619,15 +623,16 @@ class PostgresDerivedMemoryProjector:
         )
         if resolution.operation is MemoryOperation.QUARANTINE:
             # NeuroVault has already committed the immutable source event.
-            # Never silently promote disputed or tentative evidence into the
-            # current profile view. Retrieval keeps seeing the last supported
-            # value, while the new evidence remains available for review.
+            # Never silently promote disputed or tentative evidence into
+            # the current profile view. Retrieval keeps seeing the last
+            # supported value, while the new evidence remains available
+            # for review.
             #
             # KPERSONAL-01H Correction A: the operation is not the reason.
-            # Only UNRESOLVED_CONFLICT between eligible asserted values is a
-            # durable belief conflict. Uncertain, hypothetical, quoted or
-            # otherwise non-asserted evidence stays reviewable in the ledger
-            # without manufacturing a contradiction record.
+            # Only UNRESOLVED_CONFLICT between eligible asserted values is
+            # a durable belief conflict. Uncertain, hypothetical, quoted
+            # or otherwise non-asserted evidence stays reviewable in the
+            # ledger without manufacturing a contradiction record.
             if resolution.reason is BeliefResolutionReason.UNRESOLVED_CONFLICT:
                 try:
                     await record_belief_conflict(
@@ -648,8 +653,9 @@ class PostgresDerivedMemoryProjector:
                     )
                 except ValueError:
                     # A malformed assertion identity cannot manufacture a
-                    # conflict row. The projection lane records the failure
-                    # durably so recovery and reconciliation can observe it.
+                    # conflict row. The projection lane records the
+                    # failure durably so recovery and reconciliation can
+                    # observe it.
                     await record_profile_projection_status(
                         session,
                         event_uuid=event_uuid,
@@ -680,9 +686,10 @@ class PostgresDerivedMemoryProjector:
             current.updated_at = datetime.utcnow()
             supersedes = current.fact_id
             if resolution.operation is MemoryOperation.SUPERSEDE and current.event_id is not None:
-                # Close active derived assertions for the superseded fact so
-                # NeuroRecall does not return obsolete claims alongside the new
-                # profile belief. The immutable memory_event ledger remains intact.
+                # Close active derived assertions for the superseded fact
+                # so NeuroRecall does not return obsolete claims alongside
+                # the new profile belief. The immutable memory_event
+                # ledger remains intact.
                 superseded_assertions = (
                     await session.execute(
                         select(MemoryAssertion)
@@ -717,9 +724,10 @@ class PostgresDerivedMemoryProjector:
         )
         if resolution.operation is MemoryOperation.SUPERSEDE:
             # An ordinary trusted chat correction reconciles affected open
-            # conflicts for this slot: the disagreement they recorded described
-            # the superseded belief. Ledger evidence stays immutable; only the
-            # conflict lifecycle state advances with durable provenance.
+            # conflicts for this slot: the disagreement they recorded
+            # described the superseded belief. Ledger evidence stays
+            # immutable; only the conflict lifecycle state advances with
+            # durable provenance.
             await close_conflicts_for_slot(
                 session,
                 tenant_uuid=tenant_uuid,
@@ -767,11 +775,12 @@ class PostgresDerivedMemoryProjector:
         """Enforce a conflict-resolution mutation guard at the CAS boundary.
 
         Runs inside the locked profile-lane transaction, before any belief
-        mutation. The guard binds the authenticated tenant/user, the conflict
-        identity, the claim token and the claim-bound expected active fact
-        revision. Any mismatch raises :class:`BeliefMutationRejected` so the
-        whole projection transaction rolls back without changing a fact,
-        closing a conflict, or issuing a receipt.
+        mutation. The guard binds the authenticated tenant/user, the
+        conflict identity, the claim token and the claim-bound expected
+        active fact revision. Any mismatch raises
+        :class:`BeliefMutationRejected` so the whole projection
+        transaction rolls back without changing a fact, closing a conflict,
+        or issuing a receipt.
         """
         if (
             str(guard.get("tenant_id") or "") != str(tenant_uuid)
@@ -800,8 +809,9 @@ class PostgresDerivedMemoryProjector:
         ):
             raise BeliefMutationRejected("conflict_not_found")
         if claim_row.resolution_status == "resolved":
-            # Someone (a racing correction or a prior winner) already closed
-            # this relationship; this request must not mutate under it.
+            # Someone (a racing correction or a prior winner) already
+            # closed this relationship; this request must not mutate
+            # under it.
             raise BeliefMutationRejected("conflict_already_resolved")
         claim = parse_resolution_claim(claim_row.resolution_note)
         if claim is None or str(claim.get("token") or "") != str(guard.get("claim_token") or ""):
@@ -813,11 +823,11 @@ class PostgresDerivedMemoryProjector:
     ) -> int:
         """Stable signed 64-bit transaction lock ID, scoped to a profile lane.
 
-        Use deterministic UTF-8 hashing rather than Python's per-process hash.
-        No user data is persisted by this key. A collision only serializes
-        unrelated lanes, never crosses tenant data boundaries.
+        Use deterministic UTF-8 hashing rather than Python's per-process
+        hash. No user data is persisted by this key. A collision only
+        serializes unrelated lanes, never crosses tenant data boundaries.
         """
-        payload = "\\x1f".join((
+        payload = "\x1f".join((
             tenant_id, user_id, category.strip().casefold(),
             attribute.strip().casefold(),
         )).encode("utf-8")
@@ -830,8 +840,9 @@ class PostgresDerivedMemoryProjector:
         *, existing: Any, incoming: dict[str, Any],
     ) -> bool:
         """Compare projection slots via the canonical core identity adapter."""
-        # Fail closed on malformed *incoming* semantics even if a legacy row is
-        # present. Invalid historical rows are preserved for reconciliation.
+        # Fail closed on malformed *incoming* semantics even if a legacy
+        # row is present. Invalid historical rows are preserved for
+        # reconciliation.
         incoming_slot = profile_projection_slot(incoming)
         if incoming_slot is None:
             return False
