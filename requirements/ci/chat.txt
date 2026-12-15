@@ -1,0 +1,6 @@
+-r runtime-contract.txt
+
+langchain-core
+croniter
+psutil
+uvicorn==0.35.0

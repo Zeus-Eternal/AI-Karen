@@ -1,0 +1,551 @@
+"use client";
+
+/**
+ * Canonical consumer session/navigation adapter for the CopilotKit chat.
+ *
+ * SessionProvider remains the sole owner of persisted conversation identities.
+ * This adapter performs no history writes, provider routing, or SDK inference.
+ * It is mounted by the dashboard on the draft cutover branch; browser and
+ * release parity remain unverified until acceptance runs against that revision.
+ */
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { Loader2, MoreHorizontal, Plus, Search } from "lucide-react";
+
+import { useSession, type Session } from "@/components/chat/SessionProvider";
+import { apiClient, captureApiPrincipalScope, isCurrentApiPrincipalScope, type ApiPrincipalScope } from "@/lib/api";
+import { useAuth } from "@/lib/useAuth";
+import { KarenCopilotChat } from "./KarenCopilotChat";
+import { KarenComposerRuntimeCatalog } from "../KarenComposerRuntimeCatalog";
+import type { ComposerModelRequest } from "../KarenComposerRuntimeCatalog";
+
+type SearchHit = {
+  conversation_id: string;
+  title: string;
+  updated_at: string;
+  match_kind: "title" | "message";
+  excerpt: string;
+  message_id: string | null;
+};
+type SearchPage = { hits: SearchHit[]; has_more: boolean };
+const SEARCH_LIMIT = 20;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CURSOR_DATE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?$/;
+
+// Preserve PostgreSQL's microsecond cursor precision without Date truncation.
+function searchOrderKey(hit: SearchHit): string {
+  const [seconds, fraction = ""] = hit.updated_at.split(".");
+  return seconds + "." + fraction.padEnd(6, "0") + ":" + hit.conversation_id.toLowerCase();
+}
+
+function readSearchPage(value: unknown, before?: SearchHit): SearchPage {
+  if (!value || typeof value !== "object") throw new Error("Invalid search response");
+  const page = value as Partial<SearchPage>;
+  if (!Array.isArray(page.hits) || page.hits.length > SEARCH_LIMIT ||
+      typeof page.has_more !== "boolean" || (page.has_more && page.hits.length !== SEARCH_LIMIT)) {
+    throw new Error("Invalid search response");
+  }
+  const seen = new Set<string>();
+  const hits = page.hits.map(hit => {
+    if (!hit || typeof hit !== "object" || typeof hit.conversation_id !== "string" ||
+        !UUID.test(hit.conversation_id) || seen.has(hit.conversation_id.toLowerCase()) ||
+        typeof hit.title !== "string" || Array.from(hit.title).length > 240 ||
+        typeof hit.excerpt !== "string" || Array.from(hit.excerpt).length > 240 ||
+        typeof hit.updated_at !== "string" || !CURSOR_DATE.test(hit.updated_at) ||
+        !Number.isFinite(Date.parse(hit.updated_at + "Z")) ||
+        (hit.match_kind !== "title" && hit.match_kind !== "message") ||
+        (hit.match_kind === "title" ? hit.message_id !== null :
+          typeof hit.message_id !== "string" || !UUID.test(hit.message_id))) {
+      throw new Error("Invalid search result");
+    }
+    seen.add(hit.conversation_id.toLowerCase());
+    return {
+      conversation_id: hit.conversation_id, title: hit.title,
+      updated_at: hit.updated_at, match_kind: hit.match_kind,
+      excerpt: hit.excerpt, message_id: hit.message_id,
+    };
+  });
+  let previous = before ? searchOrderKey(before) : null;
+  for (const hit of hits) {
+    const key = searchOrderKey(hit);
+    if (previous !== null && key >= previous) throw new Error("Invalid search result order");
+    previous = key;
+  }
+  return { hits, has_more: page.has_more };
+}
+
+/** Both consumer history surfaces share one transient, principal-fenced search. */
+function ConversationDiscovery({
+  sessions, currentId, disabled, inputId, label, groupLabel, inputRef, onOpen,
+}: {
+  sessions: Session[];
+  currentId?: string;
+  disabled: boolean;
+  inputId: string;
+  label: string;
+  groupLabel: string;
+  inputRef?: RefObject<HTMLInputElement>;
+  onOpen: (id: string) => void;
+}) {
+  const { user, isAuthenticated } = useAuth();
+  const [query, setQuery] = useState("");
+  const [result, setResult] = useState<{ scope: ApiPrincipalScope; page: SearchPage } | null>(null);
+  const [error, setError] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const pending = useRef<AbortController | null>(null);
+  const live = useRef(false);
+
+  const invalidate = () => {
+    pending.current?.abort();
+    pending.current = null;
+  };
+  useLayoutEffect(() => {
+    live.current = true;
+    setQuery("");
+    setResult(null);
+    setLoading(false);
+    setError(false);
+    return () => { live.current = false; invalidate(); };
+  }, [user?.tenant_id, user?.user_id, isAuthenticated]);
+
+  const principalAvailable = !!(isAuthenticated && user &&
+    captureApiPrincipalScope(user.tenant_id, user.user_id));
+  const needle = query.trim();
+  const page = result && isAuthenticated && user?.tenant_id === result.scope.tenant_id &&
+    user?.user_id === result.scope.user_id && isCurrentApiPrincipalScope(result.scope)
+    ? result.page : null;
+
+  const search = async (cursor?: SearchHit) => {
+    if (disabled || pending.current || !needle || !isAuthenticated || !user) return;
+    const scope = captureApiPrincipalScope(user.tenant_id, user.user_id);
+    setResult(null);
+    setError(false);
+    if (!scope) { setError(true); return; }
+    const controller = new AbortController();
+    pending.current = controller;
+    setLoading(true);
+    const current = () => live.current && pending.current === controller &&
+      !controller.signal.aborted && isCurrentApiPrincipalScope(scope);
+    try {
+      const response = await apiClient.post<unknown>("/api/conversations/search", {
+        text: needle, limit: SEARCH_LIMIT,
+        ...(cursor ? { before_updated_at: cursor.updated_at,
+          before_conversation_id: cursor.conversation_id } : {}),
+      }, { signal: controller.signal }, scope);
+      if (!current()) return;
+      const next = readSearchPage(response, cursor);
+      if (cursor && next.hits.some(hit => hit.conversation_id.toLowerCase() === cursor.conversation_id.toLowerCase())) {
+        throw new Error("Repeated search cursor identity");
+      }
+      setResult({ scope, page: next });
+    } catch {
+      if (current()) setError(true);
+    } finally {
+      if (pending.current === controller) {
+        pending.current = null;
+        if (live.current) setLoading(false);
+      }
+    }
+  };
+  const openResult = (id: string) => {
+    if (disabled || !isAuthenticated || !user) return;
+    if (needle && (!page || !result || !isCurrentApiPrincipalScope(result.scope))) return;
+    if (!needle && !captureApiPrincipalScope(user.tenant_id, user.user_id)) return;
+    onOpen(id);
+  };
+
+  return (
+    <div className="w-full space-y-2">
+      <form onSubmit={event => { event.preventDefault(); void search(); }}>
+        <label htmlFor={inputId} className="mb-2 block text-sm font-medium">{label}</label>
+        <div className="flex gap-2">
+          <input id={inputId} ref={inputRef} type="search" value={query} maxLength={160}
+            onChange={event => {
+              invalidate();
+              setQuery(event.target.value);
+              setResult(null); setError(false); setLoading(false);
+            }}
+            aria-describedby={inputId + "-scope"}
+            placeholder="Search conversations and messages"
+            className="h-11 min-w-0 flex-1 rounded-xl border border-input bg-background px-3 text-base focus-visible:outline-2 focus-visible:outline-ring" />
+          <button type="submit" disabled={disabled || loading || !needle || !principalAvailable}
+            className="min-h-11 rounded-lg border border-input px-3 text-sm font-medium disabled:opacity-50">
+            Search
+          </button>
+        </div>
+      </form>
+      <p id={inputId + "-scope"} className="text-xs text-muted-foreground">
+        Search eligible active conversations by title or exact message text. Private-persona and archived conversations are excluded.
+      </p>
+      <div role="group" aria-label={groupLabel} aria-busy={loading}
+        className="max-h-48 overflow-y-auto">
+        {!principalAvailable ? (
+          <p role="status" className="py-3 text-sm text-muted-foreground">Verify your account before searching conversations.</p>
+        ) : !needle ? (
+          <>
+            <p className="py-1 text-xs text-muted-foreground">Recently loaded conversations</p>
+            {sessions.map(session => (
+              <button key={session.id} type="button" disabled={disabled}
+                data-conversation-id={session.id}
+                aria-current={session.id === currentId ? "page" : undefined}
+                onClick={() => openResult(session.id)}
+                className="block min-h-11 w-full truncate rounded-lg px-3 py-2 text-left text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50 aria-[current=page]:bg-muted aria-[current=page]:font-semibold">
+                {session.title || "Untitled conversation"}
+              </button>
+            ))}
+          </>
+        ) : loading ? (
+          <p role="status" className="py-3 text-sm text-muted-foreground">Searching conversations…</p>
+        ) : error ? (
+          <p role="alert" className="py-3 text-sm text-muted-foreground">Conversation search is unavailable. Retry using Search.</p>
+        ) : page ? (
+          page.hits.length === 0 ? (
+            <p role="status" className="py-3 text-sm text-muted-foreground">No matching eligible conversations.</p>
+          ) : page.hits.map(hit => (
+            <button key={hit.conversation_id} type="button" disabled={disabled}
+              data-conversation-id={hit.conversation_id}
+              aria-labelledby={inputId + "-" + hit.conversation_id + "-title " + inputId + "-" + hit.conversation_id + "-kind"}
+              aria-describedby={hit.excerpt && hit.excerpt !== hit.title ? inputId + "-" + hit.conversation_id + "-excerpt" : undefined}
+              aria-current={hit.conversation_id === currentId ? "page" : undefined}
+              onClick={() => openResult(hit.conversation_id)}
+              className="block min-h-11 w-full rounded-lg px-3 py-2 text-left text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50 aria-[current=page]:bg-muted">
+              <span id={inputId + "-" + hit.conversation_id + "-title"} className="block truncate font-medium">{hit.title || "Untitled conversation"}</span>
+              <span id={inputId + "-" + hit.conversation_id + "-kind"} className="block text-xs text-muted-foreground">{hit.match_kind === "title" ? "Title match" : "Message match"}</span>
+              {hit.excerpt && hit.excerpt !== hit.title && (
+                <span id={inputId + "-" + hit.conversation_id + "-excerpt"} className="block break-words whitespace-pre-wrap text-xs">{hit.excerpt}</span>
+              )}
+            </button>
+          ))
+        ) : (
+          <p role="status" className="py-3 text-sm text-muted-foreground">Submit a search to find matching conversations.</p>
+        )}
+      </div>
+      {page?.has_more && (
+        <button type="button" disabled={disabled || loading}
+          onClick={() => void search(page.hits[page.hits.length - 1])}
+          className="min-h-10 rounded-lg border border-input px-3 text-sm disabled:opacity-50">
+          Next page
+        </button>
+      )}
+    </div>
+  );
+}
+
+export function KarenCopilotConsumerChat({
+  onOpenAgents,
+  onOpenPlugins,
+  fileExplorerPluginId,
+  onOpenProviderSettings,
+  onOpenTasks,
+  onOpenCronJobs,
+  onAutomationCommitted,
+}: {
+  onOpenAgents?: () => void;
+  onOpenPlugins?: () => void;
+  fileExplorerPluginId?: string;
+  onOpenProviderSettings?: () => void;
+  onOpenTasks?: () => void;
+  onOpenCronJobs?: () => void;
+  onAutomationCommitted?: () => void;
+}) {
+  const {
+    currentSession,
+    strictInitialSession,
+    workspaceRunId,
+    sessions,
+    createNewSession,
+    loadSession,
+    updateSessionTitle,
+    deleteSessionWithOutcome,
+    isLoadingSessions,
+    error: sessionError,
+  } = useSession();
+  const [modelRequest, setModelRequest] = useState<ComposerModelRequest>(null);
+  const [runBusy, setRunBusy] = useState(false);
+  const busyRef = useRef(false);
+  const handleBusyChange = useCallback((busy: boolean) => {
+    busyRef.current = busy;
+    setRunBusy(busy);
+  }, []);
+  const handleModelRequest = useCallback((request: ComposerModelRequest) => {
+    if (!busyRef.current) setModelRequest(request);
+  }, []);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [navigationError, setNavigationError] = useState<string | null>(null);
+  const [navigationBusy, setNavigationBusy] = useState(false);
+  const [manageOpen, setManageOpen] = useState(false);
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [deleteConfirm, setDeleteConfirm] = useState(false);
+  const [titleDraft, setTitleDraft] = useState("");
+  const [managedConversationId, setManagedConversationId] = useState<string | null>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const historyButtonRef = useRef<HTMLButtonElement>(null);
+  const pendingRef = useRef(false);
+
+  useEffect(() => {
+    if (historyOpen) inputRef.current?.focus();
+  }, [historyOpen]);
+
+  useEffect(() => {
+    setModelRequest(null);
+    setManageOpen(false);
+    setEditingTitle(false);
+    setDeleteConfirm(false);
+    setTitleDraft("");
+    setManagedConversationId(null);
+  }, [currentSession?.id]);
+
+  const closeHistory = useCallback(() => {
+    setHistoryOpen(false);
+    historyButtonRef.current?.focus();
+  }, []);
+
+  const performNavigation = useCallback(async (operation: () => Promise<boolean | void>) => {
+    if (pendingRef.current || busyRef.current) {
+      if (busyRef.current) setNavigationError("Stop or finish the current run before changing conversations.");
+      return;
+    }
+    pendingRef.current = true;
+    setNavigationBusy(true);
+    setNavigationError(null);
+    try {
+      const verified = await operation();
+      if (verified === false) {
+        setNavigationError("The requested conversation was not verified. Your conversation history remains open.");
+        return;
+      }
+      closeHistory();
+    } catch {
+      setNavigationError("Conversation change could not be saved. Your current conversation is unchanged.");
+    } finally {
+      pendingRef.current = false;
+      setNavigationBusy(false);
+    }
+  }, [closeHistory]);
+
+  const saveTitle = useCallback(async () => {
+    if (!currentSession || managedConversationId !== currentSession.id || pendingRef.current || busyRef.current) return;
+    const title = titleDraft.trim();
+    if (!title || title.length > 160) {
+      setNavigationError("Use a conversation title between 1 and 160 characters.");
+      return;
+    }
+    pendingRef.current = true;
+    setNavigationBusy(true);
+    setNavigationError(null);
+    try {
+      const saved = await updateSessionTitle(managedConversationId, title);
+      if (saved !== true) {
+        setNavigationError("Karen could not save the conversation title.");
+        return;
+      }
+      setEditingTitle(false);
+      setManageOpen(false);
+    } catch {
+      setNavigationError("Karen could not save the conversation title.");
+    } finally {
+      pendingRef.current = false;
+      setNavigationBusy(false);
+    }
+  }, [currentSession, managedConversationId, titleDraft, updateSessionTitle]);
+
+  const removeConversation = useCallback(async () => {
+    if (!currentSession || managedConversationId !== currentSession.id || pendingRef.current || busyRef.current || !deleteConfirm) return;
+    pendingRef.current = true;
+    setNavigationBusy(true);
+    setNavigationError(null);
+    try {
+      const result = await deleteSessionWithOutcome(managedConversationId);
+      if (!result.deleted) {
+        setNavigationError("Karen could not delete this conversation.");
+        return;
+      }
+      setDeleteConfirm(false);
+      setManageOpen(false);
+      if (result.replacementCreated === false) {
+        setNavigationError("Conversation deleted, but a new conversation could not be created. Start a new conversation to continue.");
+      } else if (!result.historyRefreshed) {
+        setNavigationError("Conversation deleted, but the history list could not be refreshed.");
+      }
+    } catch {
+      setNavigationError("Karen could not delete this conversation.");
+    } finally {
+      pendingRef.current = false;
+      setNavigationBusy(false);
+    }
+  }, [currentSession, managedConversationId, deleteConfirm, deleteSessionWithOutcome]);
+
+  if (isLoadingSessions) {
+    return (
+      <div role="status" className="flex min-h-0 flex-1 items-center justify-center gap-2 text-sm text-muted-foreground">
+        <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" />
+        Loading conversations…
+      </div>
+    );
+  }
+
+  if (!currentSession) {
+    return (
+      <section aria-label="Start a Karen conversation" className="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 p-4">
+        <p role={sessionError || navigationError ? "alert" : "status"} className="max-w-md text-center text-sm text-muted-foreground">
+          {navigationError || sessionError || "What would you like to work on?"}
+        </p>
+        {!strictInitialSession && (
+          <>
+            <button
+              type="button"
+              disabled={navigationBusy || runBusy}
+              onClick={() => void performNavigation(createNewSession)}
+              className="inline-flex min-h-11 items-center gap-2 rounded-xl bg-primary px-4 py-2 text-sm font-medium text-primary-foreground disabled:opacity-50"
+            >
+              <Plus aria-hidden="true" className="h-4 w-4" />
+              New conversation
+            </button>
+            <div className="w-full max-w-md">
+              <ConversationDiscovery sessions={sessions} disabled={navigationBusy || runBusy}
+                inputId="karen-recover-conversation" label="Recover an existing conversation"
+                groupLabel="Saved conversations"
+                onOpen={id => void performNavigation(() => loadSession(id, { canonicalOnly: true }))} />
+            </div>
+          </>
+        )}
+      </section>
+    );
+  }
+
+  return (
+    <section data-kari-root data-testid="karen-copilot-consumer-chat" data-conversation-id={currentSession.id} aria-label="Karen conversation workspace"
+      className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+      <header className="flex min-h-14 shrink-0 items-center justify-between gap-3 border-b border-border/60 px-4">
+        <div className="min-w-0">
+          <h2 className="truncate text-sm font-semibold">{currentSession.title || "Conversation"}</h2>
+          <p className="text-xs text-muted-foreground">Your space to think, create, and get things done</p>
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          <div id="karen-rail-customize-menu" className="hidden xl:flex" aria-label="Customize conversation intelligence" />
+          <span aria-hidden="true" className="hidden h-6 w-px bg-border xl:block" />
+          {!strictInitialSession && (
+            <>
+            <button type="button" aria-label="Conversation options" aria-expanded={manageOpen}
+              disabled={navigationBusy || runBusy}
+              onClick={() => {
+                const opening = !manageOpen;
+                setManageOpen(opening);
+                setEditingTitle(false);
+                setDeleteConfirm(false);
+                setTitleDraft(opening ? currentSession.title || "" : "");
+                setManagedConversationId(opening ? currentSession.id : null);
+              }}
+              className="inline-flex h-11 w-11 items-center justify-center rounded-xl border border-input hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50">
+              <MoreHorizontal aria-hidden="true" className="h-4 w-4" />
+            </button>
+            <button type="button" ref={historyButtonRef} disabled={navigationBusy || runBusy}
+              aria-label="Find conversations" aria-expanded={historyOpen}
+              aria-controls={historyOpen ? "karen-copilot-history" : undefined}
+              onClick={() => { if (!busyRef.current && !pendingRef.current) setHistoryOpen(open => !open); }}
+              className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-input px-3 text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50">
+              <Search aria-hidden="true" className="h-4 w-4" />
+              <span className="hidden sm:inline">Conversations</span>
+            </button>
+            <button type="button" aria-label="New conversation" title="New conversation"
+              disabled={navigationBusy || runBusy} onClick={() => void performNavigation(createNewSession)}
+              className="inline-flex h-11 w-11 items-center justify-center rounded-xl border border-input hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50">
+              <Plus aria-hidden="true" className="h-4 w-4" />
+            </button>
+            </>
+          )}
+        </div>
+      </header>
+      {navigationError && <p role="alert" className="border-b border-destructive/40 px-4 py-2 text-sm text-destructive">{navigationError}</p>}
+      {!strictInitialSession && manageOpen && (
+        <section aria-label="Conversation options" className="shrink-0 border-b border-border/60 bg-background px-4 py-3">
+          {!editingTitle && !deleteConfirm && (
+            <div className="flex flex-wrap gap-2">
+              <button type="button" disabled={navigationBusy || runBusy}
+                onClick={() => { setEditingTitle(true); setTitleDraft(currentSession.title || ""); }}
+                className="min-h-11 rounded-lg border border-input px-3 text-sm">Rename conversation</button>
+              <button type="button" disabled={navigationBusy || runBusy}
+                onClick={() => setDeleteConfirm(true)}
+                className="min-h-11 rounded-lg border border-destructive/50 px-3 text-sm text-destructive">
+                Delete conversation
+              </button>
+            </div>
+          )}
+          {editingTitle && (
+            <form onSubmit={event => { event.preventDefault(); void saveTitle(); }}
+              className="flex flex-wrap items-end gap-2">
+              <label className="flex min-w-0 flex-1 flex-col gap-1 text-xs font-medium">
+                Conversation title
+                <input aria-label="Conversation title" value={titleDraft} maxLength={160}
+                  onChange={event => setTitleDraft(event.target.value)}
+                  className="min-h-11 rounded-lg border border-input bg-background px-3 text-sm" />
+              </label>
+              <button type="submit" disabled={navigationBusy || runBusy || !titleDraft.trim()}
+                className="min-h-11 rounded-lg bg-primary px-3 text-sm text-primary-foreground disabled:opacity-50">
+                Save title
+              </button>
+              <button type="button" onClick={() => setEditingTitle(false)} disabled={navigationBusy}
+                className="min-h-11 rounded-lg border border-input px-3 text-sm">Cancel</button>
+            </form>
+          )}
+          {deleteConfirm && (
+            <div role="group" aria-label="Confirm conversation deletion" className="space-y-2">
+              <p className="text-sm">Delete this conversation and its saved messages? This cannot be undone.</p>
+              <div className="flex flex-wrap gap-2">
+                <button type="button" disabled={navigationBusy || runBusy}
+                  onClick={() => void removeConversation()}
+                  className="min-h-11 rounded-lg bg-destructive px-3 text-sm text-destructive-foreground disabled:opacity-50">
+                  Confirm delete
+                </button>
+                <button type="button" disabled={navigationBusy} onClick={() => setDeleteConfirm(false)}
+                  className="min-h-11 rounded-lg border border-input px-3 text-sm">Keep conversation</button>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+      {!strictInitialSession && historyOpen && (
+        <section id="karen-copilot-history" aria-label="Conversation history"
+          onKeyDown={event => {
+            if (event.key === "Escape") {
+              event.preventDefault();
+              closeHistory();
+            }
+          }}
+          className="shrink-0 border-b border-border/60 bg-background px-4 py-3">
+          <ConversationDiscovery sessions={sessions} currentId={currentSession.id}
+            disabled={navigationBusy || runBusy} inputId="karen-copilot-history-search"
+            label="Find a conversation" groupLabel="Matching conversations" inputRef={inputRef}
+            onOpen={id => void performNavigation(() => loadSession(id, { canonicalOnly: true }))} />
+        </section>
+      )}
+      <KarenCopilotChat
+        key={currentSession.id}
+        conversationId={currentSession.id}
+        modelControls={
+          <section data-testid="karen-copilot-model-discovery"
+            aria-label="Conversation model preferences" className="min-w-0">
+            <KarenComposerRuntimeCatalog
+              selection={modelRequest}
+              onSelectionChange={handleModelRequest}
+              onOpenProviders={onOpenProviderSettings}
+              disabled={runBusy}
+            />
+          </section>
+        }
+        preferredProvider={modelRequest?.provider ?? null}
+        preferredModel={modelRequest?.model ?? null}
+        workspaceRunId={workspaceRunId}
+        onOpenAgents={strictInitialSession ? undefined : onOpenAgents}
+        onOpenPlugins={strictInitialSession ? undefined : onOpenPlugins}
+        allowCapabilityInspection={!strictInitialSession}
+        fileExplorerPluginId={strictInitialSession ? undefined : fileExplorerPluginId}
+        onBusyChange={handleBusyChange}
+        onOpenTasks={strictInitialSession ? undefined : onOpenTasks}
+        onOpenCronJobs={strictInitialSession ? undefined : onOpenCronJobs}
+        onAutomationCommitted={strictInitialSession ? undefined : onAutomationCommitted}
+        onStartNewConversation={strictInitialSession
+          ? undefined : () => performNavigation(createNewSession)}
+      />
+    </section>
+  );
+}

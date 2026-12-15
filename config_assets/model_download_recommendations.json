@@ -1,0 +1,105 @@
+{
+  "schema_version": 1,
+  "recommendations": [
+    {
+      "id": "spacy-english-core",
+      "model_id": "spacy/en_core_web_sm",
+      "label": "spaCy English Core",
+      "purpose": "Language parsing, entities, key phrases, sentence structure, and linguistic signals.",
+      "tier": "essential",
+      "channel_id": "core_spacy",
+      "expected_runtime": "spacy",
+      "approximate_size_bytes": 29360128,
+      "license": "MIT",
+      "license_url": "https://github.com/explosion/spacy-models/releases",
+      "capabilities": [
+        "linguistic-analysis",
+        "ner",
+        "parsing"
+      ],
+      "app_consumers": [
+        "SpacyAnalyzer"
+      ],
+      "recommended": true
+    },
+    {
+      "id": "distilbert-semantic-encoder",
+      "model_id": "distilbert/distilbert-base-uncased",
+      "label": "DistilBERT Semantic Encoder",
+      "purpose": "Local semantic encoding used by Karen's intelligence and memory signal pipeline.",
+      "tier": "essential",
+      "channel_id": "core_runtime_transformers",
+      "expected_runtime": "transformers_direct",
+      "approximate_size_bytes": 280000000,
+      "license": "Apache-2.0",
+      "license_url": "https://huggingface.co/distilbert/distilbert-base-uncased/blob/main/LICENSE",
+      "include_patterns": [
+        "config.json",
+        "model.safetensors",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "vocab.txt"
+      ],
+      "capabilities": [
+        "semantic-encoding",
+        "embeddings"
+      ],
+      "app_consumers": [
+        "DistilBertSemanticEncoder"
+      ],
+      "recommended": true
+    },
+    {
+      "id": "qwen3-lightweight-chat",
+      "model_id": "Qwen/Qwen3-0.6B",
+      "label": "Qwen3 0.6B Local Chat",
+      "purpose": "Optional lightweight local chat model for basic offline responses and fallback coverage.",
+      "tier": "recommended",
+      "channel_id": "core_runtime_transformers",
+      "expected_runtime": "vllm",
+      "approximate_size_bytes": 1520000000,
+      "license": "Apache-2.0",
+      "license_url": "https://huggingface.co/Qwen/Qwen3-0.6B",
+      "capabilities": [
+        "chat",
+        "text-generation",
+        "local-inference"
+      ],
+      "app_consumers": [
+        "ChatRuntime"
+      ],
+      "recommended": true
+    },
+    {
+      "id": "pocket-tts-english-18m-refl",
+      "model_id": "kyutai/pocket-tts-without-voice-cloning",
+      "label": "Pocket TTS English 18.2M (REFL)",
+      "purpose": "Ungated official Kyutai CPU speech synthesis with curated voices. No Hugging Face approval or token required; CC BY 4.0 attribution still applies.",
+      "tier": "optional",
+      "channel_id": "plugin_audio",
+      "expected_runtime": "pocket-tts",
+      "revision": "a7056f505a4a8ca72d8b5fb1440071d6f1a35739",
+      "license": "CC-BY-4.0",
+      "license_url": "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning",
+      "download_methods": [
+        "hf_hub",
+        "direct_https"
+      ],
+      "include_patterns": [
+        "languages/english_18m_refl_2026-10/model.safetensors",
+        "languages/english_18m_refl_2026-10/tokenizer.model",
+        "languages/english_18m_refl_2026-10/embeddings/*.safetensors"
+      ],
+      "capabilities": [
+        "audio",
+        "text-to-speech",
+        "local-inference"
+      ],
+      "app_consumers": [
+        "pocket-tts"
+      ],
+      "recommended": false,
+      "gated": false
+    }
+  ]
+}

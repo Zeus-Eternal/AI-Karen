@@ -1,19 +1,33 @@
 """
-FastAPI routes for enhanced conversation management with web UI integration.
+FastAPI routes for conversation management.
+
+The route layer is intentionally thin: it validates authenticated scope,
+delegates durable conversation state to ConversationRuntimeGateway, translates
+service failures to API errors, and never fabricates conversation state.
 """
 
-from datetime import datetime
-from typing import Any, Dict, List, Optional, cast
-import inspect
+from __future__ import annotations
 
-from ai_karen_engine.core.services.dependencies import (
-    get_conversation_service,
-    get_current_tenant_id,
-    bypass_user_context_func,
-)
+import uuid
+from datetime import datetime
+
+from fastapi.responses import JSONResponse
+from typing import Any, Dict, List, Optional
+
 from ai_karen_engine.core.logging import get_logger
-from ai_karen_engine.database.conversation_manager import MessageRole, normalize_user_id
-from ai_karen_engine.models.web_api_error_responses import (
+from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
+from ai_karen_engine.core.runtime.presentation_contract import redact_revocable_code_metadata
+from ai_karen_engine.core.runtime.conversation_runtime_gateway import (
+    ConversationRuntimeGateway,
+    ConversationSnapshot,
+    get_conversation_runtime_gateway,
+)
+from ai_karen_engine.core.services.dependencies import (
+    bypass_user_context_func,
+    get_current_tenant_id,
+)
+from ai_karen_engine.database.conversation_manager import MessageRole
+from ai_karen_engine.services.error_response_schemas import (
     WebAPIErrorCode,
     create_generic_error_response,
     create_service_error_response,
@@ -22,7 +36,6 @@ from ai_karen_engine.models.web_api_error_responses import (
 from ai_karen_engine.services.memory.conversation_service import (
     ConversationPriority,
     UISource,
-    ConversationService,
 )
 from ai_karen_engine.utils.dependency_checks import import_fastapi, import_pydantic
 
@@ -31,42 +44,56 @@ APIRouter, Depends, HTTPException, Query = import_fastapi(
 )
 BaseModel, Field = import_pydantic("BaseModel", "Field")
 
-# from ai_karen_engine.database.client import get_db_client  # Not needed with dependency injection
-# Temporarily disable auth imports for web UI integration
-
 logger = get_logger(__name__)
-
-# Create router without prefix for automatic discovery alignment
 router = APIRouter(tags=["conversations"])
 
 
 def _require_user_id(user_ctx: Dict[str, Any]) -> str:
-    """Extract the authenticated user id as a non-empty string."""
+    """Extract an authenticated user id and fail closed when it is absent."""
     user_id = user_ctx.get("user_id")
-    if not isinstance(user_id, str) or not user_id:
+    if not isinstance(user_id, str) or not user_id.strip():
         raise HTTPException(status_code=401, detail="Missing authenticated user id")
-    return user_id
+    return user_id.strip()
 
 
-def _get_total_conversations_from_stats(
-    stats: Any,
-    fallback: int,
-) -> int:
-    """Read total conversation count from either dict or model-like stats."""
-    if isinstance(stats, dict):
-        value = stats.get("total_conversations", fallback)
-    else:
-        value = getattr(stats, "total_conversations", fallback)
-
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return fallback
+def _has_admin_role(user_ctx: Dict[str, Any]) -> bool:
+    roles = user_ctx.get("roles") or []
+    return any(str(role).strip().lower() == "admin" for role in roles)
 
 
-# Request/Response Models
+def _require_admin_role(user_ctx: Dict[str, Any]) -> None:
+    if not _has_admin_role(user_ctx):
+        raise HTTPException(status_code=403, detail="Administrator role required")
+
+
+def _raise_not_found(*, message: str, user_message: str, details: Dict[str, Any]) -> None:
+    error_response = create_generic_error_response(
+        error_code=WebAPIErrorCode.NOT_FOUND,
+        message=message,
+        user_message=user_message,
+        details=details,
+    )
+    raise HTTPException(
+        status_code=get_http_status_for_error_code(WebAPIErrorCode.NOT_FOUND),
+        detail=error_response.model_dump(mode="json"),
+    )
+
+
+def _raise_service_error(*, error: Exception, user_message: str) -> None:
+    error_response = create_service_error_response(
+        service_name="conversation",
+        error=error,
+        error_code=WebAPIErrorCode.INTERNAL_SERVER_ERROR,
+        user_message=user_message,
+    )
+    raise HTTPException(
+        status_code=get_http_status_for_error_code(WebAPIErrorCode.INTERNAL_SERVER_ERROR),
+        detail=error_response.model_dump(mode="json"),
+    )
+
+
 class CreateConversationRequest(BaseModel):
-    """Request model for creating conversation."""
+    """Request model for creating a conversation."""
 
     session_id: str = Field(..., description="Session ID")
     ui_source: UISource = Field(..., description="Source UI (web, desktop, api, ag_ui)")
@@ -81,7 +108,7 @@ class CreateConversationRequest(BaseModel):
 
 
 class AddMessageRequest(BaseModel):
-    """Request model for adding message."""
+    """Request model for adding a message."""
 
     role: MessageRole = Field(..., description="Message role")
     content: str = Field(..., description="Message content")
@@ -97,40 +124,43 @@ class AddMessageRequest(BaseModel):
     model_used: Optional[str] = Field(None, description="Model used for generation")
 
 
-class BuildContextRequest(BaseModel):
-    """Request model for building conversation context."""
+class UpdateConversationRequest(BaseModel):
+    """Request model for mutating conversation metadata owned by this user."""
 
-    current_message: str = Field(..., description="Current message for context")
-    include_memories: bool = Field(True, description="Include memory context")
-    include_insights: bool = Field(True, description="Include AI insights")
+    title: Optional[str] = Field(None, description="New title")
+    is_active: Optional[bool] = Field(None, description="Active status")
+
+
+class UpdateComposerDraftRequest(BaseModel):
+    text: str = Field(..., max_length=65536)
+    expected_revision: int = Field(..., strict=True, ge=0, le=9223372036854775805)
+    attachment_references: Optional[List[Dict[str, Any]]] = Field(default=None, max_length=12)
+
+
+class ComposerDraftResponse(BaseModel):
+    text: str
+    revision: int
+
+
+class AttachmentComposerDraftResponse(ComposerDraftResponse):
+    attachment_references: List[Dict[str, str]]
 
 
 class UpdateUIContextRequest(BaseModel):
-    """Request model for updating UI context."""
-
     ui_context: Dict[str, Any] = Field(..., description="UI context data")
 
 
-class UpdateAIInsightsRequest(BaseModel):
-    """Request model for updating AI insights."""
-
-    ai_insights: Dict[str, Any] = Field(..., description="AI insights data")
-
-
 class AddTagsRequest(BaseModel):
-    """Request model for adding tags."""
-
     tags: List[str] = Field(..., description="Tags to add")
 
 
 class MessageResponse(BaseModel):
-    """Response model for messages."""
-
     id: str
     role: str
     content: str
     timestamp: str
     metadata: Dict[str, Any]
+    structured_content: Optional[Dict[str, Any]] = None
     function_call: Optional[Dict[str, Any]]
     function_response: Optional[Dict[str, Any]]
     ui_source: Optional[str]
@@ -144,8 +174,6 @@ class MessageResponse(BaseModel):
 
 
 class ConversationResponse(BaseModel):
-    """Response model for conversations."""
-
     id: str
     user_id: str
     title: Optional[str]
@@ -170,959 +198,167 @@ class ConversationResponse(BaseModel):
 
 
 class CreateConversationResponse(BaseModel):
-    """Response model for creating conversation."""
-
     conversation: ConversationResponse
     success: bool
     message: str
 
 
 class AddMessageResponse(BaseModel):
-    """Response model for adding message."""
-
     message: MessageResponse
     success: bool
 
 
-class ContextResponse(BaseModel):
-    """Response model for conversation context."""
+class ConversationTextSearchRequest(BaseModel):
+    """Search text stays in the request body, not access-log query strings."""
+    model_config = {"extra": "forbid"}
+    text: str = Field(..., strict=True, min_length=1, max_length=160)
+    limit: int = Field(default=20, strict=True, ge=1, le=50)
+    before_updated_at: Optional[datetime] = None
+    before_conversation_id: Optional[str] = Field(default=None, max_length=36)
 
-    conversation_summary: Dict[str, Any]
-    recent_messages: List[Dict[str, Any]]
-    relevant_memories: Dict[str, List[Dict[str, Any]]]
-    ai_insights: Dict[str, Any]
-    user_preferences: Dict[str, Any]
-    ai_insights_context: Dict[str, Any]
-    conversation_patterns: Dict[str, Any]
-    context_metadata: Dict[str, Any]
+
+class ConversationTextSearchResult(BaseModel):
+    conversation_id: str
+    title: str
+    updated_at: datetime
+    match_kind: str
+    excerpt: str
+    message_id: Optional[str]
+
+
+class ConversationTextSearchResponse(BaseModel):
+    hits: List[ConversationTextSearchResult]
+    has_more: bool
 
 
 class ConversationListResponse(BaseModel):
-    """Response model for conversation list."""
-
     conversations: List[ConversationResponse]
     total_count: int
     has_more: bool
 
 
-class AnalyticsResponse(BaseModel):
-    """Response model for conversation analytics."""
 
-    total_conversations: int
-    active_conversations: int
-    recent_conversations_7d: int
-    total_messages: int
-    avg_messages_per_conversation: float
-    conversations_by_ui_source: Dict[str, int]
-    conversations_by_priority: Dict[str, int]
-    conversations_with_tags: int
-    average_tags_per_conversation: float
-    conversations_with_summaries: int
-    most_common_tags: Dict[str, int]
-    web_ui_metrics: Dict[str, Any]
-    metrics: Dict[str, Any]
+def _canonical_message_to_response(message: Any) -> MessageResponse:
+    metadata = redact_revocable_code_metadata(dict(getattr(message, "metadata", {}) or {}))
+    # Private attestation is not a legacy transcript DTO or a file access grant.
+    metadata.pop("verified_attachment_receipt_v1", None)
+    metadata.pop("verified_citation_receipt_v1", None)
+    return MessageResponse(
+        id=str(message.id),
+        role=str(message.role),
+        content=str(message.content),
+        timestamp=message.created_at.isoformat(),
+        metadata=metadata,
+        structured_content=(metadata.get("structured_content") if isinstance(metadata.get("structured_content"), dict) else None),
+        function_call=metadata.get("function_call"),
+        function_response=metadata.get("function_response"),
+        ui_source=metadata.get("ui_source"),
+        ai_confidence=metadata.get("ai_confidence"),
+        processing_time_ms=metadata.get("processing_time_ms"),
+        tokens_used=metadata.get("tokens_used"),
+        model_used=metadata.get("model_used"),
+        user_feedback=metadata.get("user_feedback"),
+        edited=bool(metadata.get("edited", False)),
+        edit_history=list(metadata.get("edit_history", [])),
+    )
 
 
-# Alias core dependencies for convenience
-get_current_tenant = get_current_tenant_id
-
-
-def _convert_conversation_to_response(conversation) -> ConversationResponse:
-    """Convert conversation to response model."""
-    conversation_dict = conversation.to_dict()
-
-    # Convert messages
-    messages = []
-    for msg_data in conversation_dict["messages"]:
-        messages.append(
-            MessageResponse(
-                id=str(msg_data["id"]),
-                role=str(msg_data["role"]),
-                content=str(msg_data["content"]),
-                timestamp=str(msg_data["timestamp"]),
-                metadata=msg_data.get("metadata", {}),
-                function_call=msg_data.get("function_call"),
-                function_response=msg_data.get("function_response"),
-                ui_source=msg_data.get("ui_source"),
-                ai_confidence=msg_data.get("ai_confidence"),
-                processing_time_ms=msg_data.get("processing_time_ms"),
-                tokens_used=msg_data.get("tokens_used"),
-                model_used=msg_data.get("model_used"),
-                user_feedback=msg_data.get("user_feedback"),
-                edited=bool(msg_data.get("edited", False)),
-                edit_history=msg_data.get("edit_history", []),
-            )
-        )
-
+def _canonical_snapshot_to_response(
+    snapshot: ConversationSnapshot,
+) -> ConversationResponse:
+    conversation = snapshot.conversation
+    metadata = redact_revocable_code_metadata(dict(conversation.metadata or {}))
+    messages = [_canonical_message_to_response(message) for message in snapshot.messages]
+    last_message_at = (
+        snapshot.messages[-1].created_at.isoformat() if snapshot.messages else None
+    )
     return ConversationResponse(
-        id=str(conversation_dict["id"]),
-        user_id=str(conversation_dict["user_id"]),
-        title=conversation_dict.get("title"),
+        id=str(conversation.id),
+        user_id=str(conversation.user_id),
+        title=conversation.title,
         messages=messages,
-        metadata=conversation_dict.get("metadata", {}),
-        is_active=bool(conversation_dict.get("is_active", True)),
-        created_at=str(conversation_dict["created_at"]),
-        updated_at=str(conversation_dict["updated_at"]),
-        message_count=int(conversation_dict.get("message_count", 0)),
-        last_message_at=conversation_dict.get("last_message_at"),
-        session_id=conversation_dict.get("session_id"),
-        ui_context=conversation_dict.get("ui_context", {}),
-        ai_insights=conversation_dict.get("ai_insights", {}),
-        user_settings=conversation_dict.get("user_settings", {}),
-        summary=conversation_dict.get("summary"),
-        tags=conversation_dict.get("tags", []),
-        last_ai_response_id=conversation_dict.get("last_ai_response_id"),
-        status=str(conversation_dict.get("status", "active")),
-        priority=str(conversation_dict.get("priority", "normal")),
-        context_memories=conversation_dict.get("context_memories", []),
-        proactive_suggestions=conversation_dict.get("proactive_suggestions", []),
+        metadata=metadata,
+        is_active=bool(conversation.is_active),
+        created_at=conversation.created_at.isoformat(),
+        updated_at=conversation.updated_at.isoformat(),
+        message_count=len(messages),
+        last_message_at=last_message_at,
+        session_id=conversation.session_id,
+        ui_context=dict(metadata.get("ui_context", {}) or {}),
+        ai_insights=dict(metadata.get("ai_insights", {}) or {}),
+        user_settings=dict(metadata.get("user_settings", {}) or {}),
+        summary=conversation.summary,
+        tags=list(conversation.tags or []),
+        last_ai_response_id=metadata.get("last_ai_response_id"),
+        status="active" if conversation.is_active else "inactive",
+        priority=str(metadata.get("priority", "normal")),
+        context_memories=[],
+        proactive_suggestions=[],
     )
 
 
-@router.post("/create", response_model=CreateConversationResponse)
-async def create_conversation(
-    request: CreateConversationRequest,
-    conversation_service: ConversationService = Depends(get_conversation_service),
-    tenant_id: str = Depends(get_current_tenant_id),
-    user_ctx: Dict[str, Any] = Depends(bypass_user_context_func),
-):
-    """Create a new conversation with web UI features."""
-    try:
-        user_id = _require_user_id(user_ctx)
-
-        conversation = await conversation_service.create_web_ui_conversation(
-            tenant_id=tenant_id,
-            user_id=user_id,
-            session_id=request.session_id,
-            ui_source=request.ui_source,
-            title=request.title,
-            initial_message=request.initial_message,
-            user_settings=request.user_settings,
-            ui_context=request.ui_context,
-            tags=request.tags,
-            priority=request.priority,
-        )
-
-        if not conversation:
-            error_response = create_service_error_response(
-                service_name="conversation",
-                error=Exception("Failed to create conversation"),
-                error_code=WebAPIErrorCode.INTERNAL_SERVER_ERROR,
-                user_message="Failed to create conversation. Please try again.",
-            )
-            raise HTTPException(
-                status_code=get_http_status_for_error_code(
-                    WebAPIErrorCode.INTERNAL_SERVER_ERROR
-                ),
-                detail=error_response.model_dump(mode="json"),
-            )
-
-        return CreateConversationResponse(
-            conversation=_convert_conversation_to_response(conversation),
-            success=True,
-            message="Conversation created successfully",
-        )
-
-    except Exception as e:
-        logger.exception("Failed to create conversation", error=str(e))
-        error_response = create_service_error_response(
-            service_name="conversation",
-            error=e,
-            error_code=WebAPIErrorCode.INTERNAL_SERVER_ERROR,
-            user_message="Failed to create conversation. Please try again.",
-        )
-        raise HTTPException(
-            status_code=get_http_status_for_error_code(
-                WebAPIErrorCode.INTERNAL_SERVER_ERROR
-            ),
-            detail=error_response.model_dump(mode="json"),
-        )
-
-
-@router.get("/{conversation_id}", response_model=ConversationResponse)
-async def get_conversation(
-    conversation_id: str,
-    include_context: bool = Query(True, description="Include context data"),
-    conversation_service: ConversationService = Depends(get_conversation_service),
-    tenant_id: str = Depends(get_current_tenant_id),
-    user_ctx: Dict[str, Any] = Depends(bypass_user_context_func),
-):
-    """Get conversation by ID with web UI features."""
-    try:
-        # DEBUG: Log service availability
-        logger.info(
-            f"🔍 DEBUG: Getting conversation {conversation_id} with service: {type(conversation_service).__name__}"
-        )
-        logger.info(f"🔍 DEBUG: Service registry status: {conversation_service}")
-
-        conversation = await conversation_service.get_web_ui_conversation(
-            tenant_id=tenant_id,
-            conversation_id=conversation_id,
-            include_context=include_context,
-            user_id=user_ctx.get("user_id"),
-        )
-
-        logger.info(f"🔍 DEBUG: Successfully retrieved conversation {conversation_id}")
-
-        if not conversation:
-            error_response = create_generic_error_response(
-                error_code=WebAPIErrorCode.NOT_FOUND,
-                message="Conversation not found",
-                user_message="The requested conversation could not be found.",
-                details={"conversation_id": conversation_id},
-            )
-            raise HTTPException(
-                status_code=get_http_status_for_error_code(WebAPIErrorCode.NOT_FOUND),
-                detail=error_response.model_dump(mode="json"),
-            )
-
-        return _convert_conversation_to_response(conversation)
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception("Failed to get conversation", error=str(e))
-        error_response = create_service_error_response(
-            service_name="conversation",
-            error=e,
-            error_code=WebAPIErrorCode.INTERNAL_SERVER_ERROR,
-            user_message="Failed to get conversation. Please try again.",
-        )
-        raise HTTPException(
-            status_code=get_http_status_for_error_code(
-                WebAPIErrorCode.INTERNAL_SERVER_ERROR
-            ),
-            detail=error_response.model_dump(mode="json"),
-        )
-
-
-@router.get("/by-session/{session_id}", response_model=ConversationResponse)
-async def get_conversation_by_session(
-    session_id: str,
-    include_context: bool = Query(True, description="Include context data"),
-    conversation_service: ConversationService = Depends(get_conversation_service),
-    tenant_id: str = Depends(get_current_tenant_id),
-    user_ctx: Dict[str, Any] = Depends(bypass_user_context_func),
-):
-    """Retrieve a conversation using its session identifier."""
-
-    try:
-        # DEBUG: Log session lookup details
-        logger.info(
-            "🔍 DEBUG: Attempting to retrieve conversation by session ID: %s",
-            session_id,
-        )
-        logger.info("🔍 DEBUG: Tenant ID: %s", tenant_id)
-        logger.info("🔍 DEBUG: User context: %s", user_ctx)
-        logger.info(
-            "🔍 DEBUG: Conversation service type: %s",
-            type(conversation_service).__name__,
-        )
-
-        conversation = await conversation_service.get_web_ui_conversation_by_session(
-            tenant_id=tenant_id,
-            session_id=session_id,
-            user_id=user_ctx.get("user_id"),
-            include_context=include_context,
-        )
-
-        logger.info(
-            "🔍 DEBUG: Conversation lookup result: %s", conversation is not None
-        )
-
-        if not conversation:
-            logger.warning(
-                "🔍 DEBUG: No conversation found for session ID: %s", session_id
-            )
-            logger.info(
-                "🔍 DEBUG: This indicates a new session that hasn't been used to create a conversation yet"
-            )
-
-            # Instead of returning a 404, return an empty conversation response
-            # This allows the frontend to handle new sessions gracefully
-            empty_conversation = ConversationResponse(
-                id="new-session",
-                user_id=user_ctx.get("user_id", "anonymous"),
-                title="New Conversation",
-                messages=[],
-                metadata={},
-                is_active=True,
-                created_at=datetime.utcnow().isoformat(),
-                updated_at=datetime.utcnow().isoformat(),
-                message_count=0,
-                last_message_at=None,
-                session_id=session_id,
-                ui_context={},
-                ai_insights={},
-                user_settings={},
-                summary=None,
-                tags=[],
-                last_ai_response_id=None,
-                status="active",
-                priority="normal",
-                context_memories=[],
-                proactive_suggestions=[],
-            )
-
-            logger.info("🔍 DEBUG: Returning empty conversation for new session")
-            return empty_conversation
-
-        logger.info(
-            "🔍 DEBUG: Successfully retrieved conversation with %d messages",
-            len(conversation.messages),
-        )
-        return _convert_conversation_to_response(conversation)
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception(
-            "🔍 DEBUG: Failed to get conversation by session", error=str(e)
-        )
-        error_response = create_service_error_response(
-            service_name="conversation",
-            error=e,
-            error_code=WebAPIErrorCode.INTERNAL_SERVER_ERROR,
-            user_message="Failed to get conversation. Please try again.",
-        )
-        raise HTTPException(
-            status_code=get_http_status_for_error_code(
-                WebAPIErrorCode.INTERNAL_SERVER_ERROR
-            ),
-            detail=error_response.model_dump(mode="json"),
-        )
-
-
-@router.post("/{conversation_id}/messages", response_model=AddMessageResponse)
-async def add_message(
-    conversation_id: str,
-    request: AddMessageRequest,
-    conversation_service: ConversationService = Depends(get_conversation_service),
-    tenant_id: str = Depends(get_current_tenant_id),
-):
-    """Add a message to conversation with web UI features."""
-    try:
-        message = await conversation_service.add_web_ui_message(
-            tenant_id=tenant_id,
-            conversation_id=conversation_id,
-            role=request.role,
-            content=request.content,
-            ui_source=request.ui_source,
-            metadata=request.metadata,
-            ai_confidence=request.ai_confidence,
-            processing_time_ms=request.processing_time_ms,
-            tokens_used=request.tokens_used,
-            model_used=request.model_used,
-        )
-
-        if not message:
-            error_response = create_service_error_response(
-                service_name="conversation",
-                error=Exception("Failed to add message"),
-                error_code=WebAPIErrorCode.INTERNAL_SERVER_ERROR,
-                user_message="Failed to add message to conversation. Please try again.",
-            )
-            raise HTTPException(
-                status_code=get_http_status_for_error_code(
-                    WebAPIErrorCode.INTERNAL_SERVER_ERROR
-                ),
-                detail=error_response.model_dump(mode="json"),
-            )
-
-        message_dict = message.to_dict()
-        message_response = MessageResponse(
-            id=message_dict["id"],
-            role=message_dict["role"],
-            content=message_dict["content"],
-            timestamp=message_dict["timestamp"],
-            metadata=message_dict["metadata"],
-            function_call=message_dict.get("function_call"),
-            function_response=message_dict.get("function_response"),
-            ui_source=message_dict.get("ui_source"),
-            ai_confidence=message_dict.get("ai_confidence"),
-            processing_time_ms=message_dict.get("processing_time_ms"),
-            tokens_used=message_dict.get("tokens_used"),
-            model_used=message_dict.get("model_used"),
-            user_feedback=message_dict.get("user_feedback"),
-            edited=message_dict.get("edited", False),
-            edit_history=message_dict.get("edit_history", []),
-        )
-
-        return AddMessageResponse(message=message_response, success=True)
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception("Failed to add message", error=str(e))
-        error_response = create_service_error_response(
-            service_name="conversation",
-            error=e,
-            error_code=WebAPIErrorCode.INTERNAL_SERVER_ERROR,
-            user_message="Failed to add message to conversation. Please try again.",
-        )
-        raise HTTPException(
-            status_code=get_http_status_for_error_code(
-                WebAPIErrorCode.INTERNAL_SERVER_ERROR
-            ),
-            detail=error_response.model_dump(mode="json"),
-        )
-
-
-@router.post("/{conversation_id}/context", response_model=ContextResponse)
-async def build_context(
-    conversation_id: str,
-    request: BuildContextRequest,
-    conversation_service: ConversationService = Depends(get_conversation_service),
-    tenant_id: str = Depends(get_current_tenant_id),
-):
-    """Build comprehensive conversation context."""
-    try:
-        context = await conversation_service.build_conversation_context(
-            tenant_id=tenant_id,
-            conversation_id=conversation_id,
-            current_message=request.current_message,
-            include_memories=request.include_memories,
-            include_insights=request.include_insights,
-        )
-
-        return ContextResponse(**context)
-
-    except Exception as e:
-        logger.exception("Failed to build context", error=str(e))
-        error_response = create_service_error_response(
-            service_name="conversation",
-            error=e,
-            error_code=WebAPIErrorCode.INTERNAL_SERVER_ERROR,
-            user_message="Failed to build conversation context. Please try again.",
-        )
-        raise HTTPException(
-            status_code=get_http_status_for_error_code(
-                WebAPIErrorCode.INTERNAL_SERVER_ERROR
-            ),
-            detail=error_response.model_dump(mode="json"),
-        )
-
-
-@router.put("/{conversation_id}/ui-context")
-async def update_ui_context(
-    conversation_id: str,
-    request: UpdateUIContextRequest,
-    conversation_service: ConversationService = Depends(get_conversation_service),
-    tenant_id: str = Depends(get_current_tenant_id),
-):
-    """Update conversation UI context."""
-    try:
-        success = await conversation_service.update_conversation_ui_context(
-            tenant_id=tenant_id,
-            conversation_id=conversation_id,
-            ui_context=request.ui_context,
-        )
-
-        if not success:
-            error_response = create_generic_error_response(
-                error_code=WebAPIErrorCode.NOT_FOUND,
-                message="Conversation not found or update failed",
-                user_message="The requested conversation could not be found or updated.",
-                details={"conversation_id": conversation_id},
-            )
-            raise HTTPException(
-                status_code=get_http_status_for_error_code(WebAPIErrorCode.NOT_FOUND),
-                detail=error_response.model_dump(mode="json"),
-            )
-
-        return {"success": True, "message": "UI context updated successfully"}
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception("Failed to update UI context", error=str(e))
-        error_response = create_service_error_response(
-            service_name="conversation",
-            error=e,
-            error_code=WebAPIErrorCode.INTERNAL_SERVER_ERROR,
-            user_message="Failed to update UI context. Please try again.",
-        )
-        raise HTTPException(
-            status_code=get_http_status_for_error_code(
-                WebAPIErrorCode.INTERNAL_SERVER_ERROR
-            ),
-            detail=error_response.model_dump(mode="json"),
-        )
-
-
-@router.put("/{conversation_id}/ai-insights")
-async def update_ai_insights(
-    conversation_id: str,
-    request: UpdateAIInsightsRequest,
-    conversation_service: ConversationService = Depends(get_conversation_service),
-    tenant_id: str = Depends(get_current_tenant_id),
-):
-    """Update conversation AI insights."""
-    try:
-        success = await conversation_service.update_conversation_ai_insights(
-            tenant_id=tenant_id,
-            conversation_id=conversation_id,
-            ai_insights=request.ai_insights,
-        )
-
-        if not success:
-            error_response = create_generic_error_response(
-                error_code=WebAPIErrorCode.NOT_FOUND,
-                message="Conversation not found or update failed",
-                user_message="The requested conversation could not be found or updated.",
-                details={"conversation_id": conversation_id},
-            )
-            raise HTTPException(
-                status_code=get_http_status_for_error_code(WebAPIErrorCode.NOT_FOUND),
-                detail=error_response.model_dump(mode="json"),
-            )
-
-        return {"success": True, "message": "AI insights updated successfully"}
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception("Failed to update AI insights", error=str(e))
-        error_response = create_service_error_response(
-            service_name="conversation",
-            error=e,
-            error_code=WebAPIErrorCode.INTERNAL_SERVER_ERROR,
-            user_message="Failed to update AI insights. Please try again.",
-        )
-        raise HTTPException(
-            status_code=get_http_status_for_error_code(
-                WebAPIErrorCode.INTERNAL_SERVER_ERROR
-            ),
-            detail=error_response.model_dump(mode="json"),
-        )
-
-
-@router.post("/{conversation_id}/tags")
-async def add_tags(
-    conversation_id: str,
-    request: AddTagsRequest,
-    conversation_service: ConversationService = Depends(get_conversation_service),
-    tenant_id: str = Depends(get_current_tenant_id),
-):
-    """Add tags to conversation."""
-    try:
-        success = await conversation_service.add_conversation_tags(
-            tenant_id=tenant_id,
-            conversation_id=conversation_id,
-            tags=request.tags,
-        )
-
-        if not success:
-            error_response = create_generic_error_response(
-                error_code=WebAPIErrorCode.NOT_FOUND,
-                message="Conversation not found or update failed",
-                user_message="The requested conversation could not be found or updated.",
-                details={"conversation_id": conversation_id},
-            )
-            raise HTTPException(
-                status_code=get_http_status_for_error_code(WebAPIErrorCode.NOT_FOUND),
-                detail=error_response.model_dump(mode="json"),
-            )
-
-        return {
-            "success": True,
-            "message": f"Added {len(request.tags)} tags to conversation",
-        }
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception("Failed to add tags", error=str(e))
-        error_response = create_service_error_response(
-            service_name="conversation",
-            error=e,
-            error_code=WebAPIErrorCode.INTERNAL_SERVER_ERROR,
-            user_message="Failed to add tags to conversation. Please try again.",
-        )
-        raise HTTPException(
-            status_code=get_http_status_for_error_code(
-                WebAPIErrorCode.INTERNAL_SERVER_ERROR
-            ),
-            detail=error_response.model_dump(mode="json"),
-        )
-
-
-@router.get("")
-async def list_conversations(
-    active_only: bool = Query(True, description="Only return active conversations"),
-    limit: int = Query(50, ge=1, le=100, description="Maximum number of conversations"),
-    offset: int = Query(0, ge=0, description="Number of conversations to skip"),
-    conversation_service: ConversationService = Depends(get_conversation_service),
-    tenant_id: str = Depends(get_current_tenant_id),
-    user_ctx: Dict[str, Any] = Depends(bypass_user_context_func),
-):
-    """List conversations for current user."""
-    logger.info(
-        f"🔍 DEBUG: list_conversations called with active_only={active_only}, limit={limit}, offset={offset}"
+def _conversation_api_context(
+    *,
+    tenant_id: str,
+    user_id: str,
+    session_id: Optional[str] = None,
+    conversation_id: Optional[str] = None,
+) -> ChatExecutionContext:
+    request_id = str(uuid.uuid4())
+    return ChatExecutionContext(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        session_id=session_id,
+        conversation_id=conversation_id,
+        request_id=request_id,
+        correlation_id=request_id,
     )
-    logger.info(
-        f"🔍 DEBUG: user_ctx keys: {list(user_ctx.keys()) if user_ctx else 'None'}"
-    )
-    try:
-        user_id = _require_user_id(user_ctx)
-        logger.info(f"🔍 DEBUG: user_id extracted: {user_id}")
-
-        base_manager = conversation_service.base_manager
-        sig = inspect.signature(base_manager.list_conversations)
-        params = sig.parameters
-
-        # The base ConversationManager accepts `active_only` directly.
-        # The enhanced ConversationManager uses `filters: ConversationFilters`.
-        # We must detect which variant is wired and call accordingly.
-        if "active_only" in params:
-            conversations = await base_manager.list_conversations(
-                tenant_id=tenant_id,
-                user_id=user_id,
-                active_only=active_only,
-                limit=limit,
-                offset=offset,
-            )
-        else:
-            # Enhanced manager – convert the boolean to ConversationFilters
-            from ai_karen_engine.chat.conversation_models import (
-                ConversationFilters as _ConversationFilters,
-                ConversationStatus as _ConversationStatus,
-            )
-
-            filters: Optional[Any] = None
-            if active_only:
-                filters = _ConversationFilters(status=_ConversationStatus.ACTIVE)
-            enhanced_list_conversations = cast(Any, base_manager.list_conversations)
-            conversations = await enhanced_list_conversations(
-                tenant_id=tenant_id,
-                user_id=user_id,
-                filters=filters,
-                limit=limit,
-                offset=offset,
-            )
-
-        # Convert to web UI conversations
-        web_ui_conversations = []
-        for conv in conversations:
-            # Get web UI data for each conversation
-            web_ui_data = await conversation_service._get_web_ui_conversation_data(
-                tenant_id, conv.id
-            )
-
-            web_ui_conv = await conversation_service._convert_to_web_ui_conversation(
-                conv,
-                web_ui_data.get("session_id"),
-                web_ui_data.get("ui_context", {}),
-                web_ui_data.get("user_settings", {}),
-                web_ui_data.get("tags", []),
-                ConversationPriority.from_any(web_ui_data.get("priority", "normal")),
-                web_ui_data.get("summary"),
-                web_ui_data.get("last_ai_response_id"),
-            )
-
-            web_ui_conversations.append(_convert_conversation_to_response(web_ui_conv))
-
-        # Get global stats for total count
-        stats = await conversation_service.base_manager.get_conversation_stats(
-            tenant_id=tenant_id,
-            user_id=user_id,
-        )
-        total_count = _get_total_conversations_from_stats(
-            stats,
-            len(web_ui_conversations),
-        )
-
-        logger.info(
-            f"🔍 DEBUG: About to return response with {len(web_ui_conversations)} conversations"
-        )
-        try:
-            response = ConversationListResponse(
-                conversations=web_ui_conversations,
-                total_count=total_count,
-                has_more=len(web_ui_conversations) == limit,
-            )
-            logger.info(f"🔍 DEBUG: Response created successfully: {response}")
-            return response
-        except Exception as validation_error:
-            logger.error(
-                f"🔍 DEBUG: Validation error creating response: {validation_error}"
-            )
-            logger.error(
-                f"🔍 DEBUG: web_ui_conversations type: {type(web_ui_conversations)}"
-            )
-            logger.error(
-                f"🔍 DEBUG: First conversation type: {type(web_ui_conversations[0]) if web_ui_conversations else 'None'}"
-            )
-            if web_ui_conversations:
-                logger.error(f"🔍 DEBUG: First conversation: {web_ui_conversations[0]}")
-                logger.error(
-                    f"🔍 DEBUG: First conversation dict: {web_ui_conversations[0].dict() if hasattr(web_ui_conversations[0], 'dict') else 'No dict method'}"
-                )
-            raise
-
-    except Exception as e:
-        logger.exception(
-            "❌ API: Failed to list conversations for user %s: %s",
-            user_ctx.get("user_id"),
-            str(e),
-        )
-        # Check if it's a validation error and provide more details
-        if "Validation error" in str(e) or "pydantic" in str(e).lower():
-            logger.error(f"🔍 DEBUG: Pydantic validation details: {e}")
-            if "web_ui_conversations" in locals():
-                logger.error(
-                    f"🔍 DEBUG: web_ui_conversations length: {len(web_ui_conversations)}"
-                )
-                if web_ui_conversations:
-                    for i, conv in enumerate(
-                        web_ui_conversations[:3]
-                    ):  # Check first 3 conversations
-                        logger.error(f"🔍 DEBUG: Conversation {i}: {conv}")
-                        logger.error(f"🔍 DEBUG: Conversation {i} type: {type(conv)}")
-                        if hasattr(conv, "dict"):
-                            logger.error(
-                                f"🔍 DEBUG: Conversation {i} dict: {conv.dict()}"
-                            )
-                        elif hasattr(conv, "__dict__"):
-                            logger.error(
-                                f"🔍 DEBUG: Conversation {i} __dict__: {conv.__dict__}"
-                            )
-                        else:
-                            logger.error(
-                                f"🔍 DEBUG: Conversation {i} dir: {[attr for attr in dir(conv) if not attr.startswith('_')][:10]}"
-                            )
-            else:
-                logger.error(
-                    f"🔍 DEBUG: web_ui_conversations variable not available in locals()"
-                )
-        error_response = create_service_error_response(
-            service_name="conversation",
-            error=e,
-            error_code=WebAPIErrorCode.INTERNAL_SERVER_ERROR,
-            user_message="Failed to list conversations. Please try again.",
-        )
-        raise HTTPException(
-            status_code=get_http_status_for_error_code(
-                WebAPIErrorCode.INTERNAL_SERVER_ERROR
-            ),
-            detail=error_response.model_dump(mode="json"),
-        )
 
 
-@router.put("/{conversation_id}")
-async def update_conversation(
-    conversation_id: str,
-    title: Optional[str] = Query(None, description="New title"),
-    is_active: Optional[bool] = Query(None, description="Active status"),
-    conversation_service: ConversationService = Depends(get_conversation_service),
-    tenant_id: str = Depends(get_current_tenant_id),
-):
-    """Update conversation properties."""
-    try:
-        success = await conversation_service.base_manager.update_conversation(
-            tenant_id=tenant_id,
-            conversation_id=conversation_id,
-            title=title,
-            is_active=is_active,
-        )
 
-        if not success:
-            error_response = create_generic_error_response(
-                error_code=WebAPIErrorCode.NOT_FOUND,
-                message="Conversation not found or update failed",
-                user_message="The requested conversation could not be found or updated.",
-                details={"conversation_id": conversation_id},
-            )
-            raise HTTPException(
-                status_code=get_http_status_for_error_code(WebAPIErrorCode.NOT_FOUND),
-                detail=error_response.model_dump(mode="json"),
-            )
-
-        return {"success": True, "message": "Conversation updated successfully"}
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception("Failed to update conversation", error=str(e))
-        error_response = create_service_error_response(
-            service_name="conversation",
-            error=e,
-            error_code=WebAPIErrorCode.INTERNAL_SERVER_ERROR,
-            user_message="Failed to update conversation. Please try again.",
-        )
-        raise HTTPException(
-            status_code=get_http_status_for_error_code(
-                WebAPIErrorCode.INTERNAL_SERVER_ERROR
-            ),
-            detail=error_response.model_dump(mode="json"),
-        )
-
-
-@router.delete("/{conversation_id}")
-async def delete_conversation(
-    conversation_id: str,
-    conversation_service: ConversationService = Depends(get_conversation_service),
-    tenant_id: str = Depends(get_current_tenant_id),
-):
-    """Delete a conversation."""
-    try:
-        success = await conversation_service.delete_conversation(
-            tenant_id=tenant_id,
-            conversation_id=conversation_id,
-        )
-
-        if not success:
-            error_response = create_generic_error_response(
-                error_code=WebAPIErrorCode.NOT_FOUND,
-                message="Conversation not found or deletion failed",
-                user_message="The requested conversation could not be found or deleted.",
-                details={"conversation_id": conversation_id},
-            )
-            raise HTTPException(
-                status_code=get_http_status_for_error_code(WebAPIErrorCode.NOT_FOUND),
-                detail=error_response.model_dump(mode="json"),
-            )
-
-        return {"success": True, "message": "Conversation deleted successfully"}
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception("Failed to delete conversation", error=str(e))
-        error_response = create_service_error_response(
-            service_name="conversation",
-            error=e,
-            error_code=WebAPIErrorCode.INTERNAL_SERVER_ERROR,
-            user_message="Failed to delete conversation. Please try again.",
-        )
-        raise HTTPException(
-            status_code=get_http_status_for_error_code(
-                WebAPIErrorCode.INTERNAL_SERVER_ERROR
-            ),
-            detail=error_response.model_dump(mode="json"),
-        )
-
-
-@router.get("/analytics", response_model=AnalyticsResponse)
-async def get_analytics(
-    user_id: Optional[str] = Query(None, description="Filter by user ID"),
-    time_range_start: Optional[datetime] = Query(
-        None, description="Start of time range"
+# Static GET routes must be registered before /{conversation_id}.
+@router.post("/search", response_model=ConversationTextSearchResponse)
+async def search_conversations(
+    request: ConversationTextSearchRequest,
+    conversation_gateway: ConversationRuntimeGateway = Depends(
+        get_conversation_runtime_gateway
     ),
-    time_range_end: Optional[datetime] = Query(None, description="End of time range"),
-    conversation_service: ConversationService = Depends(get_conversation_service),
     tenant_id: str = Depends(get_current_tenant_id),
     user_ctx: Dict[str, Any] = Depends(bypass_user_context_func),
 ):
-    """Get conversation analytics for dashboard."""
+    """Read-only discovery; never authorize inference or replay."""
+    user_id = _require_user_id(user_ctx)
     try:
-        # Build time range tuple if provided
-        time_range = None
-        if time_range_start and time_range_end:
-            time_range = (time_range_start, time_range_end)
-
-        # Use current user if no user_id specified
-        target_user_id = user_id or user_ctx.get("user_id")
-
-        analytics = await conversation_service.get_conversation_analytics(
-            tenant_id=tenant_id,
-            user_id=target_user_id,
-            time_range=time_range,
+        page = await conversation_gateway.search_owned_text(
+            _conversation_api_context(tenant_id=tenant_id, user_id=user_id),
+            text=request.text, limit=request.limit,
+            before_updated_at=request.before_updated_at,
+            before_conversation_id=request.before_conversation_id,
         )
-
-        return AnalyticsResponse(**analytics)
-
-    except Exception as e:
-        logger.exception("Failed to get analytics", error=str(e))
-        error_response = create_service_error_response(
-            service_name="conversation",
-            error=e,
-            error_code=WebAPIErrorCode.INTERNAL_SERVER_ERROR,
-            user_message="Failed to get conversation analytics. Please try again.",
-        )
-        raise HTTPException(
-            status_code=get_http_status_for_error_code(
-                WebAPIErrorCode.INTERNAL_SERVER_ERROR
-            ),
-            detail=error_response.model_dump(mode="json"),
-        )
-
-
-@router.get("/stats")
-async def get_conversation_stats(
-    tenant_id: str = Depends(get_current_tenant),
-    user_ctx: Dict[str, Any] = Depends(bypass_user_context_func),
-    conversation_service: ConversationService = Depends(get_conversation_service),
-):
-    """Get basic conversation statistics."""
-    try:
-        stats = await conversation_service.base_manager.get_conversation_stats(
-            tenant_id,
-            user_ctx.get("user_id"),
-        )
-        web_ui_metrics = conversation_service.get_metrics()
-
-        return {
-            "base_stats": stats,
-            "web_ui_metrics": web_ui_metrics,
-            "tenant_id": tenant_id,
-        }
-
-    except Exception as e:
-        logger.exception("Failed to get stats", error=str(e))
-        error_response = create_service_error_response(
-            service_name="conversation",
-            error=e,
-            error_code=WebAPIErrorCode.INTERNAL_SERVER_ERROR,
-            user_message="Failed to get conversation statistics. Please try again.",
-        )
-        raise HTTPException(
-            status_code=get_http_status_for_error_code(
-                WebAPIErrorCode.INTERNAL_SERVER_ERROR
-            ),
-            detail=error_response.model_dump(mode="json"),
-        )
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid conversation search") from None
+    except Exception:
+        logger.warning("conversation_search_unavailable")
+        raise HTTPException(status_code=503, detail="Conversation search unavailable") from None
+    response = ConversationTextSearchResponse(
+        hits=[
+            ConversationTextSearchResult(
+                conversation_id=hit.conversation_id, title=hit.title,
+                updated_at=hit.updated_at, match_kind=hit.match_kind,
+                excerpt=hit.excerpt, message_id=hit.message_id,
+            )
+            for hit in page.hits
+        ],
+        has_more=page.has_more,
+    )
+    return JSONResponse(
+        content=response.model_dump(mode="json"),
+        headers={"Cache-Control": "no-store"},
+    )
 
 
-@router.post("/cleanup-inactive")
-async def cleanup_inactive_conversations(
-    days_inactive: int = Query(30, ge=1, description="Days of inactivity threshold"),
-    conversation_service: ConversationService = Depends(get_conversation_service),
-    tenant_id: str = Depends(get_current_tenant_id),
-):
-    """Mark old conversations as inactive."""
-    try:
-        count = await conversation_service.base_manager.cleanup_inactive_conversations(
-            tenant_id=tenant_id,
-            days_inactive=days_inactive,
-        )
-
-        return {
-            "success": True,
-            "inactive_count": count,
-            "message": f"Marked {count} conversations as inactive",
-        }
-
-    except Exception as e:
-        logger.exception("Failed to cleanup conversations", error=str(e))
-        error_response = create_service_error_response(
-            service_name="conversation",
-            error=e,
-            error_code=WebAPIErrorCode.INTERNAL_SERVER_ERROR,
-            user_message="Failed to cleanup conversations. Please try again.",
-        )
-        raise HTTPException(
-            status_code=get_http_status_for_error_code(
-                WebAPIErrorCode.INTERNAL_SERVER_ERROR
-            ),
-            detail=error_response.model_dump(mode="json"),
-        )
-
-
-# Health check endpoint
 @router.get("/health")
-async def health_check():
-    """Health check for conversation service."""
+async def health_check() -> Dict[str, str]:
     return {
         "status": "healthy",
         "service": "conversation",
@@ -1130,149 +366,619 @@ async def health_check():
     }
 
 
-@router.post("/ensure-session/{session_id}")
-async def ensure_session_conversation(
+@router.get("/by-session/{session_id}", response_model=ConversationResponse)
+async def get_conversation_by_session(
     session_id: str,
-    conversation_service: ConversationService = Depends(get_conversation_service),
+    conversation_gateway: ConversationRuntimeGateway = Depends(
+        get_conversation_runtime_gateway
+    ),
     tenant_id: str = Depends(get_current_tenant_id),
     user_ctx: Dict[str, Any] = Depends(bypass_user_context_func),
 ):
-    """Ensure a conversation record exists for the given session ID. Creates one if it doesn't exist."""
-
+    """Retrieve canonical durable conversation state by runtime session identifier."""
     try:
-        logger.info(
-            "🔍 DEBUG: Ensuring conversation exists for session ID: %s", session_id
-        )
-
-        # First, try to get existing conversation
-        existing_conversation = (
-            await conversation_service.get_web_ui_conversation_by_session(
+        user_id = _require_user_id(user_ctx)
+        snapshot = await conversation_gateway.get_owned_snapshot_by_session(
+            _conversation_api_context(
                 tenant_id=tenant_id,
+                user_id=user_id,
                 session_id=session_id,
-                user_id=user_ctx.get("user_id"),
-                include_context=False,
             )
         )
-
-        if existing_conversation:
-            logger.info(
-                "🔍 DEBUG: Existing conversation found for session: %s", session_id
-            )
-            return _convert_conversation_to_response(existing_conversation)
-
-        # Create new conversation for this session
-        logger.info("🔍 DEBUG: Creating new conversation for session: %s", session_id)
-
-        try:
-            new_conversation = await conversation_service.create_web_ui_conversation(
-                tenant_id=tenant_id,
-                user_id=user_ctx.get("user_id", "anonymous"),
-                session_id=session_id,
-                ui_source=UISource.WEB,
-                title="New Conversation",
-                initial_message=None,
-                user_settings={},
-                ui_context={},
-                tags=["new-session"],
-                priority=ConversationPriority.NORMAL,
-            )
-        except Exception as create_err:
-            logger.exception(
-                "❌ API: create_web_ui_conversation raised for session %s: %s",
-                session_id,
-                create_err,
-            )
-            logger.warning(
-                "🔍 DEBUG: Falling back to empty session bootstrap for %s", session_id
-            )
-            return ConversationResponse(
-                id="new-session",
-                user_id=user_ctx.get("user_id", "anonymous"),
-                title="New Conversation",
-                messages=[],
-                metadata={},
-                is_active=True,
-                created_at=datetime.utcnow().isoformat(),
-                updated_at=datetime.utcnow().isoformat(),
-                message_count=0,
-                last_message_at=None,
-                session_id=session_id,
-                ui_context={},
-                ai_insights={},
-                user_settings={},
-                summary=None,
-                tags=[],
-                last_ai_response_id=None,
-                status="active",
-                priority="normal",
-                context_memories=[],
-                proactive_suggestions=[],
-            )
-
-        if not new_conversation:
-            logger.error("❌ API: Service returned None for session: %s", session_id)
-            raise HTTPException(
-                status_code=500,
-                detail="Failed to create conversation record (service returned None).",
-            )
-
-        logger.info(
-            "🔍 DEBUG: Successfully created new conversation for session: %s",
-            session_id,
-        )
-        return _convert_conversation_to_response(new_conversation)
-
+        return _canonical_snapshot_to_response(snapshot)
     except HTTPException:
         raise
-    except Exception as e:
+    except (PermissionError, RuntimeError) as error:
+        if str(error) in {"conversation_user_mismatch", "conversation_not_found"}:
+            _raise_not_found(
+                message="Conversation not found",
+                user_message="No conversation exists for the requested session.",
+                details={"session_id": session_id},
+            )
+        _raise_service_error(
+            error=error,
+            user_message="Failed to get conversation. Please try again.",
+        )
+    except Exception as error:
         logger.exception(
-            "❌ API: Failed to ensure session conversation for session %s: %s",
-            session_id,
-            str(e),
+            "Failed to get conversation by session",
+            extra={"error_type": type(error).__name__},
         )
-        error_response = create_service_error_response(
-            service_name="conversation",
-            error=e,
-            error_code=WebAPIErrorCode.INTERNAL_SERVER_ERROR,
-            user_message="Failed to ensure conversation exists. Please try again.",
-        )
-        raise HTTPException(
-            status_code=get_http_status_for_error_code(
-                WebAPIErrorCode.INTERNAL_SERVER_ERROR
-            ),
-            detail=error_response.model_dump(mode="json"),
+        _raise_service_error(
+            error=error,
+            user_message="Failed to get conversation. Please try again.",
         )
 
-
-@router.get("/ensure-session/{session_id}")
+@router.get("/ensure-session/{session_id}", response_model=ConversationResponse)
 async def ensure_session_conversation_get(
     session_id: str,
-    conversation_service: ConversationService = Depends(get_conversation_service),
+    conversation_gateway: ConversationRuntimeGateway = Depends(
+        get_conversation_runtime_gateway
+    ),
     tenant_id: str = Depends(get_current_tenant_id),
     user_ctx: Dict[str, Any] = Depends(bypass_user_context_func),
 ):
     """Compatibility alias for clients still using GET during session ensure."""
     return await ensure_session_conversation(
         session_id=session_id,
-        conversation_service=conversation_service,
+        conversation_gateway=conversation_gateway,
         tenant_id=tenant_id,
         user_ctx=user_ctx,
     )
+
+
+@router.get("")
+async def list_conversations(
+    active_only: bool = Query(True, description="Only return active conversations"),
+    limit: int = Query(50, ge=1, le=100, description="Maximum number of conversations"),
+    offset: int = Query(0, ge=0, description="Number of conversations to skip"),
+    conversation_gateway: ConversationRuntimeGateway = Depends(
+        get_conversation_runtime_gateway
+    ),
+    tenant_id: str = Depends(get_current_tenant_id),
+    user_ctx: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    try:
+        user_id = _require_user_id(user_ctx)
+        context = _conversation_api_context(
+            tenant_id=tenant_id,
+            user_id=user_id,
+        )
+        snapshots = await conversation_gateway.list_owned_snapshots(
+            context,
+            active_only=active_only,
+            limit=limit,
+            offset=offset,
+        )
+        total_count = await conversation_gateway.count_owned_conversations(
+            context,
+            active_only=active_only,
+        )
+        return ConversationListResponse(
+            conversations=[
+                _canonical_snapshot_to_response(snapshot) for snapshot in snapshots
+            ],
+            total_count=total_count,
+            has_more=offset + len(snapshots) < total_count,
+        )
+    except HTTPException:
+        raise
+    except Exception as error:
+        logger.exception(
+            "Failed to list conversations",
+            extra={"error_type": type(error).__name__},
+        )
+        _raise_service_error(
+            error=error,
+            user_message="Failed to list conversations. Please try again.",
+        )
+
+@router.post("/create", response_model=CreateConversationResponse)
+async def create_conversation(
+    request: CreateConversationRequest,
+    conversation_gateway: ConversationRuntimeGateway = Depends(
+        get_conversation_runtime_gateway
+    ),
+    tenant_id: str = Depends(get_current_tenant_id),
+    user_ctx: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    """Compatibility create surface backed only by canonical conversation storage."""
+    try:
+        user_id = _require_user_id(user_ctx)
+        context = _conversation_api_context(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            session_id=request.session_id,
+        )
+        snapshot = await conversation_gateway.ensure_session_snapshot(
+            context,
+            title=request.title or "New Conversation",
+        )
+        context = _conversation_api_context(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            session_id=request.session_id,
+            conversation_id=str(snapshot.conversation.id),
+        )
+        await conversation_gateway.update_conversation_metadata(
+            context,
+            metadata_updates={
+                "ui_source": request.ui_source.value,
+                "user_settings": request.user_settings or {},
+                "ui_context": request.ui_context or {},
+                "priority": request.priority.value,
+            },
+            tags_to_add=request.tags or [],
+        )
+        if request.initial_message:
+            await conversation_gateway.append_message(
+                context,
+                role=MessageRole.USER.value,
+                content=request.initial_message,
+                metadata={"ui_source": request.ui_source.value},
+            )
+        snapshot = await conversation_gateway.get_owned_snapshot(context)
+        return CreateConversationResponse(
+            conversation=_canonical_snapshot_to_response(snapshot),
+            success=True,
+            message="Conversation created successfully",
+        )
+    except HTTPException:
+        raise
+    except Exception as error:
+        logger.exception(
+            "Failed to create conversation",
+            extra={"error_type": type(error).__name__},
+        )
+        _raise_service_error(
+            error=error,
+            user_message="Failed to create conversation. Please try again.",
+        )
+
+@router.post("/ensure-session/{session_id}", response_model=ConversationResponse)
+async def ensure_session_conversation(
+    session_id: str,
+    conversation_gateway: ConversationRuntimeGateway = Depends(
+        get_conversation_runtime_gateway
+    ),
+    tenant_id: str = Depends(get_current_tenant_id),
+    user_ctx: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    """Return the canonical durable session conversation, creating it when absent."""
+    try:
+        user_id = _require_user_id(user_ctx)
+        snapshot = await conversation_gateway.ensure_session_snapshot(
+            _conversation_api_context(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                session_id=session_id,
+            ),
+            title="New Conversation",
+        )
+        return _canonical_snapshot_to_response(snapshot)
+    except HTTPException:
+        raise
+    except Exception as error:
+        logger.exception(
+            "Failed to ensure session conversation",
+            extra={"error_type": type(error).__name__},
+        )
+        _raise_service_error(
+            error=error,
+            user_message="Failed to ensure conversation exists. Please try again.",
+        )
 
 
 @router.post("/update-session-activity/{session_id}")
 async def update_session_activity(
     session_id: str,
     activity_data: Optional[Dict[str, Any]] = None,
-    conversation_service: ConversationService = Depends(get_conversation_service),
+    conversation_gateway: ConversationRuntimeGateway = Depends(
+        get_conversation_runtime_gateway
+    ),
+    tenant_id: str = Depends(get_current_tenant_id),
+    user_ctx: Dict[str, Any] = Depends(bypass_user_context_func),
 ):
-    """Update session activity timestamp and data."""
+    """Touch activity only on the authenticated user's canonical session conversation."""
     try:
-        success = await conversation_service.update_session_activity(
-            session_id=session_id,
-            activity_data=activity_data,
+        user_id = _require_user_id(user_ctx)
+        await conversation_gateway.touch_session_conversation(
+            _conversation_api_context(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                session_id=session_id,
+            )
         )
-        return {"success": success}
-    except Exception as e:
-        logger.exception("Failed to update session activity", error=str(e))
-        return {"success": False, "error": str(e)}
+        return {"success": True}
+    except HTTPException:
+        raise
+    except (PermissionError, RuntimeError) as error:
+        if str(error) in {"conversation_user_mismatch", "conversation_not_found"}:
+            _raise_not_found(
+                message="Conversation not found",
+                user_message="No conversation exists for the requested session.",
+                details={"session_id": session_id},
+            )
+        _raise_service_error(
+            error=error,
+            user_message="Failed to update session activity. Please try again.",
+        )
+    except Exception as error:
+        logger.exception(
+            "Failed to update session activity",
+            extra={"error_type": type(error).__name__},
+        )
+        _raise_service_error(
+            error=error,
+            user_message="Failed to update session activity. Please try again.",
+        )
+
+@router.get("/{conversation_id}", response_model=ConversationResponse)
+async def get_conversation(
+    conversation_id: str,
+    include_context: bool = Query(True, description="Compatibility flag; transcript is canonical"),
+    message_limit: int = Query(
+        100, ge=1, le=501,
+        description="Maximum canonical messages; 501 permits overflow detection during replay",
+    ),
+    message_offset: int = Query(
+        0, ge=0, le=100000, description="Canonical conversation message page offset",
+    ),
+    conversation_gateway: ConversationRuntimeGateway = Depends(
+        get_conversation_runtime_gateway
+    ),
+    tenant_id: str = Depends(get_current_tenant_id),
+    user_ctx: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    try:
+        user_id = _require_user_id(user_ctx)
+        snapshot = await conversation_gateway.get_owned_snapshot(
+            _conversation_api_context(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                conversation_id=conversation_id,
+            ),
+            message_limit=message_limit,
+            message_offset=message_offset,
+        )
+        return _canonical_snapshot_to_response(snapshot)
+    except HTTPException:
+        raise
+    except (PermissionError, RuntimeError) as error:
+        if str(error) in {"conversation_user_mismatch", "conversation_not_found"}:
+            _raise_not_found(
+                message="Conversation not found",
+                user_message="The requested conversation could not be found.",
+                details={"conversation_id": conversation_id},
+            )
+        _raise_service_error(
+            error=error,
+            user_message="Failed to get conversation. Please try again.",
+        )
+    except Exception as error:
+        logger.exception(
+            "Failed to get conversation",
+            extra={"error_type": type(error).__name__},
+        )
+        _raise_service_error(
+            error=error,
+            user_message="Failed to get conversation. Please try again.",
+        )
+
+@router.get("/{conversation_id}/draft", response_model=ComposerDraftResponse | AttachmentComposerDraftResponse)
+async def get_composer_draft(
+    conversation_id: str,
+    conversation_gateway: ConversationRuntimeGateway = Depends(
+        get_conversation_runtime_gateway
+    ),
+    tenant_id: str = Depends(get_current_tenant_id),
+    user_ctx: Dict[str, Any] = Depends(bypass_user_context_func),
+    include_attachments: bool = False,
+):
+    """Read only this principal's canonical unsent draft, never a model run."""
+    try:
+        conversation_id = str(uuid.UUID(conversation_id))
+        data = await conversation_gateway.read_composer_draft(
+            _conversation_api_context(
+                tenant_id=tenant_id, user_id=_require_user_id(user_ctx),
+                conversation_id=conversation_id,
+            ),
+            include_attachments=include_attachments,
+        )
+        response_type = AttachmentComposerDraftResponse if include_attachments else ComposerDraftResponse
+        result = response_type(**data)
+        return JSONResponse(
+            content=result.model_dump(mode="json"),
+            headers={"Cache-Control": "private, no-store"},
+        )
+    except ValueError as exc:
+        if str(exc) == "composer_attachment_client_required":
+            raise HTTPException(status_code=409, detail="Attachment-aware draft client required") from exc
+        raise HTTPException(status_code=422, detail="Invalid draft request") from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=404, detail="Conversation unavailable") from exc
+    except RuntimeError as exc:
+        if str(exc) == "conversation_not_found":
+            raise HTTPException(status_code=404, detail="Conversation unavailable") from exc
+        logger.error("Draft read unavailable", extra={"error_type": type(exc).__name__})
+        raise HTTPException(status_code=503, detail="Composer draft unavailable") from exc
+
+
+@router.put("/{conversation_id}/draft", response_model=ComposerDraftResponse | AttachmentComposerDraftResponse)
+async def put_composer_draft(
+    conversation_id: str,
+    request: UpdateComposerDraftRequest,
+    conversation_gateway: ConversationRuntimeGateway = Depends(
+        get_conversation_runtime_gateway
+    ),
+    tenant_id: str = Depends(get_current_tenant_id),
+    user_ctx: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    """Fail closed on stale revisions, unknown conversations and storage errors."""
+    try:
+        conversation_id = str(uuid.UUID(conversation_id))
+        data = await conversation_gateway.write_composer_draft(
+            _conversation_api_context(
+                tenant_id=tenant_id, user_id=_require_user_id(user_ctx),
+                conversation_id=conversation_id,
+            ),
+            text=request.text, expected_revision=request.expected_revision,
+            attachment_references=request.attachment_references,
+        )
+        response_type = AttachmentComposerDraftResponse if request.attachment_references is not None else ComposerDraftResponse
+        result = response_type(**data)
+        return JSONResponse(
+            content=result.model_dump(mode="json"),
+            headers={"Cache-Control": "private, no-store"},
+        )
+    except ValueError as exc:
+        if str(exc) == "composer_attachment_unavailable":
+            raise HTTPException(status_code=409, detail="Draft attachment unavailable; reload first") from exc
+        if str(exc) == "composer_draft_revision_conflict":
+            raise HTTPException(
+                status_code=409, detail="Draft changed in another window; reload first",
+            ) from exc
+        raise HTTPException(status_code=422, detail="Invalid draft request") from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=404, detail="Conversation unavailable") from exc
+    except RuntimeError as exc:
+        if str(exc) == "conversation_not_found":
+            raise HTTPException(status_code=404, detail="Conversation unavailable") from exc
+        logger.error("Draft write unavailable", extra={"error_type": type(exc).__name__})
+        raise HTTPException(status_code=503, detail="Composer draft unavailable") from exc
+
+
+@router.post("/{conversation_id}/messages", response_model=AddMessageResponse)
+async def add_message(
+    conversation_id: str,
+    request: AddMessageRequest,
+    conversation_gateway: ConversationRuntimeGateway = Depends(
+        get_conversation_runtime_gateway
+    ),
+    tenant_id: str = Depends(get_current_tenant_id),
+    user_ctx: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    """Append a durable transcript message without invoking semantic memory."""
+    try:
+        user_id = _require_user_id(user_ctx)
+        metadata = {
+            **dict(request.metadata or {}),
+            "ui_source": str(request.ui_source.value),
+            "ai_confidence": request.ai_confidence,
+            "processing_time_ms": request.processing_time_ms,
+            "tokens_used": request.tokens_used,
+            "model_used": request.model_used,
+        }
+        message = await conversation_gateway.append_message(
+            _conversation_api_context(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                conversation_id=conversation_id,
+            ),
+            role=str(request.role.value),
+            content=request.content,
+            metadata={key: value for key, value in metadata.items() if value is not None},
+        )
+        return AddMessageResponse(
+            message=_canonical_message_to_response(message),
+            success=True,
+        )
+    except HTTPException:
+        raise
+    except Exception as error:
+        logger.exception(
+            "Failed to add message",
+            extra={"error_type": type(error).__name__},
+        )
+        _raise_service_error(
+            error=error,
+            user_message="Failed to add message to conversation. Please try again.",
+        )
+
+
+@router.put("/{conversation_id}/ui-context")
+async def update_ui_context(
+    conversation_id: str,
+    request: UpdateUIContextRequest,
+    conversation_gateway: ConversationRuntimeGateway = Depends(
+        get_conversation_runtime_gateway
+    ),
+    tenant_id: str = Depends(get_current_tenant_id),
+    user_ctx: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    try:
+        user_id = _require_user_id(user_ctx)
+        await conversation_gateway.update_conversation_metadata(
+            _conversation_api_context(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                conversation_id=conversation_id,
+            ),
+            metadata_updates={"ui_context": request.ui_context},
+        )
+        return {"success": True, "message": "UI context updated successfully"}
+    except HTTPException:
+        raise
+    except (PermissionError, RuntimeError) as error:
+        if str(error) in {"conversation_user_mismatch", "conversation_not_found"}:
+            _raise_not_found(
+                message="Conversation not found or update denied",
+                user_message="The requested conversation could not be found or updated.",
+                details={"conversation_id": conversation_id},
+            )
+        _raise_service_error(
+            error=error,
+            user_message="Failed to update UI context. Please try again.",
+        )
+    except Exception as error:
+        logger.exception(
+            "Failed to update UI context",
+            extra={"error_type": type(error).__name__},
+        )
+        _raise_service_error(
+            error=error,
+            user_message="Failed to update UI context. Please try again.",
+        )
+
+@router.post("/{conversation_id}/tags")
+async def add_tags(
+    conversation_id: str,
+    request: AddTagsRequest,
+    conversation_gateway: ConversationRuntimeGateway = Depends(
+        get_conversation_runtime_gateway
+    ),
+    tenant_id: str = Depends(get_current_tenant_id),
+    user_ctx: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    try:
+        user_id = _require_user_id(user_ctx)
+        await conversation_gateway.update_conversation_metadata(
+            _conversation_api_context(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                conversation_id=conversation_id,
+            ),
+            tags_to_add=request.tags,
+        )
+        return {
+            "success": True,
+            "message": f"Added {len(request.tags)} tags to conversation",
+        }
+    except HTTPException:
+        raise
+    except (PermissionError, RuntimeError) as error:
+        if str(error) in {"conversation_user_mismatch", "conversation_not_found"}:
+            _raise_not_found(
+                message="Conversation not found or update denied",
+                user_message="The requested conversation could not be found or updated.",
+                details={"conversation_id": conversation_id},
+            )
+        _raise_service_error(
+            error=error,
+            user_message="Failed to add tags to conversation. Please try again.",
+        )
+    except Exception as error:
+        logger.exception(
+            "Failed to add conversation tags",
+            extra={"error_type": type(error).__name__},
+        )
+        _raise_service_error(
+            error=error,
+            user_message="Failed to add tags to conversation. Please try again.",
+        )
+
+@router.put("/{conversation_id}")
+async def update_conversation(
+    conversation_id: str,
+    request: UpdateConversationRequest,
+    conversation_gateway: ConversationRuntimeGateway = Depends(
+        get_conversation_runtime_gateway
+    ),
+    tenant_id: str = Depends(get_current_tenant_id),
+    user_ctx: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    try:
+        user_id = _require_user_id(user_ctx)
+        await conversation_gateway.update_conversation(
+            _conversation_api_context(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                conversation_id=conversation_id,
+            ),
+            title=request.title,
+            is_active=request.is_active,
+        )
+        return {"success": True, "message": "Conversation updated successfully"}
+    except HTTPException:
+        raise
+    except (PermissionError, RuntimeError) as error:
+        if str(error) in {"conversation_user_mismatch", "conversation_not_found"}:
+            _raise_not_found(
+                message="Conversation not found or update denied",
+                user_message="The requested conversation could not be found or updated.",
+                details={"conversation_id": conversation_id},
+            )
+        logger.exception(
+            "Failed to update conversation",
+            extra={"error_type": type(error).__name__},
+        )
+        _raise_service_error(
+            error=error,
+            user_message="Failed to update conversation. Please try again.",
+        )
+    except Exception as error:
+        logger.exception(
+            "Failed to update conversation",
+            extra={"error_type": type(error).__name__},
+        )
+        _raise_service_error(
+            error=error,
+            user_message="Failed to update conversation. Please try again.",
+        )
+
+
+@router.delete("/{conversation_id}")
+async def delete_conversation(
+    conversation_id: str,
+    conversation_gateway: ConversationRuntimeGateway = Depends(
+        get_conversation_runtime_gateway
+    ),
+    tenant_id: str = Depends(get_current_tenant_id),
+    user_ctx: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    try:
+        user_id = _require_user_id(user_ctx)
+        await conversation_gateway.delete_conversation(
+            _conversation_api_context(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                conversation_id=conversation_id,
+            )
+        )
+        return {"success": True, "message": "Conversation deleted successfully"}
+    except HTTPException:
+        raise
+    except (PermissionError, RuntimeError) as error:
+        if str(error) in {"conversation_user_mismatch", "conversation_not_found"}:
+            _raise_not_found(
+                message="Conversation not found or deletion denied",
+                user_message="The requested conversation could not be found or deleted.",
+                details={"conversation_id": conversation_id},
+            )
+        logger.exception(
+            "Failed to delete conversation",
+            extra={"error_type": type(error).__name__},
+        )
+        _raise_service_error(
+            error=error,
+            user_message="Failed to delete conversation. Please try again.",
+        )
+    except Exception as error:
+        logger.exception(
+            "Failed to delete conversation",
+            extra={"error_type": type(error).__name__},
+        )
+        _raise_service_error(
+            error=error,
+            user_message="Failed to delete conversation. Please try again.",
+        )

@@ -4,6 +4,13 @@ FastAPI application factory for Kari Server.
 Creates and configures the FastAPI app with all components.
 """
 
+from ai_karen_engine.config.database import require_database_recovery_not_held
+
+# This legacy module constructs an app at import time. Refuse before its
+# eager imports and side effects; the normal-mode compatibility surface is
+# retained until its route/reference audit is complete.
+require_database_recovery_not_held()
+
 import os
 import logging
 from datetime import datetime, timezone
@@ -46,7 +53,7 @@ from ai_karen_engine.server.startup import (
     register_startup_tasks,
     register_shutdown_tasks,
 )
-from ai_karen_engine.services.database_config import get_database_config
+from ai_karen_engine.services.database.database_config import get_database_config
 from ai_karen_engine.server.admin_endpoints import register_admin_endpoints
 from ai_karen_engine.server.health_endpoints import register_health_endpoints
 from ai_karen_engine.server.security import validate_environment_security
@@ -90,6 +97,7 @@ PLUGIN_MAP = {}
 
 def create_app() -> FastAPI:
     """Create and configure the FastAPI application"""
+    require_database_recovery_not_held()
 
     # Run security policy validation before continuing
     # This protects against missing secrets before the server starts.
@@ -208,14 +216,12 @@ def create_app() -> FastAPI:
             # Check connection health with enhanced database information
             connection_status = {}
             try:
-                from ai_karen_engine.services.database_connection_manager import (
-                    get_database_manager,
-                )
-                from ai_karen_engine.core.memory.redis_connection_manager import (
+                from ai_karen_engine.database.client import get_database_client
+                from ai_karen_engine.platform.memory.redis.redis_connection_manager import (
                     get_redis_manager,
                 )
 
-                db_manager = get_database_manager()
+                db_client = get_database_client()
                 redis_manager = get_redis_manager()
 
                 # Get detailed database status
@@ -223,7 +229,7 @@ def create_app() -> FastAPI:
 
                 connection_status = {
                     "database": {
-                        "status": "degraded" if db_manager.is_degraded() else "healthy",
+                        "status": "degraded" if db_client.is_degraded() else "healthy",
                         "pool_info": db_health.get("pool_info", {}),
                         "configuration": db_health.get("configuration", {}),
                         "connection_failures": db_health.get("connection_failures", 0),
@@ -232,7 +238,7 @@ def create_app() -> FastAPI:
                 }
             except Exception as e:
                 connection_status = {
-                    "database": {"status": "unknown", "error": str(e)},
+                    "database": {"status": "unknown", "error": "Database status unavailable"},
                     "redis": "unknown",
                 }
 
@@ -265,7 +271,7 @@ def create_app() -> FastAPI:
                 else:
                     extension_status = {"status": "unknown", "monitor_available": False}
             except Exception as e:
-                extension_status = {"status": "error", "error": str(e)}
+                extension_status = {"status": "error", "error": "Extension status unavailable"}
 
             # Check model availability
             model_status = {}
@@ -304,7 +310,7 @@ def create_app() -> FastAPI:
             except Exception as e:
                 model_orchestrator_status = {
                     "status": "error",
-                    "error": str(e),
+                    "error": "Model orchestrator status unavailable",
                     "plugin_loaded": "model_orchestrator" in ENABLED_PLUGINS,
                 }
 
@@ -350,7 +356,7 @@ def create_app() -> FastAPI:
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "environment": settings.environment,
                 "version": "1.0.0",
-                "error": str(e),
+                "error": "Health check unavailable",
                 "fallback_mode": True,
             }
 
@@ -393,7 +399,7 @@ def create_app() -> FastAPI:
                 health = await extension_monitor.check_extension_system_health()
                 extension_monitor.update_extension_metrics(health)
         except Exception as e:
-            logger.warning(f"Failed to update extension metrics before serving: {e}")
+            logger.warning("Failed to update extension metrics before serving", extra={"error_type": type(e).__name__})
 
         return Response(
             content=generate_latest(REGISTRY),
@@ -421,10 +427,10 @@ def create_app() -> FastAPI:
                 "database": health_info,
             }
         except Exception as e:
-            logger.error(f"Database health check failed: {e}")
+            logger.error("Database health check failed", extra={"error_type": type(e).__name__})
             return {
                 "timestamp": datetime.now(timezone.utc).isoformat(),
-                "database": {"status": "error", "healthy": False, "error": str(e)},
+                "database": {"status": "error", "healthy": False, "error": "Database health unavailable"},
             }
 
     # Add database connection test endpoint
@@ -447,12 +453,12 @@ def create_app() -> FastAPI:
                 },
             }
         except Exception as e:
-            logger.error(f"Database connection test failed: {e}")
+            logger.error("Database connection test failed", extra={"error_type": type(e).__name__})
             return {
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "connection_test": {
                     "success": False,
-                    "error": str(e),
+                    "error": "Database connection test unavailable",
                     "timeout_configured": settings.db_connection_timeout,
                 },
             }
@@ -522,13 +528,13 @@ def create_app() -> FastAPI:
                     }
             except Exception as e:
                 logger.warning(
-                    f"Failed to enhance degraded mode with extension info: {e}"
+                    "Failed to enhance degraded mode with extension info"
                 )
-                payload["extension_system"] = {"status": "error", "error": str(e)}
+                payload["extension_system"] = {"status": "error", "error": "Extension status unavailable"}
 
             return payload
         except Exception as exc:
-            logger.warning("Degraded mode proxy fallback due to error: %s", exc)
+            logger.warning("Degraded mode proxy fallback", extra={"error_type": type(exc).__name__})
 
             # Get extension system status for degraded mode reporting
             extension_degraded_info = {}
@@ -569,10 +575,10 @@ def create_app() -> FastAPI:
                         "extension_monitor_available": False,
                     }
             except Exception as e:
-                logger.warning(f"Failed to get extension status for degraded mode: {e}")
+                logger.warning("Failed to get extension status for degraded mode", extra={"error_type": type(e).__name__})
                 extension_degraded_info = {
                     "extension_system_status": "error",
-                    "extension_error": str(e),
+                    "extension_error": "Extension status unavailable",
                 }
 
             return {
@@ -589,7 +595,7 @@ def create_app() -> FastAPI:
                 "fallback_systems_active": True,
                 "extension_system": extension_degraded_info,
                 "timestamp": datetime.now(timezone.utc).isoformat(),
-                "error": str(exc),
+                "error": "Degraded status unavailable",
             }
 
     logger.info("FastAPI application created and configured successfully")

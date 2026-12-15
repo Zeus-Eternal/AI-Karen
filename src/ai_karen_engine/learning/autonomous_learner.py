@@ -19,17 +19,18 @@ import pickle
 import tempfile
 import shutil
 
-from ai_karen_engine.core.langgraph_orchestrator.decision_engine import SpacyAnalyzer
+from ai_karen_engine.core.intelligence.linguistic.spacy_analyzer import SpacyAnalyzer
 from ai_karen_engine.core.memory.signals.spacy_service import SpacyService, ParsedMessage
-from ai_karen_engine.core.memory.memory_service import WebUIMemoryService
-from ai_karen_engine.core.memory.unified_memory_service import MemoryCommitRequest, MemoryQueryRequest
+from ai_karen_engine.integrations.memory.unified_memory_service import UnifiedMemoryService
+from ai_karen_engine.integrations.memory.unified_memory_service import MemoryCommitRequest, MemoryQueryRequest
+from ai_karen_engine.core.runtime.resilience import get_feature_flags
 
 logger = logging.getLogger(__name__)
 
 
 async def _commit_learning_memory(
     *,
-    memory_service: WebUIMemoryService,
+    memory_service: UnifiedMemoryService,
     tenant_id: Union[str, uuid.UUID],
     user_id: str,
     org_id: Optional[str],
@@ -57,7 +58,7 @@ async def _commit_learning_memory(
 
 async def _query_learning_memories(
     *,
-    memory_service: WebUIMemoryService,
+    memory_service: UnifiedMemoryService,
     tenant_id: Union[str, uuid.UUID],
     user_id: str,
     org_id: Optional[str],
@@ -231,7 +232,7 @@ class LearningCycleResult:
 class ConversationMetadataCollector:
     """Collects and curates conversation metadata for training."""
     
-    def __init__(self, memory_service: WebUIMemoryService, spacy_analyzer: SpacyAnalyzer):
+    def __init__(self, memory_service: UnifiedMemoryService, spacy_analyzer: SpacyAnalyzer):
         self.memory_service = memory_service
         self.spacy_analyzer = spacy_analyzer
         self.collected_metadata: List[ConversationMetadata] = []
@@ -726,7 +727,7 @@ class AutonomousLearner:
     def __init__(
         self,
         spacy_analyzer: SpacyAnalyzer,
-        memory_service: WebUIMemoryService,
+        memory_service: UnifiedMemoryService,
         spacy_service: Optional[SpacyService] = None,
         model_backup_dir: Optional[Path] = None
     ):
@@ -778,6 +779,18 @@ class AutonomousLearner:
         force_training: bool = False
     ) -> LearningCycleResult:
         """Trigger a complete autonomous learning cycle."""
+        if not get_feature_flags().is_enabled("autonomous_learning_enabled", tenant_id=tenant_id):
+            result = LearningCycleResult(
+                cycle_id=str(uuid.uuid4()),
+                started_at=datetime.utcnow(),
+                completed_at=datetime.utcnow(),
+                status=TrainingStatus.FAILED,
+                data_collected=0,
+                examples_created=0,
+                error_message="autonomous_learning_enabled feature flag is disabled",
+            )
+            return result
+        
         cycle_id = str(uuid.uuid4())
         started_at = datetime.utcnow()
         
@@ -940,7 +953,7 @@ class AutonomousLearner:
 
 def create_autonomous_learner(
     spacy_analyzer: SpacyAnalyzer,
-    memory_service: WebUIMemoryService,
+    memory_service: UnifiedMemoryService,
     spacy_service: Optional[SpacyService] = None,
     model_backup_dir: Optional[Path] = None
 ) -> AutonomousLearner:
@@ -949,7 +962,7 @@ def create_autonomous_learner(
     
     Args:
         spacy_analyzer: SpacyAnalyzer instance for integration
-        memory_service: WebUIMemoryService for data storage and retrieval
+        memory_service: UnifiedMemoryService for data storage and retrieval
         spacy_service: Optional SpacyService instance
         model_backup_dir: Optional directory for model backups
         

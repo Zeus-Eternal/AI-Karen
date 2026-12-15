@@ -167,6 +167,9 @@ class ExtensionValidator:
         # Dependencies validation
         self._validate_dependencies(manifest)
 
+        # Prompt contract validation
+        self._validate_prompt_contracts(manifest)
+
         # Permissions validation
         self._validate_permissions(manifest)
 
@@ -243,10 +246,62 @@ class ExtensionValidator:
                     self.errors.append(f"Invalid version specification: {version_spec}")
 
         # Validate system service dependencies
-        valid_services = {"postgres", "redis", "elasticsearch", "milvus"}
+        valid_services = {"postgres", "redis"}
         for service in system_services:
             if service not in valid_services:
                 self.warnings.append(f"Unknown system service dependency: {service}")
+
+    def _validate_prompt_contracts(self, manifest: ExtensionManifest) -> None:
+        """Validate explicit custom plugin prompt contracts against PromptRegistry."""
+        try:
+            from ai_karen_engine.core.runtime.prompt import (
+                PromptNotFoundError,
+                get_prompt_registry,
+            )
+        except ImportError:
+            self.warnings.append(
+                "PromptRegistry is unavailable; skipping prompt contract validation"
+            )
+            return
+
+        prompt_files = manifest.prompt_files
+        capabilities = manifest.capabilities
+
+        if not getattr(prompt_files, "prompt_first", False) and not getattr(
+            capabilities, "prompt_first", False
+        ):
+            return
+
+        mode = getattr(prompt_files, "mode", "default")
+        mode_value = getattr(mode, "value", mode)
+        contract_id = getattr(prompt_files, "contract_id", None)
+
+        # Default mode delegates to the host/runtime prompt authority. Discovery
+        # must not invent an undeclared plugin.<name>.default contract.
+        if mode_value in {"none", "default"}:
+            return
+
+        if mode_value != "custom":
+            self.errors.append(f"Unsupported plugin prompt mode: {mode_value}")
+            return
+
+        if not contract_id:
+            self.errors.append(
+                "Plugin prompt mode is 'custom' but no contract_id is declared"
+            )
+            return
+
+        registry = get_prompt_registry()
+        try:
+            if "@" in contract_id:
+                prompt_id, version = contract_id.split("@", 1)
+                registry.get_prompt(prompt_id, version)
+            else:
+                registry.get_prompt(contract_id)
+        except PromptNotFoundError:
+            self.errors.append(
+                f"Plugin prompt contract not found in PromptRegistry: {contract_id}"
+            )
 
     def _validate_permissions(self, manifest: ExtensionManifest) -> None:
         """Validate extension permissions."""
@@ -497,7 +552,7 @@ class ExtensionValidator:
             )
 
             # Check for required memory dependencies
-            required_services = ["postgres", "milvus", "redis"]
+            required_services = ["postgres", "redis"]
             declared_services = manifest.dependencies.system_services
 
             missing_services = [
@@ -640,12 +695,6 @@ class ExtensionValidator:
                     self.warnings.append(
                         "Extension uses PostgreSQL. Ensure all queries include tenant filtering (org_id, user_id) "
                         "to maintain data isolation."
-                    )
-
-                if "milvus" in manifest.dependencies.system_services:
-                    self.warnings.append(
-                        "Extension uses Milvus vector store. Ensure all vector operations include tenant metadata "
-                        "filtering to prevent cross-tenant data leakage."
                     )
 
     def _validate_security_compliance(self, manifest: ExtensionManifest) -> None:

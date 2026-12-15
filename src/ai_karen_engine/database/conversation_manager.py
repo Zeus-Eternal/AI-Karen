@@ -16,33 +16,16 @@ from sqlalchemy import delete, func, select, update
 
 from ai_karen_engine.core.model_runtime.embedding_manager import EmbeddingManager
 from ai_karen_engine.database.client import MultiTenantPostgresClient
+from ai_karen_engine.database.id_types import (
+    coerce_tenant_id,
+    coerce_user_id,
+)
 from ai_karen_engine.database.memory_manager import MemoryManager, MemoryQuery
 from ai_karen_engine.database.models import TenantConversation, TenantMessage
-from ai_karen_engine.models.usage_service import UsageService
+from ai_karen_engine.services.database.repositories import Message as CanonicalMessage
+from ai_karen_engine.services.usage.service import UsageService
 
 logger = logging.getLogger(__name__)
-
-
-def normalize_user_id(user_id: str) -> uuid.UUID:
-    """Convert any user identifier into a UUID for storage.
-
-    The conversation persistence layer historically expected UUID user IDs, but
-    the simplified authentication layer can emit human-readable IDs (e.g.
-    "admin").  To support both forms consistently we deterministically derive a
-    UUID when a value is not already in UUID format.  This keeps database
-    schemas happy while allowing the rest of the stack to keep using the
-    original identifier.
-    """
-
-    if not user_id:
-        # Fall back to a stable UUID for missing identifiers to avoid crashes
-        return uuid.uuid5(uuid.NAMESPACE_URL, "ai-karen:user:anonymous")
-
-    try:
-        return uuid.UUID(str(user_id))
-    except (ValueError, TypeError, AttributeError):
-        # Derive a deterministic UUID based on the provided identifier
-        return uuid.uuid5(uuid.NAMESPACE_URL, f"ai-karen:user:{user_id}")
 
 
 class MessageRole(Enum):
@@ -159,6 +142,7 @@ class ConversationManager:
         db_client: MultiTenantPostgresClient,
         memory_manager: Optional[MemoryManager] = None,
         embedding_manager: Optional[EmbeddingManager] = None,
+        conversation_repository: Optional[Any] = None,
     ):
         """Initialize conversation manager.
 
@@ -166,10 +150,12 @@ class ConversationManager:
             db_client: Database client
             memory_manager: Memory manager for context integration
             embedding_manager: Embedding manager for conversation analysis
+            conversation_repository: Canonical ConversationRepository (preferred)
         """
         self.db_client = db_client
         self.memory_manager = memory_manager
         self.embedding_manager = embedding_manager
+        self.conversation_repository = conversation_repository
 
         # Configuration
         self.max_context_messages = 50
@@ -224,6 +210,76 @@ class ConversationManager:
             conversation_id = str(uuid.uuid4())
             messages: List[Message] = []
 
+            # Canonical repository path
+            if self.conversation_repository is not None:
+                from ai_karen_engine.services.database.repositories import Conversation as CanonicalConversation
+                conversation = CanonicalConversation(
+                    id=conversation_id,
+                    tenant_id=str(tenant_id),
+                    user_id=user_id,
+                    title=title,
+                    metadata=metadata or {},
+                )
+                result = await self.conversation_repository.create_conversation(conversation)
+                if not result.success:
+                    raise RuntimeError(f"Failed to create conversation: {result.error}")
+
+                if initial_message:
+                    message = CanonicalMessage(
+                        id=str(uuid.uuid4()),
+                        conversation_id=conversation_id,
+                        tenant_id=str(tenant_id),
+                        role="user",
+                        content=initial_message,
+                    )
+                    msg_result = await self.conversation_repository.add_message(message)
+                    if msg_result.success:
+                        messages.append(
+                            Message(
+                                id=message.id,
+                                role=MessageRole.USER,
+                                content=initial_message,
+                                timestamp=datetime.utcnow(),
+                            )
+                        )
+
+                self.metrics["conversations_created"] += 1
+                response_time = time.time() - start_time
+                self.metrics["avg_response_time"] = (
+                    self.metrics["avg_response_time"] * 0.9 + response_time * 0.1
+                )
+                logger.info(f"Created conversation {conversation_id} for user {user_id} (canonical)")
+
+                # Publish realtime event (adapter integration)
+                try:
+                    from ai_karen_engine.services.database.repositories.realtime_accessor import (
+                        publish_conversation_event,
+                    )
+                    await publish_conversation_event(
+                        tenant_id=str(tenant_id),
+                        conversation_id=conversation_id,
+                        event_name="conversation.created",
+                        payload={
+                            "conversation_id": conversation_id,
+                            "user_id": user_id,
+                            "title": title,
+                        },
+                    )
+                except Exception as exc:
+                    logger.debug("Realtime publish skipped: %s", exc)
+
+                return Conversation(
+                    id=conversation_id,
+                    user_id=user_id,
+                    title=title,
+                    messages=messages,
+                    metadata=metadata or {},
+                    is_active=True,
+                    created_at=datetime.utcnow(),
+                    updated_at=datetime.utcnow(),
+                )
+
+            # Legacy path
             conversation = Conversation(
                 id=conversation_id,
                 user_id=user_id,
@@ -233,11 +289,12 @@ class ConversationManager:
             )
 
             # Store in database
-            normalized_user_id = normalize_user_id(user_id)
+            normalized_user_id = coerce_user_id(user_id)
 
             async with self.db_client.get_async_session() as session:
                 db_conversation = TenantConversation(
                     id=uuid.UUID(conversation_id),
+                    tenant_id=coerce_tenant_id(tenant_id),
                     user_id=normalized_user_id,
                     title=title,
                     conversation_metadata=metadata or {},
@@ -299,6 +356,25 @@ class ConversationManager:
             )
 
             logger.info(f"Created conversation {conversation_id} for user {user_id}")
+
+            # Publish realtime event (adapter integration)
+            try:
+                from ai_karen_engine.services.database.repositories.realtime_accessor import (
+                    publish_conversation_event,
+                )
+                await publish_conversation_event(
+                    tenant_id=str(tenant_id),
+                    conversation_id=conversation_id,
+                    event_name="conversation.created",
+                    payload={
+                        "conversation_id": conversation_id,
+                        "user_id": user_id,
+                        "title": title,
+                    },
+                )
+            except Exception as exc:
+                logger.debug("Realtime publish skipped: %s", exc)
+
             return conversation
 
         except Exception as e:
@@ -316,14 +392,16 @@ class ConversationManager:
         metadata: Optional[Dict[str, Any]] = None,
     ) -> Conversation:
         """Ensure a durable conversation record exists for the supplied identifier."""
-        normalized_user_id = normalize_user_id(user_id)
+        normalized_user_id = coerce_user_id(user_id)
+        normalized_tenant_id = coerce_tenant_id(tenant_id)
         conversation_uuid = uuid.UUID(str(conversation_id))
         conversation_metadata = metadata or {}
 
         async with self.db_client.get_async_session() as session:
             result = await session.execute(
                 select(TenantConversation).where(
-                    TenantConversation.id == conversation_uuid
+                    TenantConversation.id == conversation_uuid,
+                    TenantConversation.tenant_id == normalized_tenant_id,
                 )
             )
             db_conversation = result.scalar_one_or_none()
@@ -331,6 +409,7 @@ class ConversationManager:
             if db_conversation is None:
                 db_conversation = TenantConversation(
                     id=conversation_uuid,
+                    tenant_id=normalized_tenant_id,
                     user_id=normalized_user_id,
                     title=title,
                     conversation_metadata=conversation_metadata,
@@ -362,7 +441,10 @@ class ConversationManager:
             if len(updates) > 1:
                 await session.execute(
                     update(TenantConversation)
-                    .where(TenantConversation.id == conversation_uuid)
+                    .where(
+                        TenantConversation.id == conversation_uuid,
+                        TenantConversation.tenant_id == normalized_tenant_id,
+                    )
                     .values(**updates)
                 )
                 await session.commit()
@@ -389,12 +471,13 @@ class ConversationManager:
         if not conversation_id:
             raise ValueError("conversation_id is required to persist a user message")
 
-        user_id = (
-            str(self._payload_value(request, "user_id") or "").strip() or "anonymous"
-        )
-        tenant_id = self._payload_value(
-            request, "tenant_id", "org_id", default="default"
-        )
+        user_id = str(self._payload_value(request, "user_id") or "").strip()
+        tenant_id = self._payload_value(request, "tenant_id", "org_id")
+        if not user_id:
+            raise ValueError("user_id is required to persist a conversation message")
+        if tenant_id is None or not str(tenant_id).strip():
+            raise ValueError("tenant_id is required to persist a conversation message")
+        tenant_id = coerce_tenant_id(tenant_id)
         metadata = dict(self._payload_value(request, "metadata", default={}) or {})
         title = (
             str(self._payload_value(request, "message", default="") or "").strip()[:120]
@@ -452,12 +535,13 @@ class ConversationManager:
         if not assistant_content:
             return {}
 
-        user_id = (
-            str(self._payload_value(request, "user_id") or "").strip() or "anonymous"
-        )
-        tenant_id = self._payload_value(
-            request, "tenant_id", "org_id", default="default"
-        )
+        user_id = str(self._payload_value(request, "user_id") or "").strip()
+        tenant_id = self._payload_value(request, "tenant_id", "org_id")
+        if not user_id:
+            raise ValueError("user_id is required to persist a conversation message")
+        if tenant_id is None or not str(tenant_id).strip():
+            raise ValueError("tenant_id is required to persist a conversation message")
+        tenant_id = coerce_tenant_id(tenant_id)
         response_metadata = dict(
             self._payload_value(response, "metadata", default={}) or {}
         )
@@ -557,10 +641,54 @@ class ConversationManager:
             Conversation if found
         """
         try:
+            # Canonical repository path
+            if self.conversation_repository is not None:
+                from ai_karen_engine.services.database.repositories import ConversationQuery
+                query = ConversationQuery(tenant_id=str(tenant_id), limit=1)
+                result = await self.conversation_repository.list_conversations(query)
+                if not result.success or not result.data:
+                    return None
+
+                canonical_conv = result.data[0]
+                messages_result = await self.conversation_repository.get_messages(
+                    canonical_conv.id, canonical_conv.tenant_id
+                )
+                messages = []
+                if messages_result.success and messages_result.data:
+                    for msg in messages_result.data:
+                        messages.append(
+                            Message(
+                                id=msg.id,
+                                role=MessageRole(msg.role),
+                                content=msg.content,
+                                timestamp=msg.created_at,
+                                metadata=msg.metadata,
+                            )
+                        )
+
+                conversation = Conversation(
+                    id=canonical_conv.id,
+                    user_id=canonical_conv.user_id,
+                    title=canonical_conv.title,
+                    messages=messages,
+                    metadata=canonical_conv.metadata,
+                    is_active=canonical_conv.is_active,
+                    created_at=canonical_conv.created_at,
+                    updated_at=canonical_conv.updated_at,
+                )
+
+                if include_context and self.memory_manager and messages:
+                    await self._add_memory_context(tenant_id, conversation)
+
+                self.metrics["conversations_retrieved"] += 1
+                return conversation
+
+            # Legacy path
             async with self.db_client.get_async_session() as session:
                 result = await session.execute(
                     select(TenantConversation).where(
-                        TenantConversation.id == uuid.UUID(conversation_id)
+                        TenantConversation.id == uuid.UUID(conversation_id),
+                        TenantConversation.tenant_id == coerce_tenant_id(tenant_id),
                     )
                 )
 
@@ -636,6 +764,33 @@ class ConversationManager:
             Added message
         """
         try:
+            # Canonical repository path
+            if self.conversation_repository is not None:
+                message = Message(
+                    id=str(uuid.uuid4()),
+                    role=role,
+                    content=content,
+                    timestamp=datetime.utcnow(),
+                    metadata=metadata or {},
+                    function_call=function_call,
+                    function_response=function_response,
+                )
+                canonical_msg = CanonicalMessage(
+                    id=message.id,
+                    conversation_id=conversation_id,
+                    tenant_id=str(tenant_id),
+                    role=message.role.value,
+                    content=message.content,
+                    metadata=message.metadata,
+                )
+                result = await self.conversation_repository.add_message(canonical_msg)
+                if not result.success:
+                    logger.error("Failed to add message via canonical repository: %s", result.error)
+                    return None
+                self.metrics["messages_added"] += 1
+                return message
+
+            # Legacy path
             message = Message(
                 id=str(uuid.uuid4()),
                 role=role,
@@ -654,7 +809,8 @@ class ConversationManager:
                 # Get current conversation
                 result = await session.execute(
                     select(TenantConversation).where(
-                        TenantConversation.id == uuid.UUID(conversation_id)
+                        TenantConversation.id == uuid.UUID(conversation_id),
+                        TenantConversation.tenant_id == coerce_tenant_id(tenant_id),
                     )
                 )
 
@@ -681,7 +837,10 @@ class ConversationManager:
 
                 await session.execute(
                     update(TenantConversation)
-                    .where(TenantConversation.id == db_conversation.id)
+                    .where(
+                        TenantConversation.id == db_conversation.id,
+                        TenantConversation.tenant_id == coerce_tenant_id(tenant_id),
+                    )
                     .values(updated_at=datetime.utcnow())
                 )
 
@@ -763,12 +922,15 @@ class ConversationManager:
             List of conversations
         """
         try:
-            normalized_user_id = normalize_user_id(user_id)
+            normalized_user_id = coerce_user_id(user_id)
 
             async with self.db_client.get_async_session() as session:
                 query = (
                     select(TenantConversation)
-                    .where(TenantConversation.user_id == normalized_user_id)
+                    .where(
+                        TenantConversation.tenant_id == coerce_tenant_id(tenant_id),
+                        TenantConversation.user_id == normalized_user_id,
+                    )
                     .order_by(TenantConversation.updated_at.desc())
                 )
 
@@ -840,6 +1002,25 @@ class ConversationManager:
             True if successful
         """
         try:
+            # Canonical repository path
+            if self.conversation_repository is not None:
+                from ai_karen_engine.services.database.repositories import Conversation as CanonicalConversation
+                conv = CanonicalConversation(
+                    id=conversation_id,
+                    tenant_id=str(tenant_id),
+                    user_id="",
+                    title=title,
+                    metadata=metadata or {},
+                    is_active=is_active if is_active is not None else True,
+                )
+                result = await self.conversation_repository.update_conversation(conv)
+                if not result.success:
+                    logger.error("Failed to update conversation via canonical repository: %s", result.error)
+                    return False
+                logger.info(f"Updated conversation {conversation_id} (canonical)")
+                return True
+
+            # Legacy path
             updates = {"updated_at": datetime.utcnow()}
 
             if title is not None:
@@ -852,7 +1033,10 @@ class ConversationManager:
             async with self.db_client.get_async_session() as session:
                 await session.execute(
                     update(TenantConversation)
-                    .where(TenantConversation.id == uuid.UUID(conversation_id))
+                    .where(
+                        TenantConversation.id == uuid.UUID(conversation_id),
+                        TenantConversation.tenant_id == coerce_tenant_id(tenant_id),
+                    )
                     .values(**updates)
                 )
                 await session.commit()
@@ -877,10 +1061,21 @@ class ConversationManager:
             True if successful
         """
         try:
+            # Canonical repository path
+            if self.conversation_repository is not None:
+                result = await self.conversation_repository.delete_conversation(conversation_id, str(tenant_id))
+                if not result.success:
+                    logger.error("Failed to delete conversation via canonical repository: %s", result.error)
+                    return False
+                logger.info(f"Deleted conversation {conversation_id} (canonical)")
+                return True
+
+            # Legacy path
             async with self.db_client.get_async_session() as session:
                 await session.execute(
                     delete(TenantConversation).where(
-                        TenantConversation.id == uuid.UUID(conversation_id)
+                        TenantConversation.id == uuid.UUID(conversation_id),
+                        TenantConversation.tenant_id == coerce_tenant_id(tenant_id),
                     )
                 )
                 await session.commit()
@@ -972,7 +1167,7 @@ class ConversationManager:
                 # Base query
                 base_query = select(TenantConversation)
                 if user_id:
-                    normalized_user_id = normalize_user_id(user_id)
+                    normalized_user_id = coerce_user_id(user_id)
                     base_query = base_query.where(
                         TenantConversation.user_id == normalized_user_id
                     )
@@ -1014,7 +1209,7 @@ class ConversationManager:
                     )
                 )
                 if user_id:
-                    normalized_user_id = normalize_user_id(user_id)
+                    normalized_user_id = coerce_user_id(user_id)
                     msg_query = msg_query.where(
                         TenantConversation.user_id == normalized_user_id
                     )

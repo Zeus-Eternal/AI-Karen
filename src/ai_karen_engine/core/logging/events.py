@@ -10,6 +10,10 @@ class RuntimeEvents(str, Enum):
     STAGE_COMPLETED = "runtime.stage.completed"
     STAGE_FAILED = "runtime.stage.failed"
     DEGRADED = "runtime.degraded"
+    STARTUP_STARTED = "runtime.startup.started"
+    STARTUP_COMPLETED = "runtime.startup.completed"
+    STARTUP_FAILED = "runtime.startup.failed"
+    CAPABILITIES_READY = "runtime.capabilities.ready"
 
 class ExpressionEvents(str, Enum):
     TASK_STARTED = "expression.task.started"
@@ -29,8 +33,21 @@ class ProviderEvents(str, Enum):
     ATTEMPT_STARTED = "provider.attempt.started"
     ATTEMPT_COMPLETED = "provider.attempt.completed"
     ATTEMPT_FAILED = "provider.attempt.failed"
+    RETRY = "provider.retry"
+    FALLBACK = "provider.fallback"
+    EXHAUSTED = "provider.exhausted"
     POLICY_REJECTED = "provider.policy.rejected"
     CIRCUIT_OPEN = "provider.circuit.open"
+    HEALTH_CHANGED = "provider.health.changed"
+    AVAILABLE = "provider.available"
+    UNAVAILABLE = "provider.unavailable"
+
+
+class RoutingEvents(str, Enum):
+    REQUESTED = "routing.requested"
+    EVALUATED = "routing.evaluated"
+    SELECTED = "routing.selected"
+    REJECTED = "routing.rejected"
 
 class MemoryEvents(str, Enum):
     ACTIVATION_STARTED = "memory.activation.started"

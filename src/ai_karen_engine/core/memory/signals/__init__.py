@@ -2,12 +2,16 @@
 Memory Signals Package.
 """
 
-from .signal_models import MemorySignal, ExtractionResult
-from .signal_pipeline import get_signal_pipeline, SignalPipeline
+from .memory_signal_extractor import MemorySignalExtractor
+from .semantic_classifier import classify_explicit_user_memory
+from .signal_models import ExtractionResult, MemorySignal
+from .signal_pipeline import SignalPipeline, get_signal_pipeline
 
 __all__ = [
-    "MemorySignal",
     "ExtractionResult",
+    "MemorySignal",
+    "MemorySignalExtractor",
+    "SignalPipeline",
     "get_signal_pipeline",
-    "SignalPipeline"
+    "classify_explicit_user_memory",
 ]

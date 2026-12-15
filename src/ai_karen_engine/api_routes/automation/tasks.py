@@ -1,21 +1,39 @@
-"""
-API Routes for Agent Task Management.
+"""Thin HTTP ingress for durable saved task definitions."""
 
-This module provides REST API endpoints for defining, viewing, and executing
-task definitions backed by live agent runtime execution.
-"""
+from __future__ import annotations
 
-from datetime import datetime
-from typing import Any, Dict, List, Optional
+import asyncio
 import logging
-import uuid
+from datetime import datetime
+from typing import Any, Dict, List, Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel, Field, UUID4
 
-from ai_karen_engine.auth.session import get_current_user
-from ai_karen_engine.agents import AgentExecutionMode, get_agent_integration_service
-from ai_karen_engine.agents.internal.agent_schemas import AgentTask
+from ai_karen_engine.core.runtime.task_output_verification import OutputVerificationContractError
+from ai_karen_engine.core.runtime.outcome.store import OutcomeStoreError
+from ai_karen_engine.auth.models import UserData
+from ai_karen_engine.auth.session import get_current_user, get_current_user_with_session_witness
+from ai_karen_engine.middleware.correlation_middleware import get_request_correlation_id
+from ai_karen_engine.services.automation.definitions import (
+    AutomationDefinitionError,
+    AutomationNotFoundError,
+    get_automation_definition_service,
+)
+from ai_karen_engine.services.automation.execution import (
+    AutomationExecutionError,
+    AutomationTaskBusy,
+    TaskExecutionRequestConflict,
+    AutomationTaskExecutionForbidden,
+    AutomationTaskClaimLost,
+    AutomationTargetNotFound,
+    AutomationReviewConflict,
+    AutomationReviewForbidden,
+    execute_saved_task,
+    review_saved_task,
+    list_saved_task_reviews,
+    list_saved_task_tool_receipts,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -24,7 +42,9 @@ router = APIRouter(prefix="/api/tasks", tags=["tasks"])
 
 class SubAgentConfig(BaseModel):
     name: str = Field(..., description="Name of the sub-agent assigned")
-    instructions: str = Field(..., description="Specific instructions for this sub-agent")
+    instructions: str = Field(
+        ..., description="Specific instructions for this sub-agent"
+    )
     agentId: Optional[str] = Field(
         None, description="Optional live agent identifier for the sub-agent"
     )
@@ -32,259 +52,317 @@ class SubAgentConfig(BaseModel):
 
 class TaskDefinitionRequest(BaseModel):
     name: str = Field(..., description="Task name")
-    description: str = Field(..., description="Detailed description of what the task does")
-    primaryAgent: str = Field(..., description="Primary agent responsible for the outcome")
-    primaryAgentInstructions: str = Field("", description="Instructions for the primary agent")
+    description: str = Field(
+        ..., description="Detailed description of what the task does"
+    )
+    acceptanceCriteria: str = Field(
+        "", max_length=4000,
+        description="User-defined acceptance criteria for the human completion review",
+    )
+    verificationContract: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="Optional structured-output.v1 machine-check schema (output structure only)",
+    )
+    primaryAgent: str = Field(
+        ..., description="Primary agent responsible for the outcome"
+    )
+    primaryAgentInstructions: str = Field(
+        "", description="Instructions for the primary agent"
+    )
     taskType: Optional[str] = Field(
         None, description="Optional runtime task type used for execution routing"
     )
-    subAgents: List[SubAgentConfig] = Field(default_factory=list, description="Delegated sub-agents and instructions")
+    subAgents: List[SubAgentConfig] = Field(
+        default_factory=list,
+        description="Delegated sub-agents and instructions",
+    )
+
+
+class TaskExecutionRequest(BaseModel):
+    idempotency_key: UUID4
+
+
+class TaskReviewRequest(BaseModel):
+    execution_id: str = Field(..., min_length=36, max_length=36)
+    decision: Literal["approve", "reject"]
+    note: str = Field("", max_length=2000)
+
+
+class GovernedToolReceiptResponse(BaseModel):
+    receipt_id: str
+    tool_call_id: Optional[str] = None
+    tool_name: Optional[str] = None
+    tool_version: Optional[str] = None
+    agent_id: Optional[str] = None
+    step_id: Optional[str] = None
+    policy_decision_id: Optional[str] = None
+    success: bool
+    error_type: Optional[str] = None
+    result_sha256: Optional[str] = None
+    recorded_at: Optional[datetime] = None
+    execution_scope: Literal["tool_runtime_acknowledgment"]
+    independently_verified: Literal[False]
+
+
+class TaskReviewHistoryResponse(BaseModel):
+    outcome_id: str
+    execution_id: str
+    decision: Literal["approve", "reject"]
+    status: str
+    review_note: str
+    reviewed_at: datetime
+    acceptance_criteria: str
+    receipt_sha256: str
+    result_receipt: Dict[str, Any] = Field(default_factory=dict)
+    correlation_id: Optional[str] = None
+    human_attestation: bool
+    independently_verified: bool
 
 
 class TaskDefinitionResponse(TaskDefinitionRequest):
-    id: str = Field(..., description="Unique task identifier")
-    lastRun: Optional[str] = Field(None, description="When the task was last executed")
-    status: str = Field("Pending", description="Status of the task (e.g., Success, Failed, Pending, Running)")
-    created_at: datetime = Field(..., description="Task creation timestamp")
-    updated_at: datetime = Field(..., description="Task update timestamp")
-    lastError: Optional[str] = Field(None, description="Last execution error, if any")
-    runCount: int = Field(0, description="Number of executions for this task")
-    runtimeTaskId: Optional[str] = Field(None, description="Last live runtime task identifier")
+    id: str
+    lastRun: Optional[str] = None
+    status: str = "Pending"
+    created_at: datetime
+    updated_at: datetime
+    lastError: Optional[str] = None
+    runCount: int = 0
+    runtimeTaskId: Optional[str] = None
+    executionId: Optional[str] = None
+    resultReceipt: Dict[str, Any] = Field(default_factory=dict)
+    reviewedAt: Optional[str] = None
+    reviewedBy: Optional[str] = None
+    reviewNote: Optional[str] = None
 
 
-# Live task registry for the running backend process.
-# Tasks are created from the UI and executed against the real agent runtime.
-_tasks_db: Dict[str, Dict[str, Any]] = {}
-
-
-def get_tasks_summary() -> Dict[str, Any]:
-    """Get a summary of tasks for statistics."""
-    tasks = list(_tasks_db.values())
-    now = datetime.utcnow()
-    today_start = datetime(now.year, now.month, now.day)
-    
-    tasks_today = 0
-    for t in tasks:
-        # Check if it was updated/run today
-        updated_at = t.get("updated_at")
-        if isinstance(updated_at, datetime) and updated_at >= today_start:
-            tasks_today += t.get("runCount", 0)
-            
-    return {
-        "total_definitions": len(tasks),
-        "tasks_run_today": tasks_today,
-        "active_tasks": len([t for t in tasks if t.get("status") == "Running"]),
-        "failed_tasks": len([t for t in tasks if t.get("status") == "Failed"])
-    }
-
-
-def _slugify_task_type(name: str) -> str:
-    slug = "".join(ch.lower() if ch.isalnum() else "_" for ch in name).strip("_")
-    while "__" in slug:
-        slug = slug.replace("__", "_")
-    return slug or "general_task"
-
-
-def _normalize_task_record(task_record: Dict[str, Any]) -> TaskDefinitionResponse:
-    record = dict(task_record)
-    record.setdefault("updated_at", record.get("created_at", datetime.utcnow()))
-    record.setdefault("lastError", None)
-    record.setdefault("runCount", 0)
-    record.setdefault("runtimeTaskId", None)
-    record.setdefault("taskType", record.get("taskType") or _slugify_task_type(record["name"]))
-    return TaskDefinitionResponse(**record)
+async def get_tasks_summary(*, user: UserData) -> dict:
+    """Delegate authenticated, owner-scoped dashboard task statistics."""
+    return await get_automation_definition_service().task_summary(user=user)
 
 
 @router.post("/", response_model=TaskDefinitionResponse)
 async def create_task(
     request: TaskDefinitionRequest,
-    user: Dict[str, Any] = Depends(get_current_user)
+    user: UserData = Depends(get_current_user),
 ):
-    """Create a new task definition."""
     try:
-        integration_service = get_agent_integration_service()
-        await integration_service.initialize()
-
-        primary_agent = await integration_service.get_agent_info(request.primaryAgent)
-        if not primary_agent:
-            raise HTTPException(
-                status_code=404,
-                detail=f"Primary agent {request.primaryAgent} not found",
-            )
-
-        for sub_agent in request.subAgents:
-            if sub_agent.agentId:
-                sub_agent_info = await integration_service.get_agent_info(
-                    sub_agent.agentId
-                )
-                if not sub_agent_info:
-                    raise HTTPException(
-                        status_code=404,
-                        detail=f"Sub-agent {sub_agent.agentId} not found",
-                    )
-
-        task_id = f"task_{uuid.uuid4().hex[:8]}"
-        now = datetime.utcnow()
-        task_type = request.taskType or _slugify_task_type(request.name)
-        
-        task_record = {
-            "id": task_id,
-            "name": request.name,
-            "description": request.description,
-            "primaryAgent": request.primaryAgent,
-            "primaryAgentInstructions": request.primaryAgentInstructions,
-            "taskType": task_type,
-            "subAgents": [sa.dict() for sa in request.subAgents],
-            "lastRun": None,
-            "status": "Pending",
-            "created_at": now,
-            "updated_at": now,
-            "lastError": None,
-            "runCount": 0,
-            "runtimeTaskId": None,
-            "created_by": user.get("user_id") or user.get("id"),
-        }
-        
-        _tasks_db[task_id] = task_record
-        return _normalize_task_record(task_record)
-        
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error creating task: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to create task: {str(e)}")
+        record = await get_automation_definition_service().create_task(
+            request.dict(),
+            user=user,
+        )
+        return TaskDefinitionResponse(**record)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="Task creation not authorized") from exc
+    except AutomationNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (AutomationDefinitionError, OutputVerificationContractError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "tasks.create.failed",
+            extra={"user_id": user.user_id, "tenant_id": user.tenant_id},
+        )
+        raise HTTPException(status_code=500, detail="Failed to create task") from exc
 
 
 @router.get("/", response_model=List[TaskDefinitionResponse])
 async def list_tasks(
     status: Optional[str] = Query(None, description="Filter by task status"),
-    agent_name: Optional[str] = Query(None, description="Filter by primary agent name"),
-    user: Dict[str, Any] = Depends(get_current_user)
+    agent_name: Optional[str] = Query(
+        None, description="Filter by primary agent name"
+    ),
+    user: UserData = Depends(get_current_user),
 ):
-    """List all configured tasks."""
     try:
-        tasks = list(_tasks_db.values())
-        
-        if status:
-            tasks = [t for t in tasks if t["status"] == status]
-            
-        if agent_name:
-            tasks = [t for t in tasks if t["primaryAgent"] == agent_name]
-            
-        # Sort by creation date (newest first)
-        tasks.sort(key=lambda x: x["created_at"], reverse=True)
-        
-        return [_normalize_task_record(t) for t in tasks]
-        
-    except Exception as e:
-        logger.error(f"Error listing tasks: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to list tasks: {str(e)}")
+        records = await get_automation_definition_service().list_tasks(
+            user=user,
+            status=status,
+            agent_name=agent_name,
+        )
+        return [TaskDefinitionResponse(**record) for record in records]
+    except AutomationDefinitionError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/{task_id}", response_model=TaskDefinitionResponse)
 async def get_task(
     task_id: str,
-    user: Dict[str, Any] = Depends(get_current_user)
+    user: UserData = Depends(get_current_user),
 ):
-    """Get a specific task definition."""
     try:
-        if task_id not in _tasks_db:
-            raise HTTPException(status_code=404, detail="Task not found")
-        
-        return _normalize_task_record(_tasks_db[task_id])
-        
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error getting task {task_id}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to get task: {str(e)}")
+        record = await get_automation_definition_service().get_task(
+            task_id, user=user
+        )
+        return TaskDefinitionResponse(**record)
+    except AutomationNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Task not found") from exc
 
 
 @router.delete("/{task_id}")
 async def delete_task(
     task_id: str,
-    user: Dict[str, Any] = Depends(get_current_user)
+    user: UserData = Depends(get_current_user),
 ):
-    """Delete a task."""
     try:
-        if task_id not in _tasks_db:
-            raise HTTPException(status_code=404, detail="Task not found")
-            
-        del _tasks_db[task_id]
+        await get_automation_definition_service().delete_task(task_id, user=user)
         return {"message": f"Task {task_id} deleted successfully"}
-        
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error deleting task {task_id}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to delete task: {str(e)}")
+    except AutomationNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Task not found") from exc
+
+
+@router.get("/{task_id}/tool-receipts", response_model=List[GovernedToolReceiptResponse])
+async def get_task_tool_receipts(
+    task_id: str,
+    execution_id: str = Query(..., min_length=36, max_length=36),
+    limit: int = Query(50, ge=1, le=100),
+    user: UserData = Depends(get_current_user),
+):
+    try:
+        rows = await list_saved_task_tool_receipts(
+            task_id, user=user, execution_id=execution_id, limit=limit,
+        )
+        return [GovernedToolReceiptResponse(**row) for row in rows]
+    except AutomationTargetNotFound as exc:
+        raise HTTPException(status_code=404, detail="Task not found") from exc
+    except AutomationReviewForbidden as exc:
+        raise HTTPException(status_code=403, detail="Task receipt access denied") from exc
+    except AutomationReviewConflict as exc:
+        raise HTTPException(
+            status_code=409, detail="The task execution has changed",
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except OutcomeStoreError as exc:
+        raise HTTPException(
+            status_code=503, detail="Governed tool receipts unavailable",
+        ) from exc
+
+
+@router.get("/{task_id}/reviews", response_model=List[TaskReviewHistoryResponse])
+async def get_task_reviews(
+    task_id: str,
+    limit: int = Query(50, ge=1, le=100),
+    user: UserData = Depends(get_current_user),
+):
+    try:
+        records = await list_saved_task_reviews(
+            task_id, user=user, limit=limit,
+        )
+        return [TaskReviewHistoryResponse(**record) for record in records]
+    except AutomationTargetNotFound as exc:
+        raise HTTPException(status_code=404, detail="Task not found") from exc
+    except AutomationReviewForbidden as exc:
+        raise HTTPException(status_code=403, detail="Task history denied") from exc
+    except OutcomeStoreError as exc:
+        raise HTTPException(
+            status_code=503, detail="Task review history unavailable",
+        ) from exc
+
+
+@router.post("/{task_id}/review", response_model=TaskDefinitionResponse)
+async def review_task(
+    task_id: str,
+    body: TaskReviewRequest,
+    user: UserData = Depends(get_current_user),
+):
+    try:
+        return TaskDefinitionResponse(
+            **await review_saved_task(
+                task_id,
+                user=user,
+                execution_id=body.execution_id,
+                decision=body.decision,
+                note=body.note,
+            )
+        )
+    except AutomationTargetNotFound as exc:
+        raise HTTPException(status_code=404, detail="Task not found") from exc
+    except AutomationReviewForbidden as exc:
+        raise HTTPException(status_code=403, detail="Task review denied") from exc
+    except AutomationReviewConflict as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="Task attempt was already reviewed or replaced",
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.post("/{task_id}/execute")
 async def execute_task(
     task_id: str,
-    user: Dict[str, Any] = Depends(get_current_user)
+    request: Request,
+    execution_request: TaskExecutionRequest,
+    user: UserData = Depends(get_current_user_with_session_witness),
 ):
-    """Trigger the execution of a task."""
+    correlation_id = get_request_correlation_id(request)
+    request_id = str(getattr(request.state, "request_id", correlation_id))
     try:
-        if task_id not in _tasks_db:
-            raise HTTPException(status_code=404, detail="Task not found")
-            
-        task = _tasks_db[task_id]
-        task["status"] = "Running"
-        task["lastRun"] = datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC")
-        task["updated_at"] = datetime.utcnow()
-        task["lastError"] = None
-        task["runCount"] = int(task.get("runCount", 0)) + 1
-
-        integration_service = get_agent_integration_service()
-        await integration_service.initialize()
-
-        runtime_task = AgentTask(
-            task_id=f"runtime_{task_id}_{uuid.uuid4().hex[:8]}",
-            agent_id=str(task.get("primaryAgent") or ""),
-            task_type=str(task.get("taskType") or _slugify_task_type(task.get("name", "task"))),
-            description=str(task.get("description") or ""),
-            input_data={
+        outcome = await execute_saved_task(
+            task_id,
+            user=user,
+            idempotency_key=execution_request.idempotency_key,
+            request_id=request_id,
+            correlation_id=correlation_id,
+        )
+    except asyncio.CancelledError:
+        logger.warning(
+            "tasks.execute.cancelled",
+            extra={
                 "task_id": task_id,
-                "task_name": task.get("name"),
-                "task_description": task.get("description"),
-                "primary_agent_instructions": task.get("primaryAgentInstructions"),
-                "sub_agents": task.get("subAgents", []),
-            },
-            metadata={
-                "source": "api_tasks",
-                "created_by": user.get("user_id") or user.get("id"),
-                "task_definition_id": task_id,
+                "request_id": request_id,
+                "correlation_id": correlation_id,
+                "user_id": user.user_id,
+                "tenant_id": user.tenant_id,
             },
         )
-
-        execution_response = await integration_service.execute_task(
-            runtime_task, execution_mode=AgentExecutionMode.LANGGRAPH
-        )
-
-        task["runtimeTaskId"] = runtime_task.task_id
-        task["updated_at"] = datetime.utcnow()
-        task["status"] = "Success" if execution_response.success else "Failed"
-        task["lastError"] = execution_response.error
-
-        if not execution_response.success:
-            raise HTTPException(
-                status_code=500,
-                detail=execution_response.error or "Task execution failed",
-            )
-
-        return {
-            "message": f"Task {task_id} executed successfully",
-            "task_id": task_id,
-            "runtime_task_id": runtime_task.task_id,
-            "status": task["status"],
-            "agent_id": task.get("primaryAgent"),
-            "response": execution_response.data,
-        }
-        
-    except HTTPException:
         raise
-    except Exception as e:
-        logger.error(f"Error executing task {task_id}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to execute task: {str(e)}")
+    except AutomationTargetNotFound as exc:
+        raise HTTPException(status_code=404, detail="Task not found") from exc
+    except AutomationTaskExecutionForbidden as exc:
+        raise HTTPException(status_code=403, detail="Task execution not authorized") from exc
+    except TaskExecutionRequestConflict as exc:
+        # The receipt proves admission only, never completion. A conflicting
+        # task binding does not disclose the other task or its attempt ID.
+        detail = {"code": "execution_request_consumed", "message": str(exc)}
+        if exc.execution_id is not None:
+            detail["execution_id"] = exc.execution_id
+        raise HTTPException(status_code=409, detail=detail) from exc
+    except AutomationTaskBusy as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="Task already has a running or unreconciled execution",
+        ) from exc
+    except AutomationTaskClaimLost as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="Task execution ownership expired; result was not committed",
+        ) from exc
+    except AutomationExecutionError as exc:
+        raise HTTPException(
+            status_code=503, detail="Task execution was not completed"
+        ) from exc
+    except Exception as exc:
+        logger.exception(
+            "tasks.execute.failed",
+            extra={
+                "task_id": task_id,
+                "request_id": request_id,
+                "correlation_id": correlation_id,
+                "user_id": user.user_id,
+                "tenant_id": user.tenant_id,
+            },
+        )
+        raise HTTPException(status_code=500, detail="Task execution failed") from exc
+
+    return {
+        "message": "Task execution finished; human completion review required",
+        "task_id": task_id,
+        "runtime_task_id": outcome.result.metadata.correlation_id,
+        "status": outcome.task["status"],
+        "execution_id": outcome.task.get("executionId"),
+        "result_receipt": outcome.task.get("resultReceipt", {}),
+        "agent_id": outcome.task.get("primaryAgent"),
+        "response": outcome.result.answer,
+        "runtime_metadata": outcome.result.metadata.to_dict(),
+    }

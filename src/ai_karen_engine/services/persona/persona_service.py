@@ -5,13 +5,16 @@ Business logic for managing personas, style controls, and NLP-driven adaptation.
 
 import json
 import logging
-from datetime import datetime
+from dataclasses import asdict, is_dataclass
+from inspect import isawaitable
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy import text
 
 from ai_karen_engine.database.client import MultiTenantPostgresClient
-from ai_karen_engine.models.persona_models import (
+from ai_karen_engine.core.persona.contracts import (
     SYSTEM_PERSONAS,
     ChatStyleContext,
     Persona,
@@ -22,11 +25,6 @@ from ai_karen_engine.models.persona_models import (
     VerbosityEnum,
 )
 
-try:
-    from ai_karen_engine.clients.database.milvus_client import MilvusClient
-except Exception:  # pragma: no cover - optional vector dependency
-    MilvusClient = None  # type: ignore[assignment]
-
 logger = logging.getLogger(__name__)
 
 
@@ -35,14 +33,9 @@ class PersonaService:
 
     def __init__(self, db_client: Optional[MultiTenantPostgresClient] = None, nlp_analyzer=None):
         self.db_client = db_client or MultiTenantPostgresClient()
-        try:
-            self.db_client.create_shared_tables()
-        except Exception as exc:
-            logger.warning("Failed to ensure persona tables exist during service init: %s", exc)
         self.nlp_analyzer = nlp_analyzer or self._create_default_nlp_analyzer()
-        self._persona_vector_client = self._create_persona_vector_client()
 
-        self._persona_cache: Dict[str, Persona] = {}
+        self._persona_cache: Dict[str, Persona] = {}  # System personas only; never cache tenant-owned personas globally.
         self._user_preferences_cache: Dict[str, UserPersonaPreferences] = {}
 
         for persona in SYSTEM_PERSONAS:
@@ -55,18 +48,21 @@ class PersonaService:
 
             return NLPStyleAnalyzer()
         except ImportError:
-            logger.warning("NLP style analyzer not available, using mock analyzer")
-            return MockNLPAnalyzer()
+            logger.warning("Persona style analyzer unavailable; adaptation disabled")
+            return None
 
-    def _create_persona_vector_client(self):
-        """Create a persona embedding client when the vector stack is available."""
-        if MilvusClient is None:
-            return None
-        try:
-            return MilvusClient()
-        except Exception as exc:
-            logger.warning("Persona vector client unavailable: %s", exc)
-            return None
+    @asynccontextmanager
+    async def _tenant_session(self, tenant_id: str):
+        """Apply canonical transaction-local RLS scope using the injected DB client."""
+        tenant = str(tenant_id).strip()
+        if not tenant:
+            raise ValueError("tenant_id is required")
+        async with self.db_client.get_async_session() as session:
+            await session.execute(
+                text("SELECT set_config('app.current_tenant_id', :tenant, true)"),
+                {"tenant": tenant},
+            )
+            yield session
 
     @staticmethod
     def _cache_key(user_id: str, tenant_id: str) -> str:
@@ -76,6 +72,13 @@ class PersonaService:
     def _normalize_tenant_id(tenant_id: Optional[str]) -> str:
         normalized = str(tenant_id or "default").strip()
         return normalized or "default"
+
+    @staticmethod
+    def _db_timestamp(value: datetime) -> datetime:
+        """Store UTC wall time in legacy TIMESTAMP WITHOUT TIME ZONE columns."""
+        if value.tzinfo is not None:
+            return value.astimezone(timezone.utc).replace(tzinfo=None)
+        return value
 
     @staticmethod
     def _persona_payload(persona: Persona) -> Dict[str, Any]:
@@ -95,8 +98,8 @@ class PersonaService:
             "formality_level": persona.formality_level,
             "creativity_level": persona.creativity_level,
             "is_active": persona.is_active,
-            "created_at": persona.created_at,
-            "updated_at": persona.updated_at,
+            "created_at": PersonaService._db_timestamp(persona.created_at),
+            "updated_at": PersonaService._db_timestamp(persona.updated_at),
         }
 
     @staticmethod
@@ -185,6 +188,7 @@ class PersonaService:
             show_style_controls=row.show_style_controls,
             enable_quick_style_adjustments=row.enable_quick_style_adjustments,
             updated_at=row.updated_at,
+            revision=row.revision,
         )
 
     async def _load_custom_personas(self, user_id: str, tenant_id: str) -> List[Persona]:
@@ -213,15 +217,13 @@ class PersonaService:
             ORDER BY created_at ASC
             """
         )
-        async with self.db_client.get_async_session() as session:
+        async with self._tenant_session(tenant_id) as session:
             result = await session.execute(
                 query,
                 {"tenant_id": tenant_id, "user_id": user_id},
             )
             rows = result.fetchall()
         personas = [self._persona_from_row(row) for row in rows]
-        for persona in personas:
-            self._persona_cache[persona.id] = persona
         return personas
 
     async def _insert_persona(self, user_id: str, tenant_id: str, persona: Persona) -> None:
@@ -273,7 +275,7 @@ class PersonaService:
         payload = self._persona_payload(persona)
         payload["tenant_id"] = tenant_id
         payload["user_id"] = user_id
-        async with self.db_client.get_async_session() as session:
+        async with self._tenant_session(tenant_id) as session:
             await session.execute(query, payload)
 
     async def _update_persona_record(self, user_id: str, tenant_id: str, persona: Persona) -> None:
@@ -302,11 +304,25 @@ class PersonaService:
         payload = self._persona_payload(persona)
         payload["tenant_id"] = tenant_id
         payload["user_id"] = user_id
-        async with self.db_client.get_async_session() as session:
+        async with self._tenant_session(tenant_id) as session:
             await session.execute(query, payload)
 
     async def _delete_persona_record(self, user_id: str, tenant_id: str, persona_id: str) -> int:
-        async with self.db_client.get_async_session() as session:
+        params = {
+            "persona_id": persona_id,
+            "tenant_id": tenant_id,
+            "user_id": user_id,
+        }
+        async with self._tenant_session(tenant_id) as session:
+            # Match activation's lock order (preferences, then persona) so
+            # concurrent switch/delete cannot deadlock by inverted locks.
+            await session.execute(
+                text(
+                    "SELECT 1 FROM user_persona_preferences "
+                    "WHERE tenant_id = :tenant_id AND user_id = :user_id FOR UPDATE"
+                ),
+                params,
+            )
             result = await session.execute(
                 text(
                     """
@@ -314,54 +330,24 @@ class PersonaService:
                     WHERE id = :persona_id AND tenant_id = :tenant_id AND user_id = :user_id
                     """
                 ),
-                {
-                    "persona_id": persona_id,
-                    "tenant_id": tenant_id,
-                    "user_id": user_id,
-                },
+                params,
             )
-        return int(result.rowcount or 0)
-
-    async def _sync_persona_embedding(
-        self,
-        user_id: str,
-        tenant_id: str,
-        persona: Persona,
-        *,
-        persona_type: str = "custom",
-        is_active: bool = True,
-        confidence_score: float = 1.0,
-    ) -> None:
-        """Project the active persona into the persona vector collection when available."""
-        if self._persona_vector_client is None:
-            return
-        try:
-            vec = self._persona_vector_client.embed_persona(
-                {
-                    "name": persona.name,
-                    "bio": persona.description or persona.system_prompt,
-                    "tags": list(persona.domain_knowledge),
-                }
-            )
-            self._persona_vector_client.upsert_persona_embedding(
-                user_id=user_id,
-                vec=vec,
-                tenant_id=tenant_id,
-                metadata=self._persona_embedding_metadata(persona, tenant_id, persona_type),
-                persona_type=persona_type,
-                is_active=is_active,
-                confidence_score=confidence_score,
-            )
-        except Exception as exc:
-            logger.warning("Persona embedding sync failed for %s: %s", persona.id, exc)
-
-    async def _delete_persona_embedding(self, user_id: str) -> None:
-        if self._persona_vector_client is None:
-            return
-        try:
-            self._persona_vector_client.delete_persona_embedding(user_id)
-        except Exception as exc:
-            logger.warning("Persona embedding cleanup failed for %s: %s", user_id, exc)
+            deleted = int(result.rowcount or 0)
+            if deleted:
+                # Clear selection in the same database transaction. A failure
+                # must roll back deletion instead of leaving an orphaned active ID.
+                await session.execute(
+                    text(
+                        """
+                        UPDATE user_persona_preferences
+                        SET active_persona_id = NULL, updated_at = CURRENT_TIMESTAMP
+                        WHERE tenant_id = :tenant_id AND user_id = :user_id
+                          AND active_persona_id = :persona_id
+                        """
+                    ),
+                    params,
+                )
+        return deleted
 
     async def create_persona(
         self,
@@ -380,20 +366,10 @@ class PersonaService:
             raise ValueError(f"Persona name '{persona.name}' already exists")
 
         await self._insert_persona(user_id, tenant_id, persona)
-        preferences.custom_personas.append(persona)
-        preferences.updated_at = datetime.utcnow()
-        await self._save_user_preferences(user_id, tenant_id, preferences)
-
-        self._persona_cache[persona.id] = persona
-        self._user_preferences_cache[self._cache_key(user_id, tenant_id)] = preferences
-        if preferences.active_persona_id == persona.id:
-            await self._sync_persona_embedding(
-                user_id,
-                tenant_id,
-                persona,
-                persona_type="system" if persona.is_system_persona else "custom",
-                is_active=True,
-            )
+        # The custom_personas table is authoritative for definitions. Do not
+        # write a second, unrelated preferences record or mutate a cached
+        # preferences object before the persona insert succeeds.
+        self._user_preferences_cache.pop(self._cache_key(user_id, tenant_id), None)
         logger.info("Created persona '%s' for user %s", persona.name, user_id)
         return persona
 
@@ -428,22 +404,160 @@ class PersonaService:
         updated_persona = Persona(**persona_dict)
 
         await self._update_persona_record(user_id, tenant_id, updated_persona)
-        preferences.custom_personas[persona_index] = updated_persona
-        preferences.updated_at = datetime.utcnow()
-        await self._save_user_preferences(user_id, tenant_id, preferences)
-
-        self._persona_cache[persona_id] = updated_persona
-        self._user_preferences_cache[self._cache_key(user_id, tenant_id)] = preferences
-        if preferences.active_persona_id == persona_id:
-            await self._sync_persona_embedding(
-                user_id,
-                tenant_id,
-                updated_persona,
-                persona_type="system" if updated_persona.is_system_persona else "custom",
-                is_active=True,
-            )
+        # Reload definitions from their database owner on the next read.
+        self._user_preferences_cache.pop(self._cache_key(user_id, tenant_id), None)
         logger.info("Updated persona '%s' for user %s", updated_persona.name, user_id)
         return updated_persona
+
+    async def create_and_activate_persona(
+        self,
+        user_id: str,
+        tenant_id: str,
+        persona_data: Dict[str, Any],
+        *,
+        expected_revision: int,
+    ) -> tuple[Persona, UserPersonaPreferences]:
+        """Atomically insert an owned persona and select it.
+
+        The existing tenant-scoped database session owns both writes. Stale
+        preferences and duplicate names fail before the insert, and SQL
+        failures roll back the insert together with the activation.
+        """
+        tenant_id = self._normalize_tenant_id(tenant_id)
+        if not user_id or expected_revision < 0:
+            raise ValueError("Valid user and expected_revision are required")
+        persona = Persona(**persona_data)
+        persona.is_system_persona = False
+        if not 10 <= len(persona.system_prompt.strip()) <= 2000:
+            raise ValueError("Invalid persona instructions")
+
+        await self.get_user_preferences(user_id, tenant_id)
+        async with self._tenant_session(tenant_id) as session:
+            locked_result = await session.execute(
+                text("SELECT revision FROM user_persona_preferences "
+                     "WHERE tenant_id = :tenant_id AND user_id = :user_id FOR UPDATE"),
+                {"tenant_id": tenant_id, "user_id": user_id},
+            )
+            locked = locked_result.fetchone()
+            if locked is None or int(locked.revision) != expected_revision:
+                raise ValueError("Persona preference revision conflict")
+
+            duplicate = await session.execute(
+                text("SELECT 1 FROM custom_personas WHERE tenant_id = :tenant_id "
+                     "AND user_id = :user_id AND lower(name) = lower(:name) LIMIT 1"),
+                {"tenant_id": tenant_id, "user_id": user_id, "name": persona.name},
+            )
+            if duplicate.fetchone():
+                raise ValueError("Persona name already exists")
+
+            payload = self._persona_payload(persona)
+            payload.update({"tenant_id": tenant_id, "user_id": user_id})
+            await session.execute(
+                text(
+                    "INSERT INTO custom_personas ("
+                    "id, tenant_id, user_id, name, description, system_prompt, "
+                    "default_tone, default_verbosity, default_language, memory_weight, "
+                    "context_window_size, domain_knowledge, specialized_instructions, "
+                    "use_emoji, formality_level, creativity_level, is_active, "
+                    "created_at, updated_at"
+                    ") VALUES ("
+                    ":id, :tenant_id, :user_id, :name, :description, :system_prompt, "
+                    ":default_tone, :default_verbosity, :default_language, :memory_weight, "
+                    ":context_window_size, :domain_knowledge, :specialized_instructions, "
+                    ":use_emoji, :formality_level, :creativity_level, :is_active, "
+                    ":created_at, :updated_at)"
+                ),
+                payload,
+            )
+            result = await session.execute(
+                text("UPDATE user_persona_preferences SET active_persona_id = :persona_id, "
+                     "revision = revision + 1, updated_at = CURRENT_TIMESTAMP "
+                     "WHERE tenant_id = :tenant_id AND user_id = :user_id "
+                     "AND revision = :expected_revision"),
+                {"persona_id": persona.id, "tenant_id": tenant_id,
+                 "user_id": user_id, "expected_revision": expected_revision},
+            )
+            if result.rowcount != 1:
+                raise ValueError("Persona preference revision conflict")
+
+        self._user_preferences_cache.pop(self._cache_key(user_id, tenant_id), None)
+        return persona, await self.get_user_preferences(user_id, tenant_id)
+
+    async def save_and_activate_existing_persona(
+        self,
+        user_id: str,
+        tenant_id: str,
+        persona_id: str,
+        *,
+        name: str,
+        description: str,
+        system_prompt: str,
+        expected_revision: int,
+    ) -> UserPersonaPreferences:
+        """Persist an owned persona edit and active selection in one transaction.
+
+        A failed authorization, stale revision, duplicate name or SQL mutation
+        rolls back both operations. The endpoint does not create personas.
+        """
+        tenant_id = self._normalize_tenant_id(tenant_id)
+        if not user_id or not persona_id or persona_id in {p.id for p in SYSTEM_PERSONAS}:
+            raise ValueError("Only an owned custom persona may be edited")
+        if expected_revision < 0:
+            raise ValueError("expected_revision must be nonnegative")
+        if not name.strip() or len(name) > 100 or not 10 <= len(system_prompt.strip()) <= 2000:
+            raise ValueError("Invalid persona name or instructions")
+        if len(description) > 500:
+            raise ValueError("Persona description is too long")
+
+        # Initialize the preferences row outside the locked transaction; the
+        # row already has an idempotent tenant/user uniqueness constraint.
+        await self.get_user_preferences(user_id, tenant_id)
+        async with self._tenant_session(tenant_id) as session:
+            revision = await session.execute(
+                text("SELECT revision FROM user_persona_preferences "
+                     "WHERE tenant_id = :tenant_id AND user_id = :user_id FOR UPDATE"),
+                {"tenant_id": tenant_id, "user_id": user_id},
+            )
+            locked = revision.fetchone()
+            if locked is None or int(locked.revision) != expected_revision:
+                raise ValueError("Persona preference revision conflict")
+
+            duplicate = await session.execute(
+                text("SELECT 1 FROM custom_personas WHERE tenant_id = :tenant_id "
+                     "AND user_id = :user_id AND lower(name) = lower(:name) "
+                     "AND id <> :persona_id LIMIT 1"),
+                {"tenant_id": tenant_id, "user_id": user_id,
+                 "name": name.strip(), "persona_id": persona_id},
+            )
+            if duplicate.fetchone():
+                raise ValueError("Persona name already exists")
+
+            changed = await session.execute(
+                text("UPDATE custom_personas SET name = :name, "
+                     "description = :description, system_prompt = :system_prompt, "
+                     "updated_at = CURRENT_TIMESTAMP "
+                     "WHERE id = :persona_id AND tenant_id = :tenant_id "
+                     "AND user_id = :user_id AND is_active = TRUE"),
+                {"name": name.strip(), "description": description,
+                 "system_prompt": system_prompt.strip(),
+                 "persona_id": persona_id, "tenant_id": tenant_id, "user_id": user_id},
+            )
+            if changed.rowcount != 1:
+                raise ValueError("Selected persona is unavailable")
+
+            activated = await session.execute(
+                text("UPDATE user_persona_preferences SET active_persona_id = :persona_id, "
+                     "revision = revision + 1, updated_at = CURRENT_TIMESTAMP "
+                     "WHERE tenant_id = :tenant_id AND user_id = :user_id "
+                     "AND revision = :expected_revision"),
+                {"persona_id": persona_id, "tenant_id": tenant_id,
+                 "user_id": user_id, "expected_revision": expected_revision},
+            )
+            if activated.rowcount != 1:
+                raise ValueError("Persona preference revision conflict")
+
+        self._user_preferences_cache.pop(self._cache_key(user_id, tenant_id), None)
+        return await self.get_user_preferences(user_id, tenant_id)
 
     async def delete_persona(self, user_id: str, tenant_id: str, persona_id: str) -> bool:
         """Delete a custom persona."""
@@ -451,22 +565,11 @@ class PersonaService:
         if persona_id in {p.id for p in SYSTEM_PERSONAS}:
             raise ValueError("System personas cannot be deleted")
 
-        preferences = await self.get_user_preferences(user_id, tenant_id)
         deleted = await self._delete_persona_record(user_id, tenant_id, persona_id)
         if deleted == 0:
             return False
 
-        preferences.custom_personas = [
-            persona for persona in preferences.custom_personas if persona.id != persona_id
-        ]
-        if preferences.active_persona_id == persona_id:
-            preferences.active_persona_id = None
-            await self._delete_persona_embedding(user_id)
-        preferences.updated_at = datetime.utcnow()
-        await self._save_user_preferences(user_id, tenant_id, preferences)
-
-        self._persona_cache.pop(persona_id, None)
-        self._user_preferences_cache[self._cache_key(user_id, tenant_id)] = preferences
+        self._user_preferences_cache.pop(self._cache_key(user_id, tenant_id), None)
         logger.info("Deleted persona %s for user %s", persona_id, user_id)
         return True
 
@@ -477,21 +580,22 @@ class PersonaService:
         tenant_id: Optional[str] = None,
     ) -> Optional[Persona]:
         """Get a persona by ID."""
+        # Only immutable system definitions can be looked up without a user
+        # context. Custom personas must be resolved within the authenticated
+        # user and tenant's preference scope on every lookup.
         if persona_id in self._persona_cache:
             return self._persona_cache[persona_id]
 
-        for persona in SYSTEM_PERSONAS:
-            if persona.id == persona_id:
-                self._persona_cache[persona_id] = persona
-                return persona
+        if not user_id or not tenant_id:
+            return None
 
-        if user_id and tenant_id:
-            preferences = await self.get_user_preferences(user_id, tenant_id)
-            for persona in preferences.custom_personas:
-                if persona.id == persona_id:
-                    self._persona_cache[persona_id] = persona
-                    return persona
-        return None
+        preferences = await self.get_user_preferences(
+            user_id, self._normalize_tenant_id(tenant_id)
+        )
+        return next(
+            (persona for persona in preferences.custom_personas if persona.id == persona_id),
+            None,
+        )
 
     async def list_available_personas(self, user_id: str, tenant_id: str) -> List[Persona]:
         """List all personas available to a user (system + custom)."""
@@ -512,7 +616,8 @@ class PersonaService:
             preferences = UserPersonaPreferences(**preferences_data)
         else:
             preferences = UserPersonaPreferences(user_id=user_id, tenant_id=tenant_id)
-            await self._save_user_preferences(user_id, tenant_id, preferences)
+            if not await self._save_user_preferences(user_id, tenant_id, preferences):
+                raise RuntimeError("Initial persona preferences were not persisted")
 
         preferences.custom_personas = await self._load_custom_personas(user_id, tenant_id)
         self._user_preferences_cache[cache_key] = preferences
@@ -523,40 +628,70 @@ class PersonaService:
         user_id: str,
         tenant_id: str,
         updates: Dict[str, Any],
+        expected_revision: Optional[int] = None,
     ) -> UserPersonaPreferences:
-        """Update user's persona preferences."""
+        """Update style settings; reject stale revisions when supplied."""
         tenant_id = self._normalize_tenant_id(tenant_id)
-        preferences = await self.get_user_preferences(user_id, tenant_id)
-        previous_active_persona_id = preferences.active_persona_id
+        allowed_fields = {
+            "active_persona_id", "default_tone", "default_verbosity",
+            "default_language", "enable_style_adaptation",
+            "adaptation_sensitivity", "enable_persona_memory_filtering",
+            "cross_persona_memory_sharing", "show_persona_selector",
+            "show_style_controls", "enable_quick_style_adjustments",
+        }
+        unknown = set(updates).difference(allowed_fields)
+        if unknown:
+            raise ValueError("Unsupported persona preference fields")
+        # Active selection is a transactional operation, never a whole-row
+        # preference upsert that can race deletion or overwrite a newer choice.
+        if "active_persona_id" in updates:
+            if len(updates) != 1:
+                raise ValueError("Update active_persona_id separately from style settings")
+            return await self._switch_persona_atomically(
+                user_id, tenant_id, updates["active_persona_id"], expected_revision
+            )
 
-        for key, value in updates.items():
-            if hasattr(preferences, key):
-                setattr(preferences, key, value)
+        if not updates:
+            return await self.get_user_preferences(user_id, tenant_id)
 
-        if preferences.active_persona_id:
-            active_persona = await self.get_persona(preferences.active_persona_id, user_id, tenant_id)
-            if active_persona is None:
-                raise ValueError(f"Persona {preferences.active_persona_id} not found")
+        # Only update requested fields. A prior whole-row upsert could
+        # overwrite concurrent persona selection and unrelated style changes.
+        current = await self.get_user_preferences(user_id, tenant_id)
+        # Validate the complete typed contract before persisting any column.
+        # In particular, invalid enum values must not poison future reads.
+        validated = UserPersonaPreferences(
+            **{**current.model_dump(), **updates}
+        )
+        field_values = {}
+        for key in updates:
+            value = getattr(validated, key)
+            if hasattr(value, "value"):
+                value = value.value
+            field_values[key] = value
 
-        if preferences.active_persona_id != previous_active_persona_id:
-            if preferences.active_persona_id:
-                active_persona = await self.get_persona(preferences.active_persona_id, user_id, tenant_id)
-                if active_persona:
-                    await self._sync_persona_embedding(
-                        user_id,
-                        tenant_id,
-                        active_persona,
-                        persona_type="system" if active_persona.is_system_persona else "custom",
-                        is_active=True,
-                    )
-            else:
-                await self._delete_persona_embedding(user_id)
-
-        preferences.updated_at = datetime.utcnow()
-        await self._save_user_preferences(user_id, tenant_id, preferences)
-        self._user_preferences_cache[self._cache_key(user_id, tenant_id)] = preferences
-        logger.info("Updated preferences for user %s", user_id)
-        return preferences
+        assignments = ", ".join(
+            f"{key} = :{key}" for key in sorted(field_values)
+        )
+        if expected_revision is not None and expected_revision < 0:
+            raise ValueError("expected_revision must be nonnegative")
+        statement = text(
+            "UPDATE user_persona_preferences SET " + assignments
+            + ", revision = revision + 1, updated_at = CURRENT_TIMESTAMP "
+            "WHERE tenant_id = :tenant_id AND user_id = :user_id"
+            + (" AND revision = :expected_revision" if expected_revision is not None else "")
+        )
+        async with self._tenant_session(tenant_id) as session:
+            result = await session.execute(
+                statement,
+                {"tenant_id": tenant_id, "user_id": user_id, **field_values,
+                 **({"expected_revision": expected_revision} if expected_revision is not None else {})},
+            )
+            if result.rowcount != 1:
+                if expected_revision is not None:
+                    raise ValueError("Persona preference revision conflict")
+                raise RuntimeError("Persona preferences were not persisted")
+        self._user_preferences_cache.pop(self._cache_key(user_id, tenant_id), None)
+        return await self.get_user_preferences(user_id, tenant_id)
 
     async def switch_persona(
         self,
@@ -564,38 +699,107 @@ class PersonaService:
         tenant_id: str,
         persona_id: Optional[str],
     ) -> UserPersonaPreferences:
-        """Switch user's active persona."""
-        persona = None
-        if persona_id:
-            persona = await self.get_persona(persona_id, user_id, tenant_id)
-            if not persona:
-                raise ValueError(f"Persona {persona_id} not found")
-        return await self.update_user_preferences(
-            user_id,
-            tenant_id,
-            {"active_persona_id": persona_id},
-        )
+        """Select an authorized persona within a serialized DB transaction."""
+        return await self._switch_persona_atomically(user_id, tenant_id, persona_id)
+
+    async def _switch_persona_atomically(
+        self, user_id: str, tenant_id: str, persona_id: Optional[str],
+        expected_revision: Optional[int] = None,
+    ) -> UserPersonaPreferences:
+        """Serialize selection with deletion and validate ownership in SQL."""
+        tenant_id = self._normalize_tenant_id(tenant_id)
+        # Ensure the preferences row exists before locking it. This initial
+        # creation is idempotent through the existing tenant/user uniqueness.
+        await self.get_user_preferences(user_id, tenant_id)
+        async with self._tenant_session(tenant_id) as session:
+            await session.execute(
+                text(
+                    "SELECT 1 FROM user_persona_preferences "
+                    "WHERE tenant_id = :tenant_id AND user_id = :user_id FOR UPDATE"
+                ),
+                {"tenant_id": tenant_id, "user_id": user_id},
+            )
+            if persona_id and persona_id not in {p.id for p in SYSTEM_PERSONAS}:
+                eligible = await session.execute(
+                    text(
+                        "SELECT 1 FROM custom_personas "
+                        "WHERE id = :persona_id AND tenant_id = :tenant_id "
+                        "AND user_id = :user_id AND is_active = TRUE FOR UPDATE"
+                    ),
+                    {
+                        "persona_id": persona_id,
+                        "tenant_id": tenant_id,
+                        "user_id": user_id,
+                    },
+                )
+                if eligible.fetchone() is None:
+                    raise ValueError("Selected persona is unavailable")
+            result = await session.execute(
+                text(
+                    "UPDATE user_persona_preferences SET active_persona_id = :persona_id, "
+                    "revision = revision + 1, updated_at = CURRENT_TIMESTAMP "
+                    "WHERE tenant_id = :tenant_id AND user_id = :user_id"
+                    + (" AND revision = :expected_revision" if expected_revision is not None else "")
+                ),
+                {
+                    "persona_id": persona_id,
+                    "tenant_id": tenant_id,
+                    "user_id": user_id,
+                    **({"expected_revision": expected_revision} if expected_revision is not None else {}),
+                },
+            )
+            if result.rowcount != 1:
+                if expected_revision is not None:
+                    raise ValueError("Persona preference revision conflict")
+                raise RuntimeError("Persona activation was not persisted")
+        self._user_preferences_cache.pop(self._cache_key(user_id, tenant_id), None)
+        return await self.get_user_preferences(user_id, tenant_id)
 
     async def analyze_user_style(self, message: str) -> Dict[str, Any]:
-        """Analyze user's writing style using NLP."""
+        """Consume registered style analysis without inventing model results.
+
+        The existing lightweight analyzer is synchronous and returns a
+        dataclass; injected analyzers may be async and return dictionaries.
+        The supported tone taxonomy is enforced at this boundary.
+        """
+        unavailable = {
+            "detected_tone": None,
+            "formality_score": 0.5,
+            "sentiment_score": 0.0,
+            "complexity_score": 0.5,
+            "emotion_indicators": [],
+            "analysis_available": False,
+        }
+        if self.nlp_analyzer is None:
+            return unavailable
         try:
-            analysis = await self.nlp_analyzer.analyze_style(message)
+            analysis = self.nlp_analyzer.analyze_style(message)
+            if isawaitable(analysis):
+                analysis = await analysis
+            if is_dataclass(analysis) and not isinstance(analysis, type):
+                values = asdict(analysis)
+            elif isinstance(analysis, dict):
+                values = analysis
+            else:
+                raise TypeError("Unsupported style analyzer result")
+            try:
+                tone = ToneEnum(values.get("tone"))
+            except (TypeError, ValueError):
+                tone = None
             return {
-                "detected_tone": analysis.get("tone"),
-                "formality_score": analysis.get("formality", 0.5),
-                "sentiment_score": analysis.get("sentiment", 0.0),
-                "complexity_score": analysis.get("complexity", 0.5),
-                "emotion_indicators": analysis.get("emotions", []),
+                "detected_tone": tone,
+                "formality_score": float(values.get("formality", 0.5)),
+                "sentiment_score": float(values.get("sentiment", 0.0)),
+                "complexity_score": float(values.get("complexity", 0.5)),
+                "emotion_indicators": list(values.get("emotions") or []),
+                "analysis_available": True,
             }
-        except Exception as exc:
-            logger.warning("Style analysis failed: %s", exc)
-            return {
-                "detected_tone": None,
-                "formality_score": 0.5,
-                "sentiment_score": 0.0,
-                "complexity_score": 0.5,
-                "emotion_indicators": [],
-            }
+        except (TypeError, ValueError, RuntimeError) as exc:
+            logger.warning(
+                "Persona style analysis unavailable",
+                extra={"error_type": type(exc).__name__},
+            )
+            return unavailable
 
     async def build_chat_context(
         self,
@@ -641,22 +845,15 @@ class PersonaService:
         conversation_id: Optional[str] = None,
         importance_score: float = 0.5,
     ) -> PersonaMemoryEntry:
-        """Store a memory entry with persona context."""
-        memory_entry = PersonaMemoryEntry(
-            content=content,
-            user_id=user_id,
-            tenant_id=tenant_id,
-            conversation_id=conversation_id,
-            importance_score=importance_score,
+        """Disallow ungoverned legacy memory writes.
+
+        ChatRuntime must authorize memory formation and use canonical
+        MemoryRuntimeManager/NeuroVault with VaultContext. PersonaService
+        cannot infer RBAC, consent, request IDs or tenant authority.
+        """
+        raise RuntimeError(
+            "Direct persona memory writes are unavailable; use the authorized memory runtime"
         )
-        if context.persona:
-            memory_entry.persona_id = context.persona.id
-            memory_entry.persona_name = context.persona.name
-            memory_entry.tone_used = context.get_effective_tone()
-            memory_entry.verbosity_used = context.get_effective_verbosity()
-        await self._store_memory_entry(memory_entry)
-        logger.debug("Stored persona memory for user %s", user_id)
-        return memory_entry
 
     async def recall_persona_memories(
         self,
@@ -666,20 +863,15 @@ class PersonaService:
         context: ChatStyleContext,
         limit: int = 10,
     ) -> List[PersonaMemoryEntry]:
-        """Recall memories with persona-aware filtering."""
-        filters = {"user_id": user_id, "tenant_id": tenant_id}
-        if context.memory_persona_filter:
-            filters["persona_id"] = context.memory_persona_filter
-        if context.memory_tone_filter:
-            filters["tone_used"] = context.memory_tone_filter.value
-        memories = await self._retrieve_memories(query, filters, limit)
-        logger.debug("Retrieved %d persona memories for user %s", len(memories), user_id)
-        return memories
+        """Disallow legacy recall that bypasses NeuroRecall governance."""
+        raise RuntimeError(
+            "Direct persona memory recall is unavailable; use canonical NeuroRecall"
+        )
 
     async def _load_user_preferences(self, user_id: str, tenant_id: str) -> Optional[Dict[str, Any]]:
         """Load user preferences from database."""
         if not self.db_client:
-            return None
+            raise RuntimeError("Persona preferences database is unavailable")
         try:
             query = text(
                 """
@@ -697,12 +889,13 @@ class PersonaService:
                     show_persona_selector,
                     show_style_controls,
                     enable_quick_style_adjustments,
+                    revision,
                     updated_at
                 FROM user_persona_preferences
                 WHERE tenant_id = :tenant_id AND user_id = :user_id
                 """
             )
-            async with self.db_client.get_async_session() as session:
+            async with self._tenant_session(tenant_id) as session:
                 result = await session.execute(
                     query,
                     {"tenant_id": tenant_id, "user_id": user_id},
@@ -714,7 +907,7 @@ class PersonaService:
             return preferences.dict(exclude={"custom_personas"})
         except Exception as exc:
             logger.error("Failed to load user preferences: %s", exc)
-            return None
+            raise RuntimeError("Persona preferences could not be loaded") from exc
 
     async def _save_user_preferences(
         self,
@@ -724,8 +917,7 @@ class PersonaService:
     ) -> bool:
         """Save user preferences to database."""
         if not self.db_client:
-            logger.warning("No database client available for saving preferences")
-            return False
+            raise RuntimeError("persona_preferences_storage_unavailable")
         try:
             query = text(
                 """
@@ -792,172 +984,16 @@ class PersonaService:
                 "show_persona_selector": preferences.show_persona_selector,
                 "show_style_controls": preferences.show_style_controls,
                 "enable_quick_style_adjustments": preferences.enable_quick_style_adjustments,
-                "created_at": preferences.updated_at,
-                "updated_at": preferences.updated_at,
+                "created_at": self._db_timestamp(preferences.updated_at),
+                "updated_at": self._db_timestamp(preferences.updated_at),
             }
-            async with self.db_client.get_async_session() as session:
+            async with self._tenant_session(tenant_id) as session:
                 await session.execute(query, payload)
             return True
         except Exception as exc:
-            logger.error("Failed to save user preferences: %s", exc)
-            return False
+            logger.error("Failed to save user preferences: %s", type(exc).__name__)
+            raise RuntimeError("persona_preferences_write_failed") from exc
 
-    async def _store_memory_entry(self, memory_entry: PersonaMemoryEntry) -> bool:
-        """Store memory entry in database."""
-        if not self.db_client:
-            logger.warning("No database client available for storing memory")
-            return False
-        try:
-            query = text(
-                """
-                INSERT INTO persona_memory_entries (
-                    id,
-                    tenant_id,
-                    user_id,
-                    conversation_id,
-                    persona_id,
-                    persona_name,
-                    tone_used,
-                    verbosity_used,
-                    content,
-                    memory_type,
-                    importance_score,
-                    embedding_id,
-                    created_at,
-                    accessed_at
-                ) VALUES (
-                    :id,
-                    :tenant_id,
-                    :user_id,
-                    :conversation_id,
-                    :persona_id,
-                    :persona_name,
-                    :tone_used,
-                    :verbosity_used,
-                    :content,
-                    :memory_type,
-                    :importance_score,
-                    :embedding_id,
-                    :created_at,
-                    :accessed_at
-                )
-                ON CONFLICT (id) DO UPDATE SET
-                    conversation_id = EXCLUDED.conversation_id,
-                    persona_id = EXCLUDED.persona_id,
-                    persona_name = EXCLUDED.persona_name,
-                    tone_used = EXCLUDED.tone_used,
-                    verbosity_used = EXCLUDED.verbosity_used,
-                    content = EXCLUDED.content,
-                    memory_type = EXCLUDED.memory_type,
-                    importance_score = EXCLUDED.importance_score,
-                    embedding_id = EXCLUDED.embedding_id,
-                    accessed_at = EXCLUDED.accessed_at
-                """
-            )
-            payload = {
-                "id": memory_entry.id,
-                "tenant_id": memory_entry.tenant_id,
-                "user_id": memory_entry.user_id,
-                "conversation_id": memory_entry.conversation_id,
-                "persona_id": memory_entry.persona_id,
-                "persona_name": memory_entry.persona_name,
-                "tone_used": memory_entry.tone_used.value if memory_entry.tone_used else None,
-                "verbosity_used": memory_entry.verbosity_used.value if memory_entry.verbosity_used else None,
-                "content": memory_entry.content,
-                "memory_type": memory_entry.memory_type,
-                "importance_score": memory_entry.importance_score,
-                "embedding_id": memory_entry.embedding_id,
-                "created_at": memory_entry.created_at,
-                "accessed_at": memory_entry.accessed_at,
-            }
-            async with self.db_client.get_async_session() as session:
-                await session.execute(query, payload)
-            return True
-        except Exception as exc:
-            logger.error("Failed to store memory entry: %s", exc)
-            return False
-
-    async def _retrieve_memories(
-        self,
-        query: str,
-        filters: Dict[str, Any],
-        limit: int,
-    ) -> List[PersonaMemoryEntry]:
-        """Retrieve memories from database with filtering."""
-        if not self.db_client:
-            logger.warning("No database client available for retrieving memories")
-            return []
-        try:
-            clauses = [
-                "user_id = :user_id",
-                "tenant_id = :tenant_id",
-            ]
-            params: Dict[str, Any] = {
-                "user_id": filters.get("user_id"),
-                "tenant_id": filters.get("tenant_id"),
-                "limit": limit,
-            }
-            if filters.get("persona_id"):
-                clauses.append("persona_id = :persona_id")
-                params["persona_id"] = filters["persona_id"]
-            if filters.get("tone_used"):
-                clauses.append("tone_used = :tone_used")
-                params["tone_used"] = filters["tone_used"]
-            if query.strip():
-                clauses.append("(content ILIKE :pattern OR COALESCE(persona_name, '') ILIKE :pattern)")
-                params["pattern"] = f"%{query.strip()}%"
-
-            sql = text(
-                f"""
-                SELECT
-                    id,
-                    tenant_id,
-                    user_id,
-                    conversation_id,
-                    persona_id,
-                    persona_name,
-                    tone_used,
-                    verbosity_used,
-                    content,
-                    memory_type,
-                    importance_score,
-                    embedding_id,
-                    created_at,
-                    accessed_at
-                FROM persona_memory_entries
-                WHERE {' AND '.join(clauses)}
-                ORDER BY importance_score DESC, created_at DESC
-                LIMIT :limit
-                """
-            )
-            async with self.db_client.get_async_session() as session:
-                result = await session.execute(sql, params)
-                rows = result.fetchall()
-
-            memories: List[PersonaMemoryEntry] = []
-            for row in rows:
-                memories.append(
-                    PersonaMemoryEntry(
-                        id=row.id,
-                        content=row.content,
-                        persona_id=row.persona_id,
-                        persona_name=row.persona_name,
-                        tone_used=ToneEnum(row.tone_used) if row.tone_used else None,
-                        verbosity_used=VerbosityEnum(row.verbosity_used) if row.verbosity_used else None,
-                        user_id=row.user_id,
-                        tenant_id=row.tenant_id,
-                        conversation_id=row.conversation_id,
-                        memory_type=row.memory_type,
-                        importance_score=row.importance_score,
-                        created_at=row.created_at,
-                        accessed_at=row.accessed_at,
-                        embedding_id=row.embedding_id,
-                    )
-                )
-            return memories
-        except Exception as exc:
-            logger.error("Failed to retrieve memories: %s", exc)
-            return []
 
 
 class MockNLPAnalyzer:

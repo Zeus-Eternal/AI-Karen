@@ -3,7 +3,18 @@
 Database Configuration for FastAPI Server.
 Handles database connection pool configuration, timeout settings, and graceful shutdown.
 Enhanced with service-isolated connection pools to prevent LLM runtime caching interference.
+
+DEPRECATED: Use ai_karen_engine.database.config.Settings instead.
+This module remains for backwards compatibility during DATA-CONVERGE-1.
 """
+
+import warnings
+warnings.warn(
+    "services.database.database_config is deprecated. "
+    "Use ai_karen_engine.database.config.Settings instead.",
+    DeprecationWarning,
+    stacklevel=2,
+)
 
 import asyncio
 import logging
@@ -95,10 +106,8 @@ class DatabaseConfig:
         """Initialize database connection with service-isolated configuration"""
         try:
             # Import here to avoid circular imports
-            from ai_karen_engine.services.database_connection_manager import (
-                initialize_database_manager
-            )
-            from ai_karen_engine.services.database_health_monitor import (
+            from ai_karen_engine.database.client import get_database_client
+            from ai_karen_engine.services.database.health.monitor import (
                 initialize_database_health_monitor,
                 get_database_health_monitor,
             )
@@ -111,27 +120,20 @@ class DatabaseConfig:
                     timeout=2.0  # Quick 2-second timeout
                 )
                 if not test_result:
-                    logger.warning("Database not available - skipping initialization (degraded mode)")
+                    logger.info("Database not available - skipping initialization (degraded mode)")
                     return False
             except asyncio.TimeoutError:
-                logger.warning("Database connection timeout - skipping initialization (degraded mode)")
+                logger.info("Database connection timeout - skipping initialization (degraded mode)")
                 return False
             except Exception as e:
-                logger.warning(f"Database availability check failed: {e} - skipping initialization (degraded mode)")
+                logger.info(f"Database availability check failed: {e} - skipping initialization (degraded mode)")
                 return False
 
             # Initialize service-isolated database manager first
             await self._initialize_service_isolated_manager()
 
-            # Initialize legacy database manager for backward compatibility
-            self._database_manager = await initialize_database_manager(
-                database_url=self.settings.database_url,
-                pool_size=self.settings.db_pool_size,
-                max_overflow=self.settings.db_max_overflow,
-                pool_recycle=self.settings.db_pool_recycle,
-                pool_pre_ping=self.settings.db_pool_pre_ping,
-                echo=self.settings.db_echo,
-            )
+            # Initialize canonical database client for backward compatibility
+            self._database_manager = get_database_client()
 
             # Initialize database health monitor but DON'T start monitoring yet (lazy)
             self._database_health_monitor = await initialize_database_health_monitor(
@@ -157,23 +159,9 @@ class DatabaseConfig:
                 }
             )
 
-            # Ensure the default auth user and RBAC roles exist on every boot.
-            # This is idempotent and keeps fresh databases from showing an empty
-            # admin user table after startup.
-            try:
-                from ai_karen_engine.database.client import MultiTenantPostgresClient
-                from ai_karen_engine.database.seed.auth_seed import seed_default_auth
-                from ai_karen_engine.database.seed.rbac_seed import seed_default_roles
-
-                seed_client = MultiTenantPostgresClient(
-                    database_url=self.settings.database_url
-                )
-                with seed_client.session_scope() as session:
-                    seed_default_auth(session)
-                    seed_default_roles(session)
-                logger.info("Default auth and RBAC seed data ensured")
-            except Exception as e:
-                logger.warning(f"Default auth seeding skipped or failed: {e}")
+            # Durable tenant/user bootstrap belongs exclusively to AuthService
+            # first-run authority. Database connection startup must never create
+            # default identities, tenants, credentials, or tenant-scoped RBAC rows.
 
             return True
 
@@ -231,7 +219,7 @@ class DatabaseConfig:
             )
 
             if not await self._service_isolated_manager.initialize():
-                logger.warning("Service-isolated database manager failed to initialize, falling back to shared pools")
+                logger.info("Service-isolated database manager failed to initialize, falling back to shared pools")
                 self._service_isolated_manager = None
             else:
                 logger.info("Service-isolated database manager initialized")
@@ -243,7 +231,7 @@ class DatabaseConfig:
             logger.debug("Service-isolated database manager not available")
             self._service_isolated_manager = None
         except Exception as e:
-            logger.warning(f"Service-isolated database manager init failed: {e}")
+            logger.info(f"Service-isolated database manager init failed: {e}")
             self._service_isolated_manager = None
     
     async def setup_graceful_shutdown(self):

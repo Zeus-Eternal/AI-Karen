@@ -21,7 +21,6 @@ class FeatureFlags:
             "memory_profile_corrections_enabled": True,
             "graph_relationships_enabled": True,
             "profile_synthesis_enabled": True,
-            "elasticsearch_hybrid_enabled": True,
             "echocore_enabled": True,
             "reasoning_enabled": True,
             "reasoning_retrieval_enabled": True,
@@ -33,6 +32,7 @@ class FeatureFlags:
             "training_candidates_enabled": False, # Safer default
             "personalization_enabled": True,
             "organization_learning_enabled": False,
+            "autonomous_learning_enabled": False,
         }
         self._tenant_overrides: Dict[str, Dict[str, bool]] = {}
         self._user_overrides: Dict[str, Dict[str, bool]] = {}

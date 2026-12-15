@@ -1,28 +1,12 @@
 {
   "expression": {
-    "active_engine": "builtin",
+    "active_engine": "local",
     "engines": {
       "builtin": {
         "enabled": true,
         "type": "builtin_provider_engine",
         "fallback_eligible": false,
-        "metadata": {
-          "preferred_provider": "vllm",
-          "preferred_model": "auto",
-          "providers": {
-            "vllm": {
-              "enabled": true,
-              "provider_type": "builtin",
-              "base_url": "http://vllm:8000/v1",
-              "health_url": "http://vllm:8000/health"
-            },
-            "transformers": {
-              "enabled": true,
-              "provider_type": "builtin",
-              "model_path": "/app/models/transformers"
-            }
-          }
-        }
+        "base_url": "http://host.docker.internal:11434/v1"
       },
       "openai_compatible_local": {
         "enabled": false,
@@ -63,11 +47,12 @@
       "allow_third_party_engines": true,
       "allow_external_engines": false,
       "require_admin_for_external": true,
-      "default_timeout_ms": 30000
+      "default_timeout_ms": 120000,
+      "adaptive_timeout_enabled": false
     },
     "local_first_mode": true
   },
-  "last_selected_model": "auto",
+  "last_selected_model": "hhao/qwen2.5-coder-tools:3b",
   "use_memory": true,
   "context_length": 512,
   "decay": 0.1,
@@ -115,23 +100,6 @@
       "default_mode": "general",
       "default_provider": "duckduckgo",
       "max_urls": 5,
-      "search": {
-        "duckduckgo": {
-          "enabled": true,
-          "priority": 100
-        },
-        "tavily": {
-          "enabled": false,
-          "api_key": null,
-          "priority": 90
-        },
-        "google_custom_search": {
-          "enabled": false,
-          "api_key": null,
-          "cx_id": null,
-          "priority": 80
-        }
-      },
       "general": {
         "max_urls": 5,
         "depth": 1,
@@ -142,11 +110,11 @@
       }
     }
   },
-  "provider": "builtin_vllm",
-  "model": "auto",
+  "provider": "ollama",
+  "model": "hhao/qwen2.5-coder-tools:3b",
   "model_providers": {
     "builtin_transformers": {
-      "last_model": "gpt2",
+      "last_model": "auto",
       "base_url": ""
     },
     "builtin_vllm": {
@@ -157,8 +125,16 @@
       "last_model": "gemini-2.5-flash"
     },
     "ollama": {
-      "last_model": "qwen3:4b",
-      "base_url": "http://host.docker.internal:11434"
+      "last_model": "hhao/qwen2.5-coder-tools:3b",
+      "base_url": "http://host.docker.internal:11434/v1",
+      "runtime_source": "host"
+    },
+    "zai": {
+      "last_model": "glm-4.5"
+    },
+    "fallback": {
+      "last_model": "auto"
     }
-  }
+  },
+  "chat_response_mode": "streaming_first"
 }

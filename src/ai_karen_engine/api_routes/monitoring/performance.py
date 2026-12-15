@@ -11,12 +11,15 @@ from typing import Dict, List, Any, Optional
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Query, Depends, Response
+from ai_karen_engine.auth.rbac_middleware import (
+    Permission, get_rbac_manager, require_permission,
+)
 try:
     from pydantic import BaseModel, ConfigDict, Field
 except ImportError:
     from ai_karen_engine.pydantic_stub import BaseModel, ConfigDict, Field
 
-from ai_karen_engine.core.operations.performance_metrics import (
+from ai_karen_engine.core.observability.performance_metrics import (
     get_performance_monitoring_system,
     PerformanceMetric,
     MetricType,
@@ -24,6 +27,8 @@ from ai_karen_engine.core.operations.performance_metrics import (
 )
 
 logger = logging.getLogger(__name__)
+
+_PERFORMANCE_ERROR_DETAIL = "Performance operation unavailable"
 
 router = APIRouter(prefix="/api/performance", tags=["performance"])
 
@@ -69,8 +74,8 @@ async def get_dashboard():
             "data": dashboard_data
         }
     except Exception as e:
-        logger.error(f"Error getting dashboard data: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error("Error getting dashboard data", extra={"error_type": type(e).__name__})
+        raise HTTPException(status_code=500, detail=_PERFORMANCE_ERROR_DETAIL)
 
 
 @router.get("/metrics")
@@ -107,8 +112,8 @@ async def get_metrics(
             }
         }
     except Exception as e:
-        logger.error(f"Error getting metrics: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error("Error getting metrics", extra={"error_type": type(e).__name__})
+        raise HTTPException(status_code=500, detail=_PERFORMANCE_ERROR_DETAIL)
 
 
 @router.post("/metrics")
@@ -148,8 +153,8 @@ async def create_metric(metric: MetricRequest):
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Error creating metric: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error("Error creating metric", extra={"error_type": type(e).__name__})
+        raise HTTPException(status_code=500, detail=_PERFORMANCE_ERROR_DETAIL)
 
 
 @router.get("/system")
@@ -190,8 +195,8 @@ async def get_system_metrics():
             }
         }
     except Exception as e:
-        logger.error(f"Error getting system metrics: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error("Error getting system metrics", extra={"error_type": type(e).__name__})
+        raise HTTPException(status_code=500, detail=_PERFORMANCE_ERROR_DETAIL)
 
 
 @router.get("/services/{service_name}")
@@ -240,8 +245,8 @@ async def get_service_metrics(service_name: str):
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Error getting service metrics: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error("Error getting service metrics", extra={"error_type": type(e).__name__})
+        raise HTTPException(status_code=500, detail=_PERFORMANCE_ERROR_DETAIL)
 
 
 @router.get("/regressions")
@@ -278,8 +283,8 @@ async def detect_regressions(
             }
         }
     except Exception as e:
-        logger.error(f"Error detecting regressions: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error("Error detecting regressions", extra={"error_type": type(e).__name__})
+        raise HTTPException(status_code=500, detail=_PERFORMANCE_ERROR_DETAIL)
 
 
 @router.post("/benchmarks")
@@ -300,8 +305,8 @@ async def create_benchmark(request: BenchmarkRequest):
             "data": benchmark
         }
     except Exception as e:
-        logger.error(f"Error creating benchmark: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error("Error creating benchmark", extra={"error_type": type(e).__name__})
+        raise HTTPException(status_code=500, detail=_PERFORMANCE_ERROR_DETAIL)
 
 
 @router.get("/benchmarks")
@@ -320,8 +325,8 @@ async def list_benchmarks():
             }
         }
     except Exception as e:
-        logger.error(f"Error listing benchmarks: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error("Error listing benchmarks", extra={"error_type": type(e).__name__})
+        raise HTTPException(status_code=500, detail=_PERFORMANCE_ERROR_DETAIL)
 
 
 @router.get("/benchmarks/{name}")
@@ -345,8 +350,8 @@ async def get_benchmark(name: str):
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Error getting benchmark: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error("Error getting benchmark", extra={"error_type": type(e).__name__})
+        raise HTTPException(status_code=500, detail=_PERFORMANCE_ERROR_DETAIL)
 
 
 @router.post("/benchmarks/{name}/compare")
@@ -365,10 +370,10 @@ async def compare_to_benchmark(name: str, request: ComparisonRequest):
             "data": comparison
         }
     except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+        raise HTTPException(status_code=404, detail=_PERFORMANCE_ERROR_DETAIL)
     except Exception as e:
-        logger.error(f"Error comparing to benchmark: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error("Error comparing to benchmark", extra={"error_type": type(e).__name__})
+        raise HTTPException(status_code=500, detail=_PERFORMANCE_ERROR_DETAIL)
 
 
 @router.get("/health")
@@ -402,8 +407,8 @@ async def performance_health():
             }
         }
     except Exception as e:
-        logger.error(f"Error getting performance health: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error("Error getting performance health", extra={"error_type": type(e).__name__})
+        raise HTTPException(status_code=500, detail=_PERFORMANCE_ERROR_DETAIL)
 
 
 @router.post("/cleanup")
@@ -425,8 +430,8 @@ async def cleanup_old_data(
             }
         }
     except Exception as e:
-        logger.error(f"Error cleaning up data: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error("Error cleaning up data", extra={"error_type": type(e).__name__})
+        raise HTTPException(status_code=500, detail=_PERFORMANCE_ERROR_DETAIL)
 
 
 @router.get("/export/dashboard")
@@ -443,8 +448,8 @@ async def export_dashboard_data():
             "exported_at": datetime.now().isoformat()
         }
     except Exception as e:
-        logger.error(f"Error exporting dashboard data: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error("Error exporting dashboard data", extra={"error_type": type(e).__name__})
+        raise HTTPException(status_code=500, detail=_PERFORMANCE_ERROR_DETAIL)
 
 
 @router.get("/prometheus")
@@ -494,78 +499,51 @@ async def prometheus_metrics():
             media_type="text/plain; version=0.0.4; charset=utf-8"
         )
     except Exception as e:
-        logger.error(f"Error exporting Prometheus metrics: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error("Error exporting Prometheus metrics", extra={"error_type": type(e).__name__})
+        raise HTTPException(status_code=500, detail=_PERFORMANCE_ERROR_DETAIL)
 # Performance Optimization Integration Endpoints
+
+async def _require_platform_optimization_admin(
+    user=Depends(require_permission(Permission.ADMIN_RUNTIME_MANAGE)),
+):
+    """Installation-wide optimization is not a tenant-local operation."""
+    if not user.get("user_id") or not get_rbac_manager().has_super_admin_role(user):
+        raise HTTPException(status_code=403, detail="Platform administrator required")
+    return user
+
 
 @router.get("/optimization/status")
 async def get_optimization_status():
-    """Get current performance optimization status."""
+    """Get current performance optimization status from canonical runtime owners."""
     try:
-        from ai_karen_engine.server.optimized_startup import (
-            get_lifecycle_manager, get_resource_monitor, get_performance_metrics,
-            get_lazy_controller, get_task_orchestrator, get_gpu_offloader
-        )
         from ai_karen_engine.config.performance_config import get_performance_config
-        
-        # Get optimization components
-        lifecycle_manager = get_lifecycle_manager()
-        resource_monitor = get_resource_monitor()
-        performance_metrics = get_performance_metrics()
-        lazy_controller = get_lazy_controller()
-        task_orchestrator = get_task_orchestrator()
-        gpu_offloader = get_gpu_offloader()
-        
-        # Get configuration
+
         config = get_performance_config()
-        
-        status = {
+        monitoring_available = get_performance_monitoring_system() is not None
+
+        return {
             "optimization_enabled": config.enable_performance_optimization if config else False,
             "deployment_mode": config.deployment_mode if config else "unknown",
             "components": {
-                "lifecycle_manager": lifecycle_manager is not None,
-                "resource_monitor": resource_monitor is not None,
-                "performance_metrics": performance_metrics is not None,
-                "lazy_controller": lazy_controller is not None,
-                "task_orchestrator": task_orchestrator is not None,
-                "gpu_offloader": gpu_offloader is not None
+                "performance_config": config is not None,
+                "performance_monitoring": monitoring_available,
             },
-            "configuration": config.to_dict() if config else {}
+            "configuration": config.to_dict() if config else {},
         }
-        
-        # Add runtime status if components are available
-        if resource_monitor:
-            try:
-                if resource_monitor:
-                    try:
-                        metrics = resource_monitor.get_current_metrics()
-                        status["resource_usage"] = metrics if not asyncio.iscoroutine(metrics) else await metrics
-                    except Exception as e:
-                        status["resource_usage"] = {"error": str(e)}
-                else:
-                    status["resource_usage"] = {"error": "Resource monitor not available"}
-            except Exception as e:
-                status["resource_usage"] = {"error": str(e)}
-        
-        if performance_metrics:
-            try:
-                # PerformanceMetrics doesn't have get_summary method, use placeholder
-                status["performance_summary"] = {"status": "placeholder", "message": "Performance summary not available"}
-            except Exception as e:
-                status["performance_summary"] = {"error": str(e)}
-        
-        return status
-        
+
     except Exception as e:
-        logger.error(f"Failed to get optimization status: {e}")
-        return {"error": str(e), "optimization_enabled": False}
+        logger.error("Failed to get optimization status", extra={"error_type": type(e).__name__})
+        return {"error": _PERFORMANCE_ERROR_DETAIL, "optimization_enabled": False}
 
 
-@router.post("/optimization/audit")
+@router.post(
+    "/optimization/audit",
+    dependencies=[Depends(_require_platform_optimization_admin)],
+)
 async def run_performance_audit():
     """Run a comprehensive performance audit."""
     try:
-        from ai_karen_engine.audit.performance_auditor import PerformanceAuditor
+        from tools.performance_auditor import PerformanceAuditor
         
         auditor = PerformanceAuditor()
         await auditor.initialize()
@@ -591,120 +569,14 @@ async def run_performance_audit():
         }
         
     except Exception as e:
-        logger.error(f"Performance audit failed: {e}")
-        return {"success": False, "error": str(e)}
+        logger.error("Performance audit failed", extra={"error_type": type(e).__name__})
+        return {"success": False, "error": _PERFORMANCE_ERROR_DETAIL}
 
 
-@router.post("/optimization/trigger")
-async def trigger_optimization():
-    """Trigger performance optimization actions."""
-    try:
-        from ai_karen_engine.server.optimized_startup import get_lifecycle_manager
-        
-        lifecycle_manager = get_lifecycle_manager()
-        if not lifecycle_manager:
-            raise HTTPException(
-                status_code=503,
-                detail="Performance optimization not enabled or not available"
-            )
-        
-        # Trigger various optimization actions
-        optimization_results = {}
-        
-        # Service consolidation
-        try:
-            # Get consolidation opportunities first
-            opportunities = lifecycle_manager.identify_consolidation_opportunities()
-            if opportunities:
-                # Use the first available consolidation group
-                first_group = list(opportunities.values())[0]
-                consolidation_report = await lifecycle_manager.consolidate_services(group=first_group)
-            else:
-                consolidation_report = {"message": "No consolidation opportunities available", "status": "none"}
-            optimization_results["service_consolidation"] = consolidation_report
-        except Exception as e:
-            optimization_results["service_consolidation"] = {"error": str(e)}
-        
-        # Resource optimization
-        try:
-            # optimize_resource_usage method doesn't exist, use a placeholder
-            resource_report = {"message": "Resource optimization not implemented", "status": "placeholder"}
-            optimization_results["resource_optimization"] = resource_report
-        except Exception as e:
-            optimization_results["resource_optimization"] = {"error": str(e)}
-        
-        # Idle service cleanup
-        try:
-            # cleanup_idle_services method doesn't exist, use a placeholder
-            cleanup_report = {"message": "Idle cleanup not implemented", "status": "placeholder"}
-            optimization_results["idle_cleanup"] = cleanup_report
-        except Exception as e:
-            optimization_results["idle_cleanup"] = {"error": str(e)}
-        
-        return {
-            "success": True,
-            "timestamp": datetime.now().isoformat(),
-            "optimization_results": optimization_results
-        }
-        
-    except Exception as e:
-        logger.error(f"Performance optimization failed: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@router.get("/optimization/services")
-async def get_service_status():
-    """Get detailed service status and classification."""
-    try:
-        from ai_karen_engine.server.optimized_startup import get_classified_registry
-        
-        registry = get_classified_registry()
-        if not registry:
-            raise HTTPException(
-                status_code=503,
-                detail="Classified service registry not available"
-            )
-        
-        # Get service information by classification
-        services_by_classification = {}
-        for classification in ["essential", "optional", "background"]:
-            try:
-                services = await registry.get_services_by_classification(classification)
-                services_by_classification[classification] = {
-                    name: {
-                        "status": getattr(config, 'status', 'unknown'),
-                        "startup_priority": getattr(config, 'startup_priority', 100),
-                        "resource_requirements": getattr(config, 'resource_requirements', {}),
-                        "dependencies": getattr(config, 'dependencies', []),
-                        "idle_timeout": getattr(config, 'idle_timeout', None)
-                    }
-                    for name, config in services.items()
-                }
-            except Exception as e:
-                services_by_classification[classification] = {"error": str(e)}
-        
-        # Get overall statistics
-        total_services = sum(
-            len(services) if isinstance(services, dict) else 0
-            for services in services_by_classification.values()
-        )
-        
-        return {
-            "services_by_classification": services_by_classification,
-            "summary": {
-                "total_services": total_services,
-                "essential_services": len(services_by_classification.get("essential", {})),
-                "optional_services": len(services_by_classification.get("optional", {})),
-                "background_services": len(services_by_classification.get("background", {}))
-            }
-        }
-        
-    except Exception as e:
-        logger.error(f"Failed to get service status: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@router.post("/optimization/config")
+@router.post(
+    "/optimization/config",
+    dependencies=[Depends(_require_platform_optimization_admin)],
+)
 async def update_optimization_config(config_updates: Dict[str, Any]):
     """Update performance optimization configuration."""
     try:
@@ -731,9 +603,11 @@ async def update_optimization_config(config_updates: Dict[str, Any]):
             "applied_updates": config_updates
         }
         
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.error(f"Failed to update optimization config: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error("Failed to update optimization config", extra={"error_type": type(e).__name__})
+        raise HTTPException(status_code=500, detail=_PERFORMANCE_ERROR_DETAIL)
 
 
 @router.get("/optimization/config")
@@ -756,16 +630,18 @@ async def get_optimization_config():
             "validation_status": config.validate()
         }
         
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.error(f"Failed to get optimization config: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error("Failed to get optimization config", extra={"error_type": type(e).__name__})
+        raise HTTPException(status_code=500, detail=_PERFORMANCE_ERROR_DETAIL)
 
 
 @router.get("/optimization/recommendations")
 async def get_optimization_recommendations():
     """Get current optimization recommendations."""
     try:
-        from ai_karen_engine.audit.performance_auditor import PerformanceAuditor
+        from tools.performance_auditor import PerformanceAuditor
         
         auditor = PerformanceAuditor()
         await auditor.initialize()
@@ -794,5 +670,5 @@ async def get_optimization_recommendations():
         }
         
     except Exception as e:
-        logger.error(f"Failed to get optimization recommendations: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error("Failed to get optimization recommendations", extra={"error_type": type(e).__name__})
+        raise HTTPException(status_code=500, detail=_PERFORMANCE_ERROR_DETAIL)

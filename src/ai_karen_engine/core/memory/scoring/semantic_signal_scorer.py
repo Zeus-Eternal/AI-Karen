@@ -4,11 +4,11 @@ Semantic Signal Scorer for AI Karen Memory System.
 Uses DistilBERT for scoring salience, novelty, and other memory properties.
 """
 
-import logging
+
+from ai_karen_engine.core.logging import get_logger
 
 from ...runtime.resilience import get_safe_stage_runner
 
-from ai_karen_engine.core.logging import get_logger
 logger = get_logger(__name__)
 
 class SemanticSignalScorer:
@@ -36,7 +36,7 @@ class SemanticSignalScorer:
             self._initialized = True
             logger.info("DistilBERT model loaded successfully.")
         except Exception as e:
-            logger.warning(f"Failed to load DistilBERT model: {e}")
+            logger.info(f"Failed to load DistilBERT model: {e}")
 
     def score_salience(self, text: str) -> float:
         """Score how salient or important a text is."""

@@ -1,56 +1,70 @@
-"""
-Projection Manager for AI Karen Memory System.
+"""Projection coordinator for governed AI KAREN memory events.
 
-Orchestrates multiple projection workers to fan out memory events.
+Core coordinates projection workers but does not construct vendor/platform
+implementations. Runtime/platform composition injects the configured workers.
 """
+
+from __future__ import annotations
 
 import asyncio
-from typing import Dict, Any, Optional
+from collections.abc import Mapping
+from typing import Any
+
 from ai_karen_engine.core.logging import get_logger
+from ai_karen_engine.core.runtime.resilience import get_safe_stage_runner
 
 from .base import ProjectionWorker
-from .milvus_worker import MilvusWorker
-from .elastic_worker import ElasticWorker
-from .redis_worker import RedisWorker
-from .leangraph_worker import LeanGraphWorker
-from .duckdb_worker import DuckDBWorker
-from ...runtime.resilience import get_safe_stage_runner
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
+
 
 class ProjectionManager:
-    """Manages the fan-out of memory projections."""
+    """Fan out committed memory events to explicitly injected projections."""
 
-    def __init__(self):
-        self.workers: Dict[str, ProjectionWorker] = {
-            "milvus": MilvusWorker(),
-            "elasticsearch": ElasticWorker(),
-            "redis": RedisWorker(),
-            "leangraph": LeanGraphWorker(),
-            "duckdb": DuckDBWorker()
+    def __init__(self, workers: Mapping[str, ProjectionWorker]) -> None:
+        normalized = {
+            str(name).strip(): worker
+            for name, worker in workers.items()
+            if str(name).strip() and worker is not None
         }
+        if not normalized:
+            raise ValueError("ProjectionManager requires at least one projection worker")
+        self.workers = normalized
         self.safe_runner = get_safe_stage_runner()
 
-    async def project_event(self, event_data: Dict[str, Any], assertion_data: Optional[Dict[str, Any]] = None):
-        """
-        Fan out the event to all registered workers.
-        Uses SafeStageRunner for each projection to ensure isolation and resilience.
-        """
-        event_id = str(event_data.get("event_id"))
-        tenant_id = str(event_data.get("tenant_id"))
-        user_id = str(event_data.get("user_id"))
+    async def project_event(
+        self,
+        event_data: dict[str, Any],
+        assertion_data: dict[str, Any] | None = None,
+    ) -> dict[str, bool]:
+        event_id = str(event_data.get("event_id") or "")
+        tenant_id = str(event_data.get("tenant_id") or "")
+        user_id = str(event_data.get("user_id") or "")
 
         tasks = []
+        names: list[str] = []
         for store_name, worker in self.workers.items():
-            # Use specific flag for each projection store if desired, 
-            # or generic feature flags.
-            flag_name = f"{store_name}_enabled"
-            if store_name == "leangraph":
-                flag_name = "graph_relationships_enabled"
-            elif store_name == "elasticsearch":
-                flag_name = "elasticsearch_hybrid_enabled"
-
-            # Projection task
+            flag_name = (
+                "graph_relationships_enabled"
+                if store_name == "memory_graph"
+                else "memory_learning_enabled"
+            )
+            # A disabled optional projection is not a failed projection.
+            # Do not invoke a fallback or report failure for a policy skip.
+            # The shared SafeStageRunner still governs enabled execution.
+            if not self.safe_runner.flags.is_enabled(
+                flag_name, tenant_id, user_id
+            ):
+                logger.info(
+                    "memory.projection.skipped_by_policy",
+                    extra={
+                        "event_id": event_id,
+                        "target_store": store_name,
+                        "reason": "projection_feature_disabled",
+                    },
+                )
+                continue
+            names.append(store_name)
             tasks.append(
                 self.safe_runner.run_stage(
                     stage_name=f"{store_name}_projection",
@@ -59,25 +73,34 @@ class ProjectionManager:
                     event_data=event_data,
                     assertion_data=assertion_data,
                     tenant_id=tenant_id,
-                    user_id=user_id
+                    user_id=user_id,
                 )
             )
 
-        # Execute projections concurrently
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-        
-        # Log results
-        for idx, (store_name, _) in enumerate(self.workers.items()):
-            res = results[idx]
-            if isinstance(res, Exception):
-                logger.error(f"Projection to {store_name} failed with exception: {res}")
-            elif res is False:
-                logger.warning(f"Projection to {store_name} returned False (failed/blocked).")
-            else:
-                logger.debug(f"Projection to {store_name} successful for event {event_id}")
+        raw_results = await asyncio.gather(*tasks, return_exceptions=True)
+        results: dict[str, bool] = {}
+        for store_name, value in zip(names, raw_results):
+            if isinstance(value, Exception):
+                logger.error(
+                    "memory.projection.failed",
+                    extra={
+                        "event_id": event_id,
+                        "target_store": store_name,
+                        "error_type": type(value).__name__,
+                    },
+                )
+                results[store_name] = False
+                continue
 
-# Singleton instance
-projection_manager = ProjectionManager()
+            # A projection worker's contract is an explicit boolean.
+            # Structured degradation/fallback payloads are not acknowledgments.
+            results[store_name] = value is True
+            if value is not True:
+                logger.warning(
+                    "memory.projection.blocked_or_failed",
+                    extra={"event_id": event_id, "target_store": store_name},
+                )
+        return results
 
-def get_projection_manager() -> ProjectionManager:
-    return projection_manager
+
+__all__ = ["ProjectionManager"]

@@ -1,0 +1,403 @@
+name: Chat System Burn
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "src/ai_karen_engine/api_routes/chat/**"
+      - "src/ai_karen_engine/core/runtime/**"
+      - "src/ai_karen_engine/core/cortex/**"
+      - "src/ai_karen_engine/core/memory/**"
+      - "src/ai_karen_engine/core/intelligence/**"
+      - "src/ai_karen_engine/core/model_runtime/**"
+      - "src/ai_karen_engine/llm_orchestrator.py"
+      - "tests/core/model_runtime/test_legacy_preload_no_inference.py"
+      - "tests/core/model_runtime/test_provider_completion_integrity.py"
+      - "tests/core/model_runtime/test_vllm_host_cancellation_proof.py"
+      - "scripts/ci/vllm_host_cancellation_proof.py"
+      - ".github/workflows/kchat-host-vllm-cancellation-acceptance.yml"
+      - "src/ai_karen_engine/core/expression/**"
+      - "tests/core/expression/**"
+      - "src/ai_karen_engine/core/langgraph_orchestrator/**"
+      - "src/ai_karen_engine/platform/memory/**"
+      - "src/ai_karen_engine/persistence/**"
+      - "src/ai_karen_engine/core/logging/**"
+      - "src/ai_karen_engine/server/logging_setup.py"
+      - "tests/core/logging/test_redaction.py"
+      - "src/ai_karen_engine/auth/**"
+      - "src/ai_karen_engine/services/auth/**"
+      - "src/ai_karen_engine/services/response/**"
+      - "tests/services/test_runtime_search_citation_validator.py"
+      - "src/ai_karen_engine/api_routes/auth/**"
+      - "src/ui_launchers/Karen-AI-Theme/src/components/chat/**"
+      - "src/ui_launchers/Karen-AI-Theme/src/lib/chat-response.ts"
+      - "tests/core/runtime/**"
+      - "tests/core/cortex/**"
+      - "tests/core/memory/**"
+      - "tests/core/intelligence/**"
+      - "tests/platform/memory/**"
+      - "tests/api_routes/test_profile_correction_ingress.py"
+      - "tests/architecture/test_*chat*.py"
+      - "tests/architecture/test_*stream*.py"
+      - "tests/architecture/test_*response*.py"
+      - "tests/architecture/test_*tenant*.py"
+      - "tests/architecture/test_*langgraph*.py"
+      - "tests/integration/test_chat_*.py"
+      - "tests/services/database/repositories/test_composer_attachment_references.py"
+      - "tests/api_routes/test_composer_drafts.py"
+      - "src/ai_karen_engine/services/database/repositories/*conversation_repository.py"
+      - "supabase/migrations/*composer_draft*.sql"
+      - "scripts/ci/start-postgres-container.sh"
+      - "requirements/ci/chat.txt"
+      - ".github/workflows/chat-system-burn.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chat-system-burn-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  chat-system-burn:
+    name: chat-system-burn
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PYTHONPATH: src
+      CHAT_TEST_DATABASE_URL: postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/ai_karen
+
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start authenticated canonical PostgreSQL service
+        env:
+          KAREN_CI_DOCKERHUB_USERNAME: ${{ secrets.KAREN_CI_DOCKERHUB_USERNAME }}
+          KAREN_CI_DOCKERHUB_TOKEN: ${{ secrets.KAREN_CI_DOCKERHUB_TOKEN }}
+          KAREN_CI_POSTGRES_IMAGE: ${{ vars.KAREN_CI_POSTGRES_IMAGE || 'pgvector/pgvector:pg16' }}
+        run: bash scripts/ci/start-postgres-container.sh
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements/ci/*.txt
+
+      - name: Install chat burn dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements/ci/chat.txt
+
+      - name: Prove request target and database diagnostic privacy
+        run: pytest tests/core/logging/test_redaction.py -q
+
+      - name: Compile chat authority surfaces
+        run: |
+          python -m compileall -q \
+            src/ai_karen_engine/core/runtime \
+            src/ai_karen_engine/core/cortex \
+            src/ai_karen_engine/core/expression \
+            src/ai_karen_engine/api_routes/chat \
+            src/ai_karen_engine/llm_orchestrator.py \
+            tests/core/model_runtime/test_legacy_preload_no_inference.py
+
+      - name: Prove KUI-004B4.1 runtime attachment authority and bounded admission
+        run: pytest tests/core/runtime/test_kui004b4_attachment_admission.py -q
+
+      - name: Prove real model response attribution and fail-closed generation
+        run: |
+          pytest -q \
+            tests/core/expression/test_gateway_generation_integrity.py \
+             tests/core/expression/test_gateway_additional_engine_budget.py \
+            tests/core/expression/test_external_endpoint_admission.py \
+            tests/core/expression/test_gateway_selected_provider_precedence.py \
+            tests/core/expression/test_expression_stream_fallback_integrity.py \
+            tests/core/expression/test_gateway_fallbacks.py \
+            tests/core/expression/test_gateway.py
+          pytest -q tests/api_routes/test_provider_health_observed_projection.py tests/core/model_runtime/test_canonical_provider_health_truth.py tests/core/model_runtime/test_provider_completion_integrity.py tests/core/model_runtime/test_provider_execution.py tests/core/model_runtime/test_provider_execution_stream.py tests/core/model_runtime/test_personal_model_transport_grant.py tests/core/model_runtime/test_openai_compatible_client_transport.py tests/core/model_runtime/test_openai_compatible_adapter.py tests/core/model_runtime/test_openai_compatible_client_admission.py tests/core/model_runtime/test_model_execution_truth.py tests/core/model_runtime/test_governed_core_inference_admission.py tests/core/model_runtime/test_legacy_preload_no_inference.py
+          pytest -q tests/services/test_runtime_search_citation_validator.py tests/core/runtime/test_search_answer_runtime_synthesis.py tests/core/runtime/test_grounded_measurement_prompt_contract.py
+          pytest -q tests/regression/test_provider_processing_error_signature.py tests/agent_medusa/test_deepagents_shared_budget_contract.py tests/agent_medusa/test_deepagents_response_ownership.py tests/agent_medusa/test_consumer_reliability_closure.py
+
+      - name: Prove native host cancellation acceptance fails closed without host evidence
+        run: |
+          python -m py_compile scripts/ci/vllm_host_cancellation_proof.py
+          pytest -q tests/core/model_runtime/test_vllm_host_cancellation_proof.py
+
+      - name: Census candidate model execution callers without granting access
+        run: |
+          python scripts/ci/kchat_auth_05b2b_caller_census.py \
+            --root src/ai_karen_engine \
+            --output build/kchat-auth-05b2b-caller-census.json
+          pytest -q tests/core/model_runtime/test_kchat_auth_05b2b_caller_census.py
+
+      - name: Inventory tracked legacy executor references
+        run: |
+          # File names only; response-source labels and test contracts remain
+          # candidates, not proof of active execution or safe deletion.
+          status=0
+          git grep -l -I -E 'ProviderRuntime|provider_runtime|get_provider_runtime' -- . \
+            > build/legacy-provider-runtime-references.txt || status=$?
+          if [ "$status" -gt 1 ]; then exit "$status"; fi
+          cat build/legacy-provider-runtime-references.txt
+          # Include facade aliases and exact source references. Source labels
+          # alone do not establish an executable dependency.
+          status=0
+          git grep -n -I -E 'ProviderRuntime|provider_runtime|get_provider_runtime|ResponseSynthesizer|response_synthesizer|ProviderProcessingError' -- src tests scripts \
+            > build/legacy-provider-runtime-source-lines.txt || status=$?
+          if [ "$status" -gt 1 ]; then exit "$status"; fi
+          status=0
+          git grep -l -I -E 'ResponseSynthesizer|response_synthesizer|ProviderProcessingError' -- . \
+            > build/legacy-response-synthesis-references.txt || status=$?
+          if [ "$status" -gt 1 ]; then exit "$status"; fi
+          cat build/legacy-response-synthesis-references.txt
+
+      - name: Upload read-only model execution caller inventory
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kchat-auth-05b2b-caller-census
+          path: |
+            build/kchat-auth-05b2b-caller-census.json
+            build/legacy-provider-runtime-references.txt
+            build/legacy-provider-runtime-source-lines.txt
+            build/legacy-response-synthesis-references.txt
+          if-no-files-found: ignore
+
+      - name: Prove runtime capabilities and available tools are observed, not invented
+        run: pytest -q tests/core/runtime/test_runtime_self_capability_truth.py
+
+      - name: Verify conversational name and output hygiene contracts
+        run: pytest tests/core/runtime/test_name_response_prompt_contract.py tests/core/runtime/test_conversational_output_hygiene.py tests/core/runtime/test_prompt_turn_order.py -q
+
+      - name: Prove registered prompt recovery and pinned contract integrity
+        run: pytest tests/core/runtime/test_prompt_registry_recovery.py -v
+
+      - name: Prove personal recall intent invariance under emotional phrasing
+        run: pytest tests/core/cortex/test_personal_recall_nuance_normalization.py tests/core/cortex/test_personal_recall_degraded_routing.py -q
+
+      - name: Verify volunteered personal fact acknowledgment contract
+        run: pytest tests/core/runtime/test_volunteered_fact_acknowledgment.py -q
+
+      - name: Prove personal recall search query invariance
+        run: pytest tests/core/runtime/test_personal_memory_retrieval_query.py -q
+
+      - name: Verify conversation reference resolution
+        run: pytest tests/core/runtime/test_discourse_profile_reference.py -q
+
+      - name: Burn generic personal preference formation and queries
+        run: pytest tests/core/memory/test_generic_favorite_semantics.py tests/core/memory/test_favorite_color_memory_classification.py tests/core/intelligence/test_profile_attribute_interpretation.py tests/core/memory/test_semantic_memory_classifier.py tests/core/memory/test_open_personal_relation_semantics.py -q
+
+      - name: Prove model-generated memory candidate evidence boundary
+        run: pytest tests/core/intelligence/test_model_memory_candidate_evidence.py -q
+
+      - name: Burn governed belief-state projection contract
+        run: pytest tests/core/memory/test_belief_resolution.py tests/core/memory/test_profile_belief_projection.py tests/core/memory/test_profile_projection_identity.py -q
+
+      - name: Prove authenticated correction ingress preserves user evidence
+        run: pytest tests/api_routes/test_profile_correction_ingress.py tests/platform/memory/test_semantic_user_state_projection.py -q
+
+      - name: Burn authorized conversation personal-fact grounding
+        run: pytest tests/core/runtime/test_conversation_personal_sufficiency.py -q
+
+      - name: Burn durable memory write-read truth and scope binding
+        run: pytest tests/core/runtime/test_memory_write_recall_truth.py -q
+
+      - name: Burn trusted SET cardinality and scoped personal recall
+        run: pytest tests/core/runtime/test_personal_evidence_cardinality.py tests/core/runtime/test_runtime_evidence_resolution.py -q
+
+      - name: Prove CORTEX governed contextual personal query semantics
+        run: pytest tests/core/runtime/test_governed_profile_query_scope.py tests/core/intelligence/test_profile_attribute_interpretation.py -q
+
+      - name: Verify upbringing and inverted name recall
+        run: pytest tests/core/runtime/test_upbringing_and_inverted_name_recall.py -q
+
+      - name: Verify profile summaries and upbringing intent
+        run: pytest tests/core/runtime/test_profile_summary_and_upbringing_intent.py -q
+
+      - name: Verify upbringing routing and no fabricated biography
+        run: pytest tests/core/cortex/test_personal_recall_degraded_routing.py tests/core/runtime/test_evidence_sufficiency.py -q
+
+      - name: Verify canonical chat ingress and grounded response parity
+        run: pytest tests/architecture/test_chat_stream_route_contract.py -q
+
+      - name: Prove fallback keeps RuntimePolicy scope and shared execution budget
+        run: |
+          pytest -q \
+            tests/core/runtime/test_runtime_fallback_authority.py \
+            tests/core/runtime/test_runtime_fallback_memory.py \
+            tests/core/runtime/test_external_provider_rbac.py
+          pytest -q tests/core/runtime/test_chat_http_recovery_persistence.py
+           pytest -q tests/core/runtime/test_chat_generation_budget.py tests/core/runtime/test_ksi_surface_planning.py
+
+      - name: Prove atomic runtime budget reservations and monotonic expiry
+        run: pytest -q tests/core/runtime/test_execution_budget_meter_integrity.py
+
+      - name: Burn empty and prematurely terminated chat SSE failures
+        run: |
+          # These targeted stream regressions have isolated runtime doubles.
+          # Legacy tests in the same file require a separate DB-backed gate.
+          pytest tests/core/runtime/test_chat_runtime_stream_contract.py -k "status_only_stream or upstream_stream_error or whitespace_only_assistant_stream or partial_content_then_error" -q
+          pytest tests/core/runtime/test_chat_sse_error_contract.py tests/architecture/test_stream_error_diagnostic_contract.py -q
+
+      - name: KIS-GRAPH-01C2R-J observe authenticated HTTP SSE over loopback TCP
+        env:
+          KAREN_CHAT_WIRE_REPORT: build/kis-graph-01c2r-j-http-sse-wire.json
+        run: |
+          pytest tests/core/runtime/test_chat_http_sse_wire_acceptance.py -q -rs \
+            --junitxml=build/kis-graph-01c2r-j-http-sse-wire-junit.xml
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          data = json.loads(Path("build/kis-graph-01c2r-j-http-sse-wire.json").read_text())
+          assert data["status"] == "complete"
+          assert data["real_tcp_http"] is True
+          assert data["signed_jwt_verification"] == "actual"
+          assert data["durable_auth_session_readback"] == "controlled"
+          assert data["chat_runtime_model_stream"] == "controlled"
+          assert data["sse_completed"] == 8
+          assert data["rejected_before_runtime"] == 4
+          assert data["disconnect_finalized"] is True
+          assert data["error_type"] is None
+          assert data["cleanup_error_type"] is None
+          print("Authenticated SSE TCP acceptance complete. Model/session storage are controlled.")
+          PY
+
+      - name: Preserve sanitized HTTP SSE wire acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kis-graph-01c2r-j-http-sse-wire
+          path: |
+            build/kis-graph-01c2r-j-http-sse-wire.json
+            build/kis-graph-01c2r-j-http-sse-wire-junit.xml
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Deep-smoke terminal parity across SSE NDJSON Copilot and WebSocket
+        run: pytest tests/core/runtime/test_chat_transport_terminal_parity.py -q
+
+      - name: Verify personal recall execution provenance
+        run: pytest tests/core/runtime/test_personal_recall_provenance_metadata.py -q
+
+      - name: Verify consumer recall provenance visibility
+        run: pytest tests/architecture/test_chat_ui_recall_provenance.py -q
+
+      - name: Verify response lifecycle ownership boundaries
+        run: pytest tests/architecture/test_response_lifecycle_ownership_contract.py -q
+
+      - name: Verify authorized identity summary synthesis
+        run: pytest tests/core/runtime/test_grounded_response_composer.py -q
+
+      - name: Verify LangGraph response policy ownership
+        run: pytest tests/architecture/test_langgraph_response_policy_authority.py -q
+
+      - name: Run chat architecture contract
+        run: pytest src/ai_karen_engine/api_routes/chat/tests/test_chat_runtime_contract.py -q
+
+      - name: Run chat runtime adversarial burn
+        run: |
+          set -o pipefail
+          pytest src/ai_karen_engine/api_routes/chat/tests/test_chat_runtime_burn_contract.py -vv 2>&1 | tee chat-runtime-adversarial-burn.log
+
+      - name: Upload adversarial burn diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chat-runtime-adversarial-burn
+          path: chat-runtime-adversarial-burn.log
+          if-no-files-found: ignore
+
+      - name: Run chat concurrency burn
+        run: pytest src/ai_karen_engine/api_routes/chat/tests/test_chat_runtime_concurrency_burn.py -q
+
+      - name: Run durable transcript continuity and tenant isolation proof
+        run: pytest tests/integration/test_chat_transcript_continuity.py -q
+
+      - name: KIS-GRAPH-01C2R-K prove real PostgreSQL auth, SSE and transcript
+        env:
+          KAREN_TEST_DISPOSABLE_DATABASE: "1"
+          KAREN_CHAT_AUTH_TRANSCRIPT_REPORT: build/kis-graph-01c2r-k-auth-transcript.json
+        run: |
+          pytest tests/integration/test_chat_http_sse_auth_transcript_postgres.py -q -rs \
+            --junitxml=build/kis-graph-01c2r-k-auth-transcript-junit.xml
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          report = json.loads(Path("build/kis-graph-01c2r-k-auth-transcript.json").read_text())
+          assert report["status"] == "complete"
+          assert report["jwt_authority"] == "real_secure_auth_middleware"
+          assert report["durable_session_authority"] == "real_auth_service_postgresql"
+          assert report["transcript_authority"] == "real_conversation_runtime_gateway_postgresql"
+          assert report["model_tokens"] == "controlled_fixture"
+          assert report["authorization_denials"] == 4
+          assert report["completed_streams"] == 2
+          assert report["disconnect_finalized"] is True
+          assert report["aborted_transcript_rows"] == 0
+          assert report["retry_committed_pair"] is True
+          assert report["tenant_history_isolation"] is True
+          assert report["durable_message_rows"] == 8
+          assert report["real_chat_runtime_executed"] is True
+          assert report["runtime_policy_issuance"] == "real_runtime_policy"
+          assert report["model_worker"] == "controlled_in_process_async_task"
+          assert report["model_worker_cancelled_after_http_disconnect"] is True
+          assert report["cancelled_runtime_transcript_rows"] == 0
+          assert report["runtime_completed_streams"] == 2
+          assert report["runtime_tenant_history_isolation"] is True
+          assert isinstance(report["worker_cancel_observed_ms"], (int, float))
+          assert report["worker_cancel_observed_ms"] >= 0
+          assert report["checked_out_after_cleanup"] == 0
+          assert report["error_type"] is None
+          assert report["cleanup_error_type"] is None
+          print("Real PostgreSQL auth, ChatRuntime, SSE and worker-cancellation proof passed; model generation is controlled.")
+          PY
+
+      - name: Preserve KIS-GRAPH-01C2R-K sanitized live SQL and HTTP evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kis-graph-01c2r-k-live-auth-transcript
+          path: |
+            build/kis-graph-01c2r-k-auth-transcript.json
+            build/kis-graph-01c2r-k-auth-transcript-junit.xml
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Prove private error redaction through runtime and HTTP boundaries
+        run: pytest tests/core/runtime/test_conversation_runtime_gateway.py tests/architecture/test_chat_error_transport_authority.py tests/architecture/test_error_transport_authority.py tests/architecture/test_consumer_privacy_authority.py tests/api_routes/chat/test_conversation_structured_content_response.py -q
+
+      - name: Prove canonical transcript repository errors redact SQL parameters
+        run: pytest tests/services/database/repositories/test_postgres_conversation_repository_tenant_scope.py -q
+
+      - name: Burn canonical transcript isolation against real PostgreSQL
+        run: pytest tests/integration/test_chat_transcript_postgres_isolation.py -q
+
+      - name: Prove revision-bound composer attachments against PostgreSQL
+        env:
+          KAREN_TEST_DISPOSABLE_DATABASE: "1"
+        run: |
+          pytest -q tests/api_routes/test_composer_drafts.py
+          pytest -q tests/services/database/repositories/test_composer_attachment_references.py
+          pytest -q tests/integration/test_chat_composer_attachment_postgres.py
+
+
+      - name: Run provider authority contract
+        run: pytest tests/architecture/test_provider_chat_authority.py -q
+
+      - name: Run CORTEX authority contract
+        run: pytest tests/architecture/test_cortex_intelligence_authority.py -q
+
+      - name: Run authenticated tenant contract
+        run: |
+          set -o pipefail
+          pytest tests/architecture/test_authenticated_tenant_context_contract.py -vv 2>&1 | tee authenticated-tenant-contract.log
+
+      - name: Upload tenant contract diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: authenticated-tenant-contract
+          path: authenticated-tenant-contract.log
+          if-no-files-found: ignore

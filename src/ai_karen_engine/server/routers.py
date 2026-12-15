@@ -1,481 +1,362 @@
-"""
-Router configuration for Kari FastAPI Server.
-Handles all include_router() wiring without changing route definitions.
+"""Canonical FastAPI router and authentication composition for AI KAREN.
+
+This module is the single application-level router registry. Route modules own
+request schemas and thin ingress handlers; this registry owns mounting and the
+global authenticated-request boundary. Installation-wide model orchestration is
+additionally admin-scoped here so a normal consumer session cannot mutate the
+shared runtime.
 """
 
-import os
+from __future__ import annotations
+
 import importlib
 import logging
-from typing import Optional, Any, Callable, Type, cast
-from fastapi import FastAPI, HTTPException, APIRouter
-from fastapi.responses import JSONResponse, Response as FastAPIResponse
+from dataclasses import dataclass
+from typing import Any, Iterable
 
-from .config import Settings
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
 
-
-def _ensure_asgi_response(response: FastAPIResponse) -> FastAPIResponse:
-    """Ensure downstream responses remain ASGI-callable objects."""
-    if callable(response):
-        return response
-
-    logger.error(
-        "⚠️ Downstream handler returned non-callable response type %s; wrapping in JSONResponse",
-        type(response),
-    )
-    return JSONResponse(status_code=500, content={"detail": "Internal Server Error"})
-
-
-def _http_exception_response(exc: HTTPException) -> FastAPIResponse:
-    """Convert HTTPException into a proper ASGI response while preserving headers."""
-    content = {"detail": exc.detail} if exc.detail else {}
-    response = JSONResponse(status_code=exc.status_code, content=content)
-    if exc.headers:
-        for header, value in exc.headers.items():
-            response.headers[header] = value
-    return response
-
-
-logger = logging.getLogger("kari")
-
-# Original route imports
-from ai_karen_engine.api_routes.models.orchestrator import router as ai_router
-from ai_karen_engine.api_routes.monitoring.audit import router as audit_router
-# DEPRECATED: Complex auth system - replaced with simple auth
-# from ai_karen_engine.api_routes.auth import router as auth_router
-# from ai_karen_engine.api_routes.auth_session_routes import router as auth_session_router
-
-# NEW: Simple auth system
-auth_router: Optional[APIRouter] = None
-get_auth_middleware: Optional[Callable[[], Any]] = None
-AuthMiddlewareAuthenticationError: Type[Exception] = Exception
-
-
-class _FallbackAuthenticationError(Exception):
-    """Fallback auth error used when auth middleware module is unavailable."""
-
-    def __init__(self, message: str = "Authentication failed", status_code: int = 401):
-        super().__init__(message)
-        self.message = message
-        self.status_code = status_code
-
-
-try:
-    from ai_karen_engine.api_routes.auth.auth import router as auth_router
-    from ai_karen_engine.auth.auth_middleware import (
-        AuthenticationError,
-        get_auth_middleware,
-    )
-
-    AuthMiddlewareAuthenticationError = AuthenticationError
-
-    logger.info("✅ Auth router imported successfully")
-except ImportError as e:
-    # Fallback - disable auth routes if auth not available
-    auth_router = None
-    get_auth_middleware = None
-    AuthMiddlewareAuthenticationError = _FallbackAuthenticationError
-    logger.warning(f"🚫 Auth system not available - auth routes disabled: {e}")
-from ai_karen_engine.api_routes.tools.code_execution import (
-    router as code_execution_router,
-)
+from ai_karen_engine.api_routes.training.data import router as training_data_router
+from ai_karen_engine.api_routes.agents.runtime import router as agent_runtime_router
+from ai_karen_engine.api_routes.artifacts import router as artifacts_router
+from ai_karen_engine.api_routes.voice import router as voice_router
+from ai_karen_engine.api_routes.auth.auth import router as auth_router
+from ai_karen_engine.api_routes.auth.privacy import router as privacy_router
+from ai_karen_engine.api_routes.automation.approvals import router as approvals_router
+from ai_karen_engine.api_routes.automation.cron import router as automation_cron_router
+from ai_karen_engine.api_routes.automation.jobs import router as automation_jobs_router
+from ai_karen_engine.api_routes.automation.scheduler import router as scheduler_router
+from ai_karen_engine.api_routes.automation.stats import router as automation_stats_router
+from ai_karen_engine.api_routes.automation.tasks import router as tasks_router
+from ai_karen_engine.api_routes.automation.timers import router as personal_timer_router
 from ai_karen_engine.api_routes.chat.conversation import router as conversation_router
-from ai_karen_engine.api_routes.content.communications import (
-    router as communications_center_router,
-)
-
 from ai_karen_engine.api_routes.chat.copilot import router as copilot_router
-from ai_karen_engine.api_routes.system.events import router as events_router
-from ai_karen_engine.api_routes.extensions.extensions import router as extensions_router
-from ai_karen_engine.api_routes.plugins.management import (
-    router as plugin_management_router,
-)
-from ai_karen_engine.api_routes.plugins.store import router as plugin_store_router
-from ai_karen_engine.api_routes.content.attachments import (
-    router as file_attachment_router,
-)
-from ai_karen_engine.api_routes.memory.memory import router as memory_router
-from ai_karen_engine.api_routes.plugins.plugins import router as plugin_router
-from ai_karen_engine.api_routes.plugins.plugins import (
-    public_router as plugin_public_router,
-)
-from ai_karen_engine.api_routes.tools.tools import router as tool_router
-from ai_karen_engine.api_routes.chat.websocket import router as websocket_router
 from ai_karen_engine.api_routes.chat.runtime import router as chat_runtime_router
-from ai_karen_engine.api_routes.models.llm import router as llm_router
+from ai_karen_engine.api_routes.chat.websocket import router as websocket_router
+from ai_karen_engine.api_routes.channels.operator import router as whatsapp_operator_router
+from ai_karen_engine.api_routes.channels.identity import router as whatsapp_identity_router
+from ai_karen_engine.api_routes.channels.identity import telegram_router as telegram_identity_router
+from ai_karen_engine.api_routes.channels.personal_consent import router as personal_channel_consent_router
+from ai_karen_engine.api_routes.channels.retention import router as channel_status_retention_router
+from ai_karen_engine.api_routes.channels.webhooks import (
+    is_native_channel_webhook_path,
+    is_personal_pairing_callback_path,
+    router as native_channel_webhook_router,
+)
+from ai_karen_engine.api_routes.content.communications import router as communications_center_router
+from ai_karen_engine.api_routes.extensions.extensions import router as extensions_router
+from ai_karen_engine.api_routes.memory.control import router as memory_control_router
+from ai_karen_engine.api_routes.memory.memory import router as memory_router
+from ai_karen_engine.api_routes.planner import router as personal_planner_router
+from ai_karen_engine.api_routes.planner import write_router as personal_planner_write_router
+from ai_karen_engine.api_routes.models.model_orchestrator import (
+    get_current_user as model_orchestrator_current_user,
+)
+from ai_karen_engine.api_routes.models.model_orchestrator import router as model_orchestrator_router
+from ai_karen_engine.api_routes.models.orchestrator import router as ai_router
+from ai_karen_engine.api_routes.models.organization import router as model_organization_router
+from ai_karen_engine.api_routes.models.providers import public_router as provider_public_router
 from ai_karen_engine.api_routes.models.providers import router as provider_router
 from ai_karen_engine.api_routes.models.runtime_api import router as runtime_catalog_router
-from ai_karen_engine.api_routes.models.providers import (
-    public_router as provider_public_router,
-)
-from ai_karen_engine.api_routes.system.settings import router as settings_router
-from ai_karen_engine.api_routes.models.settings import (
-    router as model_settings_router,
-)
-from ai_karen_engine.api_routes.shared.error_response import (
-    router as error_response_router,
-)
+from ai_karen_engine.api_routes.models.settings import router as model_settings_router
 from ai_karen_engine.api_routes.monitoring.analytics import router as analytics_router
-from ai_karen_engine.api_routes.agents.integration import (
-    router as agent_integration_router,
-)
-from ai_karen_engine.api_routes.automation.tasks import router as tasks_router
-from ai_karen_engine.api_routes.automation.jobs import (
-    router as automation_jobs_router,
-)
-from ai_karen_engine.api_routes.automation.cron import router as automation_cron_router
+from ai_karen_engine.api_routes.monitoring.audit import router as audit_router
 from ai_karen_engine.api_routes.monitoring.health import router as health_router
-from ai_karen_engine.api_routes.models.management import (
-    router as model_management_router,
-)
-from ai_karen_engine.api_routes.automation.scheduler import router as scheduler_router
+from ai_karen_engine.api_routes.monitoring.performance import router as performance_router
+from ai_karen_engine.api_routes.monitoring.validation import router as validation_metrics_router
+from ai_karen_engine.api_routes.plugins.plugins import public_router as plugin_public_router
+from ai_karen_engine.api_routes.plugins.plugins import router as plugin_router
+from ai_karen_engine.api_routes.plugins.store import router as plugin_store_router
 from ai_karen_engine.api_routes.public.public import router as public_router
-from ai_karen_engine.api_routes.models.model_orchestrator import (
-    router as model_orchestrator_router,
-)
-from ai_karen_engine.api_routes.monitoring.validation import (
-    router as validation_metrics_router,
-)
-from ai_karen_engine.api_routes.monitoring.performance import router as performance_routes
-from ai_karen_engine.api_routes.models.organization import (
-    router as model_organization_router,
-)
-from ai_karen_engine.api_routes.users.profile import router as user_profile_router
+from ai_karen_engine.api_routes.shared.error_response import router as error_response_router
+from ai_karen_engine.api_routes.system.events import router as events_router
+from ai_karen_engine.api_routes.system.settings import router as settings_router
+from ai_karen_engine.api_routes.system.system import router as system_router
+from ai_karen_engine.api_routes.tools.code_execution import router as code_execution_router
+from ai_karen_engine.api_routes.tools.tools import router as tool_router
 from ai_karen_engine.api_routes.users.persona import router as user_persona_router
-from ai_karen_engine.api_routes.users.preferences import (
-    router as user_preferences_router,
-)
-from ai_karen_engine.api_routes.users.data import router as user_data_router
+from ai_karen_engine.api_routes.users.profile import router as user_profile_router
+from ai_karen_engine.api_routes.users.progress import router as user_progress_router
 from ai_karen_engine.api_routes.users.users import router as users_router
-
-training_data_router: Optional[APIRouter] = None
-try:
-    from ai_karen_engine.api_routes.training.data import (
-        router as training_data_router,
-    )
-
-    TRAINING_DATA_AVAILABLE = True
-except ImportError as e:
-    training_data_router = None
-    TRAINING_DATA_AVAILABLE = False
-    logger.warning(f"🚫 Training data routes not available: {e}")
-from ai_karen_engine.api_routes.auth.privacy import router as privacy_router
-from ai_karen_engine.api_routes.admin.runtime import router as maintenance_router
+from ai_karen_engine.auth.auth_middleware import AuthenticationError, get_auth_middleware
+from ai_karen_engine.core.security.auth_config import (
+    DevelopmentIdentityConfigurationError,
+    auth_config,
+)
 from ai_karen_engine.extensions.platform.api_routes.ui_materialization_routes import (
     router as ui_materialization_router,
 )
 
+logger = logging.getLogger(__name__)
 
-# Multi-modal and AI enhancement routes
-multimodal_router: Optional[Any] = None
-ai_enhancement_router: Optional[Any] = None
-MULTIMODAL_AVAILABLE = False
 
-try:
-    from ai_karen_engine.api_routes.content.multimodal import router as multimodal_router
-    from ai_karen_engine.api_routes.models.ai import router as ai_enhancement_router
-
-    MULTIMODAL_AVAILABLE = True
-    logger.info("✅ Multi-modal and AI enhancement routers imported successfully")
-except ImportError as e:
-    MULTIMODAL_AVAILABLE = False
-    logger.warning(f"🚫 Multi-modal routes not available: {e}")
-
-# Extension monitoring system
-monitoring_router: Optional[Any] = None
-try:
-    monitoring_module = importlib.import_module(
-        "ai_karen_engine.monitoring.extensions.extension_monitoring_api"
-    )
-    candidate_router = getattr(monitoring_module, "monitoring_router", None)
-    if isinstance(candidate_router, APIRouter):
-        monitoring_router = candidate_router
-        EXTENSION_MONITORING_AVAILABLE = True
-        logger.info("✅ Extension monitoring router imported successfully")
+def _principal_roles(principal: Any) -> set[str]:
+    if isinstance(principal, dict):
+        raw_roles = principal.get("roles") or []
     else:
-        EXTENSION_MONITORING_AVAILABLE = False
-        logger.warning("🚫 Extension monitoring module found but router is invalid")
-except Exception as e:
-    # Temporary fallback for in-flight migration paths.
-    try:
-        monitoring_module = importlib.import_module(
-            "ai_karen_engine.server.extension_monitoring_api"
+        raw_roles = getattr(principal, "roles", []) or []
+    return {str(role).strip().lower() for role in raw_roles if str(role).strip()}
+
+
+async def require_runtime_admin(request: Request) -> Any:
+    """Fail closed for installation-wide runtime/model management."""
+    principal = getattr(request.state, "user", None)
+    if not principal:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    if not _principal_roles(principal).intersection({"admin", "super_admin"}):
+        raise HTTPException(
+            status_code=403,
+            detail="Administrator access is required for runtime model management",
         )
-        candidate_router = getattr(monitoring_module, "monitoring_router", None)
-        if isinstance(candidate_router, APIRouter):
-            monitoring_router = candidate_router
-            EXTENSION_MONITORING_AVAILABLE = True
-            logger.info(
-                "✅ Extension monitoring router imported via legacy fallback path"
-            )
-        else:
-            monitoring_router = None
-            EXTENSION_MONITORING_AVAILABLE = False
-            logger.warning(
-                "🚫 Extension monitoring module found via fallback but router is invalid"
-            )
-    except Exception as legacy_error:
-        monitoring_router = None
-        EXTENSION_MONITORING_AVAILABLE = False
-        logger.warning(
-            "🚫 Extension monitoring not available: canonical import error=%s; fallback import error=%s",
-            e,
-            legacy_error,
-        )
+    return principal
 
 
-def wire_routers(app: FastAPI, settings: Settings) -> None:
-    """Wire all routers to the FastAPI app with simplified auth system"""
+@dataclass(frozen=True)
+class RouterSpec:
+    """Declarative router registration contract."""
 
-    logger.info("🔧 Starting router wiring...")
+    router: APIRouter
+    prefix: str = ""
+    tags: tuple[str, ...] = ()
+    dependencies: tuple[Any, ...] = ()
 
-    # NEW: Simple authentication system
-    logger.info(f"🔍 Auth router status: {auth_router is not None}")
-    if auth_router:
-        try:
-            app.include_router(auth_router, prefix="/api", tags=["authentication"])
-            logger.info("🔐 Auth router loaded successfully")
-        except Exception as e:
-            logger.error(f"Failed to include auth router: {e}", exc_info=True)
-    else:
-        logger.warning("🚫 Auth router not available")
 
-    # Environment check for auth mode
-    effective_env = (
-        os.getenv("ENVIRONMENT") or os.getenv("KARI_ENV") or settings.environment
-    ).lower()
-    auth_mode = os.getenv("AUTH_MODE", "production").lower()
-
-    logger.info(f"🔐 Using auth system - AUTH_MODE={auth_mode}")
-
-    # Add auth middleware globally (if available)
-    try:
-        if get_auth_middleware is None:
-            raise ImportError("auth middleware factory not available")
-
-        auth_middleware = get_auth_middleware()
-
-        # Use FastAPI middleware for global auth
-        @app.middleware("http")
-        async def auth_middleware_handler(request, call_next):
-            # Check for development bypass mode first
-            from ai_karen_engine.core.security.auth_config import auth_config
-
-            auth_bypass = auth_config.should_bypass_auth()
-
-            skip_auth_header = request.headers.get("X-Skip-Auth")
-            dev_mode_header = request.headers.get("X-Development-Mode")
-
-            if auth_bypass or (skip_auth_header == "dev" and dev_mode_header == "true"):
-                # Development mode - set mock user context directly
-                mock_user_id = request.headers.get("X-Mock-User-ID", "dev-user")
-                request.state.user = {
-                    "user_id": mock_user_id,
-                    "email": "admin@karen.ai",
-                    "user_type": "developer",
-                    "roles": ["admin", "user"],
-                    "permissions": [
-                        "extension:*",
-                        "chat:write",
-                        "memory:read",
-                        "memory:write",
-                        "admin:*",
-                    ],
-                    "token_id": "dev-token-id",
-                    "tenant_id": "default",
-                }
-                logger.info(
-                    f"🔓 Middleware bypass: auth_bypass={auth_bypass}, mock_user_id={mock_user_id}, path={request.url.path}"
-                )
-            else:
-                # Primary skip auth for public endpoints
-                path = str(request.url.path)
-                if (
-                    auth_middleware.is_public_endpoint(path)
-                    or path.startswith("/metrics")
-                    or path.startswith("/health")
-                    or path.startswith("/api/health")
-                    or path == "/api/auth/validate-session"
-                ):
-                    response = await call_next(request)
-                    return _ensure_asgi_response(response)
-
-                # For protected endpoints, authenticate and add user to request state
-                try:
-                    authenticate_request = getattr(
-                        auth_middleware, "authenticate_request", None
-                    )
-                    if callable(authenticate_request):
-                        user_data = await authenticate_request(request)
-                    else:
-                        user_data = await auth_middleware.get_current_user(request)
-                    request.state.user = user_data
-                except HTTPException as exc:
-                    logger.warning(
-                        "🚫 Authentication failed for %s %s: %s",
-                        request.method,
-                        request.url.path,
-                        exc.detail,
-                    )
-                    return _http_exception_response(exc)
-                except AuthMiddlewareAuthenticationError as exc:
-                    # If it's an extension endpoint, we might want to allow guest access
-                    if request.url.path.startswith("/api/extensions"):
-                        request.state.user = {
-                            "user_id": "guest",
-                            "email": "guest@karen.ai",
-                            "user_type": "user",
-                            "permissions": ["extension:read"],
-                            "tenant_id": "default",
-                            "authenticated": False
-                        }
-                    else:
-                        # Handle specific authentication errors
-                        status_code = int(getattr(exc, "status_code", 401))
-                        message = str(getattr(exc, "message", str(exc)))
-                        logger.warning(
-                            "🚫 Authentication error for %s %s: %s",
-                            request.method,
-                            request.url.path,
-                            message,
-                        )
-                        return _http_exception_response(
-                            HTTPException(status_code=status_code, detail=message)
-                        )
-                except Exception as exc:
-                    # If it's an extension endpoint, we might want to allow guest access
-                    if request.url.path.startswith("/api/extensions"):
-                        request.state.user = {
-                            "user_id": "guest",
-                            "email": "guest@karen.ai",
-                            "user_type": "user",
-                            "permissions": ["extension:read"],
-                            "tenant_id": "default",
-                            "authenticated": False
-                        }
-                    else:
-                        # Log unexpected authentication errors with full context
-                        logger.exception(
-                            "⚠️ Unexpected error during authentication for %s %s: %s",
-                            request.method,
-                            request.url.path,
-                            str(exc),
-                        )
-                        # Return 401 instead of 500 if possible to avoid terminal UI errors
-                        return _http_exception_response(
-                            HTTPException(
-                                status_code=401,
-                                detail=f"Authentication service error: {str(exc)}",
-                            )
-                        )
-
-            response = await call_next(request)
-            return _ensure_asgi_response(response)
-
-        logger.info("🔐 Auth middleware loaded successfully")
-    except ImportError:
-        logger.warning("🚫 Auth middleware not available")
-
-    # Core API routers
-    app.include_router(events_router, prefix="/api/events", tags=["events"])
-    app.include_router(websocket_router, prefix="/api/ws", tags=["websocket"])
-    app.include_router(analytics_router, prefix="/api/analytics", tags=["analytics"])
-    app.include_router(
+CORE_ROUTERS: tuple[RouterSpec, ...] = (
+    RouterSpec(training_data_router, tags=("training-data",)),
+    RouterSpec(auth_router, "/api", ("authentication",)),
+    RouterSpec(native_channel_webhook_router, tags=("communication-channels",)),
+    RouterSpec(personal_channel_consent_router, tags=("communication-channels",)),
+    RouterSpec(whatsapp_operator_router, tags=("communication-channels",)),
+    RouterSpec(whatsapp_identity_router, tags=("communication-channels",)),
+    RouterSpec(telegram_identity_router, tags=("communication-channels",)),
+    RouterSpec(channel_status_retention_router, tags=("communication-channels",)),
+    RouterSpec(events_router, "/api/events", ("events",)),
+    RouterSpec(websocket_router, "/api/ws", ("websocket",)),
+    RouterSpec(analytics_router, "/api/analytics", ("analytics",)),
+    RouterSpec(
         communications_center_router,
-        prefix="/api/communications-center",
-        tags=["communications-center"],
+        "/api/communications-center",
+        ("communications-center",),
+    ),
+    RouterSpec(privacy_router, "/api", ("privacy",)),
+    RouterSpec(ai_router, "/api/ai", ("ai",)),
+    RouterSpec(agent_runtime_router, tags=("agent-runtime",)),
+    RouterSpec(tasks_router, tags=("tasks",)),
+    RouterSpec(personal_timer_router, tags=("personal-timers",)),
+    RouterSpec(approvals_router, tags=("approvals",)),
+    RouterSpec(automation_jobs_router, "/api", ("automation-jobs",)),
+    RouterSpec(automation_cron_router, "/api", ("automation-cron",)),
+    RouterSpec(automation_stats_router, "/api", ("automation-stats",)),
+    RouterSpec(memory_router, "/api/memory", ("memory",)),
+    RouterSpec(memory_control_router, "/api", ("memory-control",)),
+    RouterSpec(user_persona_router, "/api/personas", ("personas",)),
+    RouterSpec(copilot_router, "/api/copilot", ("copilot",)),
+    RouterSpec(conversation_router, "/api/conversations", ("conversations",)),
+    RouterSpec(artifacts_router, "/api/artifacts", ("artifacts",)),
+    RouterSpec(voice_router),
+    RouterSpec(plugin_router, "/api/plugins", ("plugins",)),
+    RouterSpec(plugin_store_router, "/api", ("plugin-store",)),
+    RouterSpec(plugin_public_router, tags=("plugins-public",)),
+    RouterSpec(tool_router, "/api/tools", ("tools",)),
+    RouterSpec(audit_router, "/api/audit", ("audit",)),
+    RouterSpec(extensions_router, "/api/extensions", ("extensions",)),
+    RouterSpec(ui_materialization_router, tags=("ui-materialization",)),
+    RouterSpec(code_execution_router, "/api/code", ("code",)),
+    RouterSpec(chat_runtime_router, "/api", ("chat-runtime",)),
+    RouterSpec(provider_router, "/api/providers", ("providers",)),
+    RouterSpec(runtime_catalog_router, "/api", ("runtime",)),
+    RouterSpec(provider_public_router, "/api/public/providers", ("public-providers",)),
+    RouterSpec(user_profile_router, "/api/profiles", ("profiles",)),
+    RouterSpec(user_progress_router, "/api", ("progress",)),
+    RouterSpec(users_router, "/api", ("users",)),
+    RouterSpec(error_response_router, "/api", ("error-response",)),
+    RouterSpec(health_router, "/api", ("health",)),
+    RouterSpec(scheduler_router, tags=("scheduler",)),
+    RouterSpec(public_router, tags=("public",)),
+    RouterSpec(
+        model_orchestrator_router,
+        tags=("model-orchestrator",),
+        dependencies=(Depends(require_runtime_admin),),
+    ),
+    RouterSpec(validation_metrics_router, tags=("validation-metrics",)),
+    RouterSpec(performance_router, tags=("performance",)),
+    RouterSpec(model_organization_router, tags=("model-organization",)),
+    RouterSpec(settings_router),
+    RouterSpec(system_router, "/api/system", ("system",)),
+    RouterSpec(model_settings_router, "/api", ("model-settings",)),
+)
+
+
+OPTIONAL_ROUTERS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
+    (
+        "ai_karen_engine.api_routes.content.multimodal",
+        "router",
+        "",
+        ("multimodal",),
+    ),
+    (
+        "ai_karen_engine.api_routes.models.ai",
+        "router",
+        "",
+        ("ai-enhancement",),
+    ),
+    (
+        "ai_karen_engine.monitoring.extensions.extension_monitoring_api",
+        "monitoring_router",
+        "",
+        ("extension-monitoring",),
+    ),
+)
+
+
+def _http_error(exc: HTTPException) -> JSONResponse:
+    """Translate authentication boundary failures without leaking internals."""
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": exc.detail},
+        headers=dict(exc.headers or {}),
     )
-    if TRAINING_DATA_AVAILABLE and isinstance(training_data_router, APIRouter):
-        app.include_router(training_data_router, tags=["training-data"])
-    else:
-        logger.warning("🚫 Training data router not available")
-    if privacy_router is not None:
+
+
+def configure_authentication_middleware(app: FastAPI) -> None:
+    """Install the fail-closed global authenticated-request boundary."""
+    auth_middleware = get_auth_middleware()
+    # Only delegate preflights when an actual inner CORS middleware will
+    # terminate them. Never grant a session exemption to an OPTIONS handler.
+    cors_installed = any(item.cls is CORSMiddleware for item in app.user_middleware)
+
+    async def authenticate_and_dispatch(request: Request, call_next):
+        path = request.url.path
+
+        if (
+            cors_installed
+            and request.method == "OPTIONS"
+            and "origin" in request.headers
+            and "access-control-request-method" in request.headers
+        ):
+            return await call_next(request)
+
+        if auth_config.should_bypass_auth():
+            try:
+                request.state.user = auth_config.get_dev_user_context()
+            except DevelopmentIdentityConfigurationError as exc:
+                return _http_error(
+                    HTTPException(status_code=503, detail=str(exc))
+                )
+            return await call_next(request)
+
+        if (
+            auth_middleware.is_public_endpoint(path, request.method)
+            or is_native_channel_webhook_path(path, request.method)
+            or is_personal_pairing_callback_path(path, request.method)
+        ):
+            return await call_next(request)
+
+        try:
+            authenticate_request = getattr(
+                auth_middleware,
+                "authenticate_request",
+                None,
+            )
+            if callable(authenticate_request):
+                user_data = await authenticate_request(request)
+            else:
+                user_data = await auth_middleware.get_current_user(request)
+            request.state.user = user_data
+        except HTTPException as exc:
+            logger.warning(
+                "Authentication rejected request",
+                extra={
+                    "method": request.method,
+                    "path": path,
+                    "status_code": exc.status_code,
+                },
+            )
+            return _http_error(exc)
+        except AuthenticationError as exc:
+            status_code = int(getattr(exc, "status_code", 401))
+            message = str(getattr(exc, "message", str(exc)))
+            logger.warning(
+                "Authentication rejected request",
+                extra={
+                    "method": request.method,
+                    "path": path,
+                    "status_code": status_code,
+                },
+            )
+            return _http_error(HTTPException(status_code=status_code, detail=message))
+        except Exception:
+            logger.exception(
+                "Authentication service unavailable",
+                extra={"method": request.method, "path": path},
+            )
+            return _http_error(
+                HTTPException(
+                    status_code=503,
+                    detail="Authentication service unavailable",
+                )
+            )
+
+        return await call_next(request)
+
+    @app.middleware("http")
+    async def canonical_authentication(request: Request, call_next):
+        response = await authenticate_and_dispatch(request, call_next)
+        # Apply at the existing authenticated ingress boundary, not solely
+        # in the route: middleware and dependency rejection precede handlers.
+        if request.url.path.rstrip("/") == "/api/communications-center/inbox/wait":
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
+
+def _include_specs(app: FastAPI, specs: Iterable[RouterSpec]) -> None:
+    for spec in specs:
         app.include_router(
-            cast(APIRouter, privacy_router), prefix="/api", tags=["privacy"]
+            spec.router,
+            prefix=spec.prefix,
+            tags=list(spec.tags) if spec.tags else None,
+            dependencies=list(spec.dependencies) if spec.dependencies else None,
         )
-    else:
-        logger.warning("🚫 Privacy router not available")
-    try:
-        app.include_router(ai_router, prefix="/api/ai", tags=["ai"])
-        logger.info("🤖 AI router loaded successfully")
-    except Exception as e:
-        logger.error(f"Failed to include AI router: {e}", exc_info=True)
-    app.include_router(agent_integration_router, tags=["agents"])
-    app.include_router(tasks_router, tags=["tasks"])
-    app.include_router(automation_jobs_router, prefix="/api", tags=["automation-jobs"])
-    app.include_router(automation_cron_router, prefix="/api", tags=["automation-cron"])
-    app.include_router(memory_router, prefix="/api/memory", tags=["memory"])
-    app.include_router(user_persona_router, prefix="/api/personas", tags=["personas"])
 
-    # Align copilot routes under /api to match frontend expectations
-    app.include_router(copilot_router, prefix="/api/copilot", tags=["copilot"])
-    try:
-        app.include_router(
-            conversation_router, prefix="/api/conversations", tags=["conversations"]
-        )
-        logger.info("💬 Conversation router loaded successfully")
-    except Exception as e:
-        logger.error(f"Failed to include conversation router: {e}", exc_info=True)
-    app.include_router(plugin_router, prefix="/api/plugins", tags=["plugins"])
-    app.include_router(plugin_store_router, prefix="/api", tags=["plugin-store"])
-    app.include_router(plugin_public_router, tags=["plugins-public"])
-    app.include_router(tool_router, prefix="/api/tools", tags=["tools"])
-    # Audit router enabled
-    app.include_router(audit_router, prefix="/api/audit", tags=["audit"])
-    # Extensions router
-    app.include_router(extensions_router, prefix="/api/extensions", tags=["extensions"])
-    app.include_router(
-        plugin_management_router, prefix="/api/plugins", tags=["plugin-management"]
-    )
-    app.include_router(ui_materialization_router, tags=["ui-materialization"])
-    app.include_router(file_attachment_router, prefix="/api/files", tags=["files"])
-    app.include_router(code_execution_router, prefix="/api/code", tags=["code"])
-    app.include_router(chat_runtime_router, prefix="/api", tags=["chat-runtime"])
-    app.include_router(llm_router, prefix="/api/llm", tags=["llm"])
 
-    # Mock provider routes removed for production
-    logger.info("🚫 Mock provider routes disabled for production")
+def _include_optional_routers(app: FastAPI) -> None:
+    for module_name, attribute, prefix, tags in OPTIONAL_ROUTERS:
+        try:
+            module = importlib.import_module(module_name)
+            candidate = getattr(module, attribute, None)
+        except ImportError:
+            logger.info("Optional router unavailable: %s", module_name)
+            continue
 
-    # Provider and model routers
-    app.include_router(provider_router, prefix="/api/providers", tags=["providers"])
-    app.include_router(runtime_catalog_router, prefix="/api", tags=["runtime"])
-    app.include_router(
-        provider_public_router,
-        prefix="/api/public/providers",
-        tags=["public-providers"],
-    )
-    app.include_router(user_profile_router, prefix="/api/profiles", tags=["profiles"])
-    app.include_router(users_router, prefix="/api", tags=["users"])
-    app.include_router(error_response_router, prefix="/api", tags=["error-response"])
-    # Health router already defines a "/health" prefix, so mount it at the API root
-    # to expose endpoints like "/api/health" and "/api/health/degraded-mode".
-    app.include_router(health_router, prefix="/api", tags=["health"])
-    app.include_router(model_management_router, tags=["model-management"])
-    app.include_router(scheduler_router, tags=["scheduler"])
-    app.include_router(public_router, tags=["public"])
-    app.include_router(model_orchestrator_router, tags=["model-orchestrator"])
-    app.include_router(validation_metrics_router, tags=["validation-metrics"])
-    app.include_router(performance_routes, tags=["performance"])
-    app.include_router(model_organization_router, tags=["model-organization"])
-    app.include_router(user_preferences_router)
-    app.include_router(user_data_router, prefix="/api", tags=["user-data"])
-    app.include_router(settings_router)
-    app.include_router(model_settings_router, prefix="/api", tags=["model-settings"])
-    app.include_router(maintenance_router, prefix="/api", tags=["maintenance"])
+        if not isinstance(candidate, APIRouter):
+            logger.warning(
+                "Optional router has invalid contract: %s.%s",
+                module_name,
+                attribute,
+            )
+            continue
+        app.include_router(candidate, prefix=prefix, tags=list(tags))
 
-    # Multi-modal and AI enhancement routes
-    if MULTIMODAL_AVAILABLE:
-        if isinstance(multimodal_router, APIRouter):
-            app.include_router(multimodal_router, tags=["multimodal"])
-            logger.info("🎨 Multi-modal router loaded successfully")
-        if isinstance(ai_enhancement_router, APIRouter):
-            app.include_router(ai_enhancement_router, tags=["ai-enhancement"])
-            logger.info("🧠 AI enhancement router loaded successfully")
-    else:
-        logger.warning("🚫 Multi-modal and AI enhancement routes not available")
 
-    # Extension monitoring system
-    if EXTENSION_MONITORING_AVAILABLE and isinstance(monitoring_router, APIRouter):
-        app.include_router(monitoring_router, tags=["extension-monitoring"])
-        logger.info("📊 Extension monitoring router loaded successfully")
-    else:
-        logger.warning("🚫 Extension monitoring router not available")
+def wire_routers(app: FastAPI, settings: Any) -> None:
+    """Mount canonical routers exactly once and install authentication."""
+    configure_authentication_middleware(app)
+    app.dependency_overrides[model_orchestrator_current_user] = require_runtime_admin
+    _include_specs(app, CORE_ROUTERS)
+    if settings.enable_personal_planner_read_api:
+        app.include_router(personal_planner_router)
+    if settings.enable_personal_planner_write_api:
+        app.include_router(personal_planner_write_router)
+    _include_optional_routers(app)
+    logger.info("Canonical API routers registered")
+
+
+__all__ = [
+    "CORE_ROUTERS",
+    "RouterSpec",
+    "configure_authentication_middleware",
+    "require_runtime_admin",
+    "wire_routers",
+]

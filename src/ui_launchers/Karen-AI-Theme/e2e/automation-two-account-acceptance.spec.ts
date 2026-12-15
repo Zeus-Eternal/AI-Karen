@@ -1,0 +1,406 @@
+import type { Page } from "@playwright/test";
+import { expect, test } from "./fixtures/verified-search-deployment";
+import { signInApprovedKaren } from "./fixtures/approved-karen-login";
+import { phases, parseParticipation, sameParticipation, type ParticipationReadback } from "./fixtures/specialist-evidence";
+import { openAutomationWorkspace } from "./fixtures/automation-workspace-navigation";
+
+/**
+ * Real-host two-account isolation acceptance. Neither data nor credentials are
+ * synthetic. Use two dedicated authorized, sanitized test identities with
+ * existing distinct, marker-named resources. No mutating setup takes place.
+ */
+const enabled = process.env.KAREN_AUTOMATION_TWO_ACCOUNT_ACCEPTANCE === "true";
+const local = process.env.KAREN_LOCAL_CHAT_ACCEPTANCE === "1";
+const base = process.env.KAREN_BASE_URL;
+const accounts = [
+  {
+    email: process.env.KAREN_UX_EMAIL,
+    password: process.env.KAREN_UX_PASSWORD,
+    marker: {
+      task: process.env.KAREN_UX_ACCOUNT_A_TASK_MARKER,
+      job: process.env.KAREN_UX_ACCOUNT_A_JOB_MARKER,
+      cron: process.env.KAREN_UX_ACCOUNT_A_CRON_MARKER,
+    },
+  },
+  {
+    email: process.env.KAREN_UX_ACCOUNT_B_EMAIL,
+    password: process.env.KAREN_UX_ACCOUNT_B_PASSWORD,
+    marker: {
+      task: process.env.KAREN_UX_ACCOUNT_B_TASK_MARKER,
+      job: process.env.KAREN_UX_ACCOUNT_B_JOB_MARKER,
+      cron: process.env.KAREN_UX_ACCOUNT_B_CRON_MARKER,
+    },
+  },
+] as const;
+
+type Kind = "task" | "job" | "cron";
+const workspaces: Array<{
+  kind: Kind; label: string; title: string; endpoint: string; advanced: boolean;
+}> = [
+  { kind: "task", label: "My tasks", title: "Task Management", endpoint: "/api/tasks/", advanced: false },
+  { kind: "job", label: "Jobs", title: "Jobs", endpoint: "/api/automation/jobs/", advanced: true },
+  { kind: "cron", label: "Cron Jobs", title: "Cron Job Assignments", endpoint: "/api/automation/cron", advanced: true },
+];
+
+test.use({ trace: "off", screenshot: "off", video: "off" });
+
+function requireApprovedOrigin(): string {
+  if (!base) throw new Error("KAREN_BASE_URL must be a separately approved host.");
+  const url = new URL(base);
+  if (url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
+    throw new Error("The approved host must be an origin without embedded credentials.");
+  }
+  const approvedLoopback = local && process.env.KAREN_CHAT_BOOT_ACCEPTANCE !== "1" &&
+    url.protocol === "http:" && !!url.port &&
+    ["127.0.0.1", "localhost"].includes(url.hostname);
+  const approvedRelease = url.protocol === "https:" && !url.port;
+  if (!approvedLoopback && !approvedRelease) {
+    throw new Error("Only an approved HTTPS origin or explicitly authorized loopback is allowed.");
+  }
+  return url.origin;
+}
+
+function requireSanitizedAccounts() {
+  const values = accounts.flatMap(account => [
+    account.email, account.password, account.marker.task,
+    account.marker.job, account.marker.cron,
+  ]);
+  if (values.some(value => !value || !value.trim())) {
+    throw new Error("Two dedicated sanitized accounts and six existing resource markers are mandatory.");
+  }
+  if (accounts[0].email === accounts[1].email) {
+    throw new Error("The two authenticated accounts must differ.");
+  }
+  for (const kind of ["task", "job", "cron"] as const) {
+    if (accounts[0].marker[kind] === accounts[1].marker[kind]) {
+      throw new Error(`Account-specific ${kind} markers must differ.`);
+    }
+  }
+}
+
+function realResponse(page: Page, endpoint: string, origin: string) {
+  return page.waitForResponse(response => {
+    const url = new URL(response.url());
+    return url.origin === origin && url.pathname === endpoint &&
+      response.request().method() === "GET";
+  }, { timeout: 30_000 });
+}
+
+function markerFromRow(kind: Kind, input: unknown): string {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return "";
+  const record = input as Record<string, unknown>;
+  const chosen = kind === "cron" ? record.taskName ?? record.name : record.name;
+  return typeof chosen === "string" ? chosen : "";
+}
+
+async function inspectCurrentAccount(
+  page: Page, accountIndex: 0 | 1, origin: string,
+): Promise<void> {
+  const account = accounts[accountIndex];
+  const other = accounts[accountIndex === 0 ? 1 : 0];
+  for (const workspace of workspaces) {
+    const pending = realResponse(page, workspace.endpoint, origin);
+    await openAutomationWorkspace(page, workspace.label, workspace.advanced);
+    const response = await pending;
+    expect(response.status(), `${workspace.label} must be a live authenticated 200`).toBe(200);
+    const body: unknown = await response.json();
+    expect(Array.isArray(body), "Backend must return a genuine list").toBe(true);
+    if (!Array.isArray(body)) throw new Error("Unverified backend list.");
+    const values = body.map(row => markerFromRow(workspace.kind, row));
+    const ownMarker = account.marker[workspace.kind]!;
+    const foreignMarker = other.marker[workspace.kind]!;
+    expect(values, `Real ${workspace.kind} data must contain this account's seeded marker`).toContain(ownMarker);
+    expect(values, `Real ${workspace.kind} data must exclude the other account's marker`).not.toContain(foreignMarker);
+
+    const root = page.locator(".karen-automation-workflow");
+    await expect(root.getByRole("heading", { name: workspace.title, exact: true })).toBeVisible();
+    await expect(root.getByText(ownMarker, { exact: false }).first()).toBeVisible();
+    await expect(root.getByText(foreignMarker, { exact: false })).toHaveCount(0);
+    await expect(root.getByText(/could not be verified|Schedules unavailable/i)).toHaveCount(0);
+  }
+}
+
+test("KUI-AUTOMATION: signed-out revocation and real A-to-B data isolation", async ({ page }) => {
+  test.skip(!enabled, "Opt in explicitly with KAREN_AUTOMATION_TWO_ACCOUNT_ACCEPTANCE=true.");
+  test.setTimeout(6 * 60_000);
+  requireSanitizedAccounts();
+  const origin = requireApprovedOrigin();
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  await signInApprovedKaren(page, accounts[0].email!, accounts[0].password!, {
+    allowLocalLoopback: local,
+  });
+  expect(new URL(page.url()).origin).toBe(origin);
+  await inspectCurrentAccount(page, 0, origin);
+
+  await openAutomationWorkspace(page, "My Account", false);
+  await expect(page.getByRole("button", { name: "Sign out", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Sign out", exact: true }).click();
+  await expect(page).toHaveURL(/\/login(?:[?#]|$)/, { timeout: 30_000 });
+  // Revocation is a backend fact; a login redirect alone does not prove it.
+  const status = await page.evaluate(async () => {
+    const response = await fetch("/api/tasks/", {
+      method: "GET",
+      credentials: "same-origin",
+      cache: "no-store",
+    });
+    return response.status;
+  });
+  expect([401, 403], "Signed-out authenticated API must deny reads").toContain(status);
+
+  await signInApprovedKaren(page, accounts[1].email!, accounts[1].password!, {
+    allowLocalLoopback: local,
+  });
+  expect(new URL(page.url()).origin).toBe(origin);
+  await inspectCurrentAccount(page, 1, origin);
+});
+
+/**
+ * ARM-05C.5B: real personal Mission Control readback, using two dedicated
+ * non-admin accounts in the same tenant and pre-existing terminal runs.
+ * No execution creation, receipt seeding, approval or cancellation.
+ */
+const participationEnabled = process.env.KAREN_SPECIALIST_PARTICIPATION_ACCEPTANCE === "true";
+const participationRunIds = [
+  process.env.KAREN_UX_ACCOUNT_A_PARTICIPATION_RUN_ID,
+  process.env.KAREN_UX_ACCOUNT_B_PARTICIPATION_RUN_ID,
+] as const;
+// Expanded lifecycle mode deliberately shares the private participation
+// configuration. It must never silently turn into the original two-run proof.
+const lifecycleEnabled = process.env.KAREN_SPECIALIST_LIFECYCLE_ACCEPTANCE === "true";
+const emptyRunId = process.env.KAREN_UX_ACCOUNT_A_EMPTY_PARTICIPATION_RUN_ID;
+const crossTenantEnabled = process.env.KAREN_SPECIALIST_CROSS_TENANT_ACCEPTANCE === "true";
+const crossTenantAccount = {
+  email: process.env.KAREN_UX_ACCOUNT_C_EMAIL,
+  password: process.env.KAREN_UX_ACCOUNT_C_PASSWORD,
+};
+const crossTenantRunId = process.env.KAREN_UX_ACCOUNT_C_PARTICIPATION_RUN_ID;
+const personalRunsPath = "/api/agent-runtime/my-runs";
+function participationPath(runId: string): string {
+  return personalRunsPath + "/" + encodeURIComponent(runId) + "/participation";
+}
+
+// Use the same first-party bearer as the actual browser API client. Do not
+// export the token from the page, attach it to artifacts, or follow redirects.
+async function scopedParticipationGet(page: Page, origin: string, path: string, authenticated = true): Promise<{ status: number; payload: unknown }> {
+  return page.evaluate(async ({ origin, path, authenticated }) => {
+    const url = new URL(path, window.location.origin);
+    if (window.location.origin !== origin || url.origin !== origin ||
+        (url.pathname !== "/api/auth/validate-session" &&
+          !/^\/api\/agent-runtime\/my-runs\/[A-Za-z0-9_-]{1,128}\/participation$/.test(url.pathname))) {
+      throw new Error("Refusing unapproved participation authorization probe");
+    }
+    const bearer = window.localStorage.getItem("access_token");
+    if (authenticated && !bearer) throw new Error("Authenticated browser bearer missing");
+    if (!authenticated && bearer) throw new Error("Signed-out browser retained its bearer");
+    const response = await window.fetch(url.toString(), {
+      method: "GET", cache: "no-store", credentials: "same-origin", redirect: "error",
+      headers: authenticated ? { Authorization: "Bearer " + bearer } : {},
+    });
+    return { status: response.status, payload: response.ok && authenticated ? await response.json() as unknown : null };
+  }, { origin, path, authenticated });
+}
+
+async function readParticipation(page: Page, origin: string, runId: string, expectedStatus: "recorded" | "empty" = "recorded"): Promise<ParticipationReadback> {
+  const response = await scopedParticipationGet(page, origin, participationPath(runId));
+  expect(response.status, "Owner participation read must return 200").toBe(200);
+  return parseParticipation(response.payload, runId, expectedStatus);
+}
+
+// Pure negative control: synthetic test-only values, no authenticated host.
+test("ARM-05C.5B rejects overbroad receipt projections", () => {
+  const row = {
+    receipt_id: "00000000-0000-5000-8000-000000000001",
+    step_id: "step", specialist_id: "specialist", phase: "completed",
+    observed_at: "2026-01-01T00:00:00Z",
+  };
+  const envelope = {
+    run_id: "run", evidence_status: "recorded", receipts: [row],
+    truncated: false, response_source: "postgres_outcome_records",
+  };
+  expect(parseParticipation(envelope, "run").receipts).toHaveLength(1);
+  expect(() => parseParticipation({ ...envelope, metadata: "test-only" }, "run"))
+    .toThrow("Invalid or unexpected participation envelope");
+  expect(() => parseParticipation({ ...envelope, receipts: [{ ...row, payload: "test-only" }] }, "run"))
+    .toThrow("Invalid or unexpected participation receipt");
+  expect(() => parseParticipation({ ...envelope, receipts: [row, row] }, "run"))
+    .toThrow("Invalid or unexpected participation receipt");
+  const empty = { ...envelope, evidence_status: "empty", receipts: [] };
+  expect(parseParticipation(empty, "run", "empty").receipts).toHaveLength(0);
+  expect(() => parseParticipation(empty, "run")).toThrow("Invalid or unexpected participation envelope");
+  expect(() => parseParticipation({ ...empty, receipts: [row] }, "run", "empty"))
+    .toThrow("Invalid or unexpected participation envelope");
+  expect(() => parseParticipation({ ...empty, truncated: true }, "run", "empty"))
+    .toThrow("Invalid or unexpected participation envelope");
+});
+
+async function verifyParticipationProjection(
+  page: Page, origin: string, own: string, foreign: readonly string[], expected: ParticipationReadback,
+): Promise<void> {
+  const listResponse = realResponse(page, personalRunsPath, origin);
+  await openAutomationWorkspace(page, "Agents", true);
+  const response = await listResponse;
+  expect(response.status(), "Personal execution history must be authenticated").toBe(200);
+  const body = await response.json() as { runs: Array<{ run_id: string; status: string }>; total: number };
+  expect(Array.isArray(body.runs) && body.total === body.runs.length).toBe(true);
+  expect(body.runs.some(run => run.run_id === own && ["completed", "failed", "cancelled", "canceled", "succeeded"].includes(run.status.toLowerCase()))).toBe(true);
+  expect(body.runs.some(run => foreign.includes(run.run_id)), "Foreign runs must not appear in personal history").toBe(false);
+  const root = page.getByTestId("agent-runtime-page");
+  await expect(root.getByRole("heading", { name: "Mission Control", exact: true })).toBeVisible();
+  await expect(root.getByRole("heading", { name: "Mission history", exact: true })).toBeVisible();
+  const list = root.locator('[aria-label="Execution list"]');
+  await expect(list.getByText(own, { exact: true })).toBeVisible();
+  for (const foreignId of foreign) {
+    await expect(list.getByText(foreignId, { exact: true })).toHaveCount(0);
+  }
+  const pending = realResponse(page, participationPath(own), origin);
+  await list.getByRole("button").filter({ has: page.getByText(own, { exact: true }) }).click();
+  const observed = await pending;
+  expect(observed.status()).toBe(200);
+  // Compare the actual UI request with a separate authenticated read.
+  expect(sameParticipation(parseParticipation(await observed.json(), own, expected.evidence_status), expected),
+    "UI request must match independent receipt readback").toBe(true);
+  const region = root.getByRole("region", { name: "Recorded specialist participation" });
+  await expect(region).toBeVisible();
+  await expect(region.getByText(/do not prove inference, external actions, or overall task success/)).toBeVisible();
+  const rows = region.getByRole("listitem");
+  await expect(rows).toHaveCount(expected.receipts.length);
+  const emptyMessage = region.getByText("No durable specialist participation was recorded. Execution status alone does not establish participation.", { exact: true });
+  await expect(region.getByText("Specialist participation evidence is unavailable. Refresh runtime to retry.", { exact: true })).toHaveCount(0);
+  if (expected.evidence_status === "empty") {
+    await expect(emptyMessage).toBeVisible();
+  } else {
+    await expect(emptyMessage).toHaveCount(0);
+    await expect(region.getByText(/A method-entry receipt without a recorded terminal observation does not establish current activity or completion/)).toBeVisible();
+  }
+  for (const [index, row] of expected.receipts.entries()) {
+    const item = rows.nth(index);
+    await expect(item.getByText(row.specialist_id + " · " + phases[row.phase], { exact: true })).toBeVisible();
+    await expect(item.getByText("Step: " + row.step_id, { exact: true })).toBeVisible();
+    await expect(item.locator("time")).toHaveAttribute("datetime", row.observed_at);
+  }
+}
+
+test("ARM-05C.5B real participation receipts survive reload and deny a second account", async ({ page }) => {
+  // Cross-tenant proof supplements, never replaces, both original modes.
+  if (crossTenantEnabled && (!participationEnabled || !lifecycleEnabled)) {
+    throw new Error("Cross-tenant acceptance requires both participation and lifecycle acceptance.");
+  }
+  // Fail closed if an operator requests the extension without its private mode.
+  if (lifecycleEnabled && !participationEnabled) {
+    throw new Error("Lifecycle acceptance requires KAREN_SPECIALIST_PARTICIPATION_ACCEPTANCE=true.");
+  }
+  test.skip(!participationEnabled, "Opt in with KAREN_SPECIALIST_PARTICIPATION_ACCEPTANCE=true.");
+  test.setTimeout((crossTenantEnabled ? 9 : 6) * 60_000);
+  const origin = requireApprovedOrigin();
+  const [a, b] = participationRunIds;
+  if (!a || !b || a === b || !/^[A-Za-z0-9_-]{1,128}$/.test(a) || !/^[A-Za-z0-9_-]{1,128}$/.test(b)
+      || accounts.some(account => !account.email?.trim() || !account.password)
+      || accounts[0].email?.trim().toLowerCase() === accounts[1].email?.trim().toLowerCase()) {
+    throw new Error("Two distinct sanitized accounts and two distinct terminal run IDs are mandatory.");
+  }
+  if (lifecycleEnabled && (!emptyRunId || !/^[A-Za-z0-9_-]{1,128}$/.test(emptyRunId)
+      || emptyRunId === a || emptyRunId === b)) {
+    throw new Error("Lifecycle acceptance requires a third, distinct owned terminal run with verified empty evidence.");
+  }
+  const participants: Array<{
+    index: 0 | 1 | 2;
+    account: { email: string | undefined; password: string | undefined };
+    own: string;
+    foreign: string[];
+  }> = [
+    { index: 0, account: accounts[0], own: a, foreign: [b] },
+    { index: 1, account: accounts[1], own: b, foreign: [a] },
+  ];
+  if (crossTenantEnabled) {
+    const email = crossTenantAccount.email?.trim().toLowerCase();
+    if (!email || !crossTenantAccount.password || !crossTenantRunId || !emptyRunId
+        || !/^[A-Za-z0-9_-]{1,128}$/.test(crossTenantRunId)
+        || [a, b, emptyRunId].includes(crossTenantRunId)
+        || accounts.some(account => account.email?.trim().toLowerCase() === email)) {
+      throw new Error("Cross-tenant acceptance requires a distinct sanitized third account and fourth terminal run.");
+    }
+    participants[0].foreign.push(crossTenantRunId);
+    participants[1].foreign.push(crossTenantRunId, emptyRunId);
+    participants.push({
+      index: 2, account: crossTenantAccount, own: crossTenantRunId,
+      foreign: [a, b, emptyRunId],
+    });
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const observedPhases = new Set<keyof typeof phases>();
+  const forbidden: string[] = [];
+  page.context().on("request", request => {
+    const url = new URL(request.url());
+    if (url.origin !== origin || ["GET", "HEAD", "OPTIONS"].includes(request.method())) return;
+    if (["/api/copilotkit/agent/default/run", "/api/chat", "/api/chat/ag-ui", "/api/chat/stream"].includes(url.pathname)
+        || url.pathname.startsWith("/api/agent-runtime/") || url.pathname.startsWith("/api/admin/agents/")) {
+      forbidden.push(request.method());
+    }
+  });
+  let firstIdentity: { user_id: string; tenant_id: string } | undefined;
+  let secondUserId: string | undefined;
+  for (const { index, account, own, foreign } of participants) {
+    await signInApprovedKaren(page, account.email!, account.password!, { allowLocalLoopback: local });
+    const identityResponse = await scopedParticipationGet(page, origin, "/api/auth/validate-session");
+    expect(identityResponse.status).toBe(200);
+    const envelope = identityResponse.payload as { valid?: boolean; session_valid?: boolean; authenticated?: boolean; user?: { user_id: string; tenant_id: string; roles: string[] } };
+    if (envelope?.valid !== true || envelope.session_valid !== true || envelope.authenticated !== true || !envelope.user) {
+      throw new Error("Canonical session validation was not affirmative");
+    }
+    const identity = envelope.user;
+    expect(typeof identity.user_id === "string" && identity.user_id.length > 0).toBe(true);
+    expect(typeof identity.tenant_id === "string" && !["", "default", "dev-tenant"].includes(identity.tenant_id.toLowerCase())).toBe(true);
+    expect(Array.isArray(identity.roles) && !identity.roles.includes("admin")).toBe(true);
+    if (index === 0) firstIdentity = identity;
+    else if (index === 1) {
+      expect(identity.user_id !== firstIdentity?.user_id).toBe(true);
+      expect(identity.tenant_id === firstIdentity?.tenant_id, "Prove same-tenant owner isolation").toBe(true);
+      secondUserId = identity.user_id;
+    } else {
+      expect(!!firstIdentity && !!secondUserId).toBe(true);
+      expect(identity.user_id !== firstIdentity?.user_id && identity.user_id !== secondUserId).toBe(true);
+      expect(identity.tenant_id !== firstIdentity?.tenant_id, "Prove cross-tenant isolation").toBe(true);
+    }
+    for (const foreignId of foreign) {
+      const denied = await scopedParticipationGet(page, origin, participationPath(foreignId));
+      expect(denied.status, "Authenticated non-owner must receive 404").toBe(404);
+    }
+    const expected = await readParticipation(page, origin, own);
+    // The third account must not substitute for the original lifecycle fixtures.
+    if (index !== 2) {
+      for (const row of expected.receipts) observedPhases.add(row.phase);
+    }
+    await verifyParticipationProjection(page, origin, own, foreign, expected);
+    // Reopen after a fresh document load; selection persistence is not claimed.
+    await page.goto(origin + "/dashboard");
+    expect(sameParticipation(await readParticipation(page, origin, own), expected),
+      "Durable receipt readback must survive reload").toBe(true);
+    await verifyParticipationProjection(page, origin, own, foreign, expected);
+    if (lifecycleEnabled && emptyRunId) {
+      if (index === 0) {
+        const empty = await readParticipation(page, origin, emptyRunId, "empty");
+        await page.goto(origin + "/dashboard");
+        await verifyParticipationProjection(page, origin, emptyRunId, foreign, empty);
+        await page.goto(origin + "/dashboard");
+        expect(sameParticipation(await readParticipation(page, origin, emptyRunId, "empty"), empty),
+          "Verified empty evidence must survive reload").toBe(true);
+        await verifyParticipationProjection(page, origin, emptyRunId, foreign, empty);
+      } else if (index === 1) {
+        const deniedEmpty = await scopedParticipationGet(page, origin, participationPath(emptyRunId));
+        expect(deniedEmpty.status, "Foreign owner must not read even an empty receipt inventory").toBe(404);
+      }
+    }
+    await openAutomationWorkspace(page, "My Account", false);
+    await page.getByRole("button", { name: "Sign out", exact: true }).click();
+    await expect(page).toHaveURL(/\/login(?:[?#]|$)/, { timeout: 30_000 });
+    const signedOut = await scopedParticipationGet(page, origin, participationPath(own), false);
+    expect([401, 403], "Signed-out principal must not read participation").toContain(signedOut.status);
+  }
+  if (lifecycleEnabled) {
+    for (const phase of Object.keys(phases) as Array<keyof typeof phases>) {
+      expect(observedPhases.has(phase), "Approved fixtures must cover " + phase).toBe(true);
+    }
+  }
+  expect(forbidden, "Readback must not submit inference or mutate executions").toEqual([]);
+});

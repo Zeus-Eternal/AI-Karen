@@ -1,12 +1,13 @@
-"""
-Memory Projections Package.
-"""
+"""Backend-neutral memory projection contracts and workers."""
 
-from .manager import get_projection_manager, ProjectionManager
 from .base import ProjectionWorker
+from .hot_state_worker import HotStateWorker
+from .manager import ProjectionManager
+from .memory_graph_worker import MemoryGraphWorker
 
 __all__ = [
-    "get_projection_manager",
+    "HotStateWorker",
+    "MemoryGraphWorker",
     "ProjectionManager",
-    "ProjectionWorker"
+    "ProjectionWorker",
 ]

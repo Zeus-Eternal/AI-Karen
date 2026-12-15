@@ -7,8 +7,6 @@ correlation-aware logging, and circuit breaker support.
 """
 
 import time
-import subprocess
-import sys
 from datetime import datetime, timezone
 from typing import Any, Dict, List
 
@@ -18,6 +16,7 @@ from ai_karen_engine.core.runtime.resilience.connection_health_manager import (
     get_connection_health_manager,
 )
 from ai_karen_engine.monitoring.correlation_service import get_request_id
+from ai_karen_engine.extensions.health import safe_extension_health_error
 from ai_karen_engine.core.logging import (
     get_logger,
     get_structured_logging_service,
@@ -25,7 +24,10 @@ from ai_karen_engine.core.logging import (
 
 logger = get_logger(__name__)
 
-APIRouter, Request = import_fastapi("APIRouter", "Request")
+_HEALTH_FAILURE = "Health check unavailable"
+_EXTENSION_FAILURE = "Extension health unavailable"
+
+APIRouter, HTTPException, Request = import_fastapi("APIRouter", "HTTPException", "Request")
 
 # ---------------------------------------------------------------------------
 # Prometheus metrics with safe fallbacks
@@ -82,7 +84,7 @@ def _collect_health(manager: ConnectionHealthManager) -> Dict[str, Any]:
                 "degraded_features": result.degraded_features,
             }
         except Exception as exc:  # pragma: no cover - defensive
-            services[name] = {"status": "unknown", "error": str(exc)}
+            services[name] = {"status": "unknown", "error": _HEALTH_FAILURE}
     return services
 
 
@@ -145,68 +147,6 @@ def _check_nlp_assets(model_name: str = "en_core_web_sm") -> Dict[str, Any]:
     }
 
 
-async def _install_nlp_assets(model_name: str = "en_core_web_sm") -> Dict[str, Any]:
-    """Attempt to install missing NLP assets on demand."""
-    actions: List[Dict[str, Any]] = []
-
-    try:
-        import spacy
-
-        try:
-            spacy.load(model_name)
-            actions.append(
-                {"asset": f"spacy:{model_name}", "status": "already_present"}
-            )
-        except Exception:
-            result = subprocess.run(
-                [sys.executable, "-m", "spacy", "download", model_name],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            actions.append(
-                {
-                    "asset": f"spacy:{model_name}",
-                    "status": "installed" if result.returncode == 0 else "failed",
-                    "detail": (result.stdout or result.stderr).strip()[-500:],
-                }
-            )
-    except Exception as exc:
-        actions.append(
-            {"asset": f"spacy:{model_name}", "status": "failed", "detail": str(exc)}
-        )
-
-    try:
-        import nltk
-
-        resource_map = {
-            "punkt": "tokenizers/punkt",
-            "stopwords": "corpora/stopwords",
-            "wordnet": "corpora/wordnet",
-        }
-        for name, resource_path in resource_map.items():
-            try:
-                nltk.data.find(resource_path)
-                actions.append({"asset": f"nltk:{name}", "status": "already_present"})
-            except LookupError:
-                ok = nltk.download(name, quiet=True)
-                actions.append(
-                    {
-                        "asset": f"nltk:{name}",
-                        "status": "installed" if ok else "failed",
-                    }
-                )
-    except Exception as exc:
-        actions.append({"asset": "nltk", "status": "failed", "detail": str(exc)})
-
-    status = _check_nlp_assets(model_name)
-    return {
-        "actions": actions,
-        "status": status,
-        "success": status["ready"],
-    }
-
-
 @router.get("")
 async def overall_health(request: Request) -> Dict[str, Any]:
     """Return overall health status for registered services."""
@@ -229,7 +169,7 @@ async def overall_health(request: Request) -> Dict[str, Any]:
     extension_health = {}
     extension_status = "healthy"
     try:
-        from server.extension_health_monitor import get_extension_health_monitor
+        from ai_karen_engine.extensions.health import get_extension_health_monitor
 
         extension_monitor = get_extension_health_monitor()
         if extension_monitor:
@@ -244,11 +184,6 @@ async def overall_health(request: Request) -> Dict[str, Any]:
                 "supporting_services": ext_health["supporting_services"],
             }
             extension_status = ext_health["status"]
-
-            # Update extension metrics
-            extension_monitor.update_extension_metrics(
-                await extension_monitor.check_extension_system_health()
-            )
         else:
             extension_health = {
                 "status": "unknown",
@@ -257,9 +192,10 @@ async def overall_health(request: Request) -> Dict[str, Any]:
             extension_status = "degraded"
     except Exception as e:
         logger.warning(
-            f"Failed to get extension health for overall health endpoint: {e}"
+            "Failed to get extension health for overall health endpoint",
+            extra={"error_type": type(e).__name__},
         )
-        extension_health = {"status": "error", "error": str(e)}
+        extension_health = {"status": "error", "error": _EXTENSION_FAILURE}
         extension_status = "degraded"
 
     # Add extension status to services
@@ -354,44 +290,6 @@ async def _check_local_model_capabilities() -> Dict[str, int]:
     return capabilities
 
 
-def _collect_remote_provider_outages(
-    system_status: Dict[str, Any],
-    registry_service: "ProviderRegistryService",
-) -> List[str]:
-    """Identify remote providers that are currently unavailable."""
-
-    outages: List[str] = []
-    provider_details = system_status.get("provider_details", {})
-
-    try:
-        base_registry = registry_service.base_registry
-
-        for provider_name, detail in provider_details.items():
-            provider_info = base_registry.get_provider_info(provider_name)
-            if not provider_info:
-                continue
-
-            is_remote = bool(provider_info.requires_api_key)
-            if is_remote and not detail.get("is_available", False):
-                outages.append(provider_name)
-    except Exception:
-        # If we fail to inspect provider metadata, fall back to any providers marked unavailable
-        outages.extend(
-            name
-            for name, detail in provider_details.items()
-            if not detail.get("is_available", False)
-        )
-
-    # Deduplicate while preserving order
-    seen = set()
-    ordered_outages = []
-    for name in outages:
-        if name not in seen:
-            seen.add(name)
-            ordered_outages.append(name)
-    return ordered_outages
-
-
 async def _build_degraded_mode_status() -> Dict[str, Any]:
     """Compute the canonical degraded mode status payload."""
 
@@ -403,12 +301,10 @@ async def _build_degraded_mode_status() -> Dict[str, Any]:
 
     # Database check
     try:
-        from ai_karen_engine.services.database_connection_manager import (
-            get_database_manager,
-        )
+        from ai_karen_engine.database.client import get_database_client
 
-        db_manager = get_database_manager()
-        if db_manager.is_degraded():
+        db_client = get_database_client()
+        if db_client.is_degraded():
             degraded_components.append("database")
     except Exception:
         degraded_components.append("database")
@@ -417,7 +313,7 @@ async def _build_degraded_mode_status() -> Dict[str, Any]:
     extension_system_status = {}
     extension_degraded = False
     try:
-        from server.extension_health_monitor import get_extension_health_monitor
+        from ai_karen_engine.extensions.health import get_extension_health_monitor
 
         extension_monitor = get_extension_health_monitor()
         if extension_monitor:
@@ -459,15 +355,16 @@ async def _build_degraded_mode_status() -> Dict[str, Any]:
             degraded_components.append("extensions")
     except Exception as e:
         logger.warning(
-            f"Failed to check extension system health for degraded mode: {e}"
+            "Failed to check extension system health for degraded mode",
+            extra={"error_type": type(e).__name__},
         )
-        extension_system_status = {"status": "error", "error": str(e)}
+        extension_system_status = {"status": "error", "error": _EXTENSION_FAILURE}
         extension_degraded = True
         degraded_components.append("extensions")
 
     # Redis check
     try:
-        from ai_karen_engine.core.memory.redis_connection_manager import get_redis_manager
+        from ai_karen_engine.platform.memory.redis.redis_connection_manager import get_redis_manager
 
         redis_manager = get_redis_manager()
         if redis_manager.is_degraded():
@@ -491,23 +388,23 @@ async def _build_degraded_mode_status() -> Dict[str, Any]:
         provider_service = get_provider_registry_service()
         system_status = provider_service.get_system_status()
 
-        # Remote provider outages (missing keys or unhealthy)
-        remote_provider_outages = _collect_remote_provider_outages(
-            system_status, provider_service
-        )
+        # Project observed outages from the canonical registry. Missing
+        # configuration and local availability failures are not remote outages.
+        remote_provider_outages = list(system_status.get("remote_provider_outages", []))
 
-        # Check orchestrator for working models
+        # Check canonical provider registry for working models
         llm_models_available = 0
         try:
-            from ai_karen_engine.llm_orchestrator import get_orchestrator
-
-            orchestrator = get_orchestrator()
-            available_models = orchestrator.registry.list_models()
-            llm_models_available = len(
-                [m for m in available_models if m.get("status") != "CIRCUIT_BROKEN"]
+            from ai_karen_engine.core.model_runtime.provider_registry_service import (
+                get_provider_registry_service,
             )
+
+            registry = get_provider_registry_service()
+            for provider_name in registry.get_all_provider_names():
+                models = registry.get_registered_models(provider_name, healthy_only=True)
+                llm_models_available += len(models)
         except Exception as exc:
-            logger.debug("Could not check LLM orchestrator models: %s", exc)
+            logger.debug("Could not check provider registry models", extra={"error_type": type(exc).__name__})
 
         # Local capabilities
         from pathlib import Path
@@ -597,13 +494,14 @@ async def _build_degraded_mode_status() -> Dict[str, Any]:
 
         llm_orchestrator_models = 0
         try:
-            from ai_karen_engine.llm_orchestrator import get_orchestrator
-
-            orchestrator = get_orchestrator()
-            available_models = orchestrator.registry.list_models()
-            llm_orchestrator_models = len(
-                [m for m in available_models if m.get("status") != "CIRCUIT_BROKEN"]
+            from ai_karen_engine.core.model_runtime.provider_registry_service import (
+                get_provider_registry_service,
             )
+
+            registry = get_provider_registry_service()
+            for provider_name in registry.get_all_provider_names():
+                models = registry.get_registered_models(provider_name, healthy_only=True)
+                llm_orchestrator_models += len(models)
         except Exception:
             llm_orchestrator_models = 0
 
@@ -732,7 +630,7 @@ async def degraded_mode_status() -> Dict[str, Any]:
     try:
         status = await _build_degraded_mode_status()
     except Exception as exc:  # pragma: no cover - defensive fallback
-        logger.exception("Failed to build degraded mode status: %s", exc)
+        logger.error("Failed to build degraded mode status", extra={"error_type": type(exc).__name__})
         status = {
             "is_active": True,
             "reason": "resource_exhaustion",
@@ -775,7 +673,7 @@ async def extension_system_health(request: Request) -> Dict[str, Any]:
     correlation_id = request.headers.get("X-Correlation-Id") or get_request_id()
 
     try:
-        from server.extension_health_monitor import get_extension_health_monitor
+        from ai_karen_engine.extensions.health import get_extension_health_monitor
 
         extension_monitor = get_extension_health_monitor()
 
@@ -790,13 +688,6 @@ async def extension_system_health(request: Request) -> Dict[str, Any]:
         # Get comprehensive extension health
         health_data = await extension_monitor.get_extension_health_for_api()
 
-        # Update metrics
-        system_health = await extension_monitor.check_extension_system_health()
-        extension_monitor.update_extension_metrics(system_health)
-
-        # Get database performance metrics
-        db_performance = await extension_monitor.get_database_performance_metrics()
-
         duration_ms = (time.time() - start) * 1000
         _record_metrics("extensions", duration_ms)
 
@@ -810,14 +701,13 @@ async def extension_system_health(request: Request) -> Dict[str, Any]:
 
         return {
             **health_data,
-            "database_performance": db_performance,
             "correlation_id": correlation_id,
             "timestamp": time.time(),
             "response_time_ms": duration_ms,
         }
 
     except Exception as e:
-        logger.error(f"Extension health endpoint failed: {e}")
+        logger.error("Extension health endpoint failed", extra={"error_type": type(e).__name__})
         duration_ms = (time.time() - start) * 1000
 
         get_structured_logging_service().log_api_request(
@@ -830,7 +720,7 @@ async def extension_system_health(request: Request) -> Dict[str, Any]:
 
         return {
             "status": "error",
-            "error": str(e),
+            "error": _EXTENSION_FAILURE,
             "correlation_id": correlation_id,
             "timestamp": time.time(),
             "response_time_ms": duration_ms,
@@ -846,7 +736,7 @@ async def individual_extension_health(
     correlation_id = request.headers.get("X-Correlation-Id") or get_request_id()
 
     try:
-        from server.extension_health_monitor import get_extension_health_monitor
+        from ai_karen_engine.extensions.health import get_extension_health_monitor
 
         extension_monitor = get_extension_health_monitor()
 
@@ -886,7 +776,7 @@ async def individual_extension_health(
 
         return {
             "extension": extension_name,
-            "status": metrics.status.value,
+            "status": metrics.health.value,
             "response_time_ms": metrics.response_time_ms,
             "uptime_seconds": metrics.uptime_seconds,
             "error_count": metrics.error_count,
@@ -896,8 +786,8 @@ async def individual_extension_health(
             "api_calls_per_minute": metrics.api_calls_per_minute,
             "memory_usage_mb": metrics.memory_usage_mb,
             "cpu_usage_percent": metrics.cpu_usage_percent,
-            "last_check": metrics.last_check.isoformat(),
-            "error": metrics.error,
+            "last_check": metrics.last_check.isoformat() if metrics.last_check else None,
+            "error": safe_extension_health_error(metrics.error),
             "correlation_id": correlation_id,
             "timestamp": time.time(),
             "check_duration_ms": duration_ms,
@@ -905,7 +795,8 @@ async def individual_extension_health(
 
     except Exception as e:
         logger.error(
-            f"Individual extension health endpoint failed for {extension_name}: {e}"
+            "Individual extension health endpoint failed",
+            extra={"extension_name": extension_name, "error_type": type(e).__name__},
         )
         duration_ms = (time.time() - start) * 1000
 
@@ -920,7 +811,7 @@ async def individual_extension_health(
         return {
             "extension": extension_name,
             "status": "error",
-            "error": str(e),
+            "error": _EXTENSION_FAILURE,
             "correlation_id": correlation_id,
             "timestamp": time.time(),
             "check_duration_ms": duration_ms,
@@ -935,8 +826,8 @@ async def nlp_assets_health() -> Dict[str, Any]:
 
 @router.post("/nlp-assets/install")
 async def install_nlp_assets() -> Dict[str, Any]:
-    """Attempt to install missing NLP assets on demand."""
-    return await _install_nlp_assets()
+    """Reject unauthenticated runtime downloads; provision assets offline."""
+    raise HTTPException(status_code=403, detail="NLP asset installation requires trusted provisioning")
 
 
 @router.get("/{service_name}")
@@ -956,7 +847,7 @@ async def service_health(service_name: str, request: Request) -> Dict[str, Any]:
         }
         code = 200
     except Exception as exc:
-        status = {"status": "unknown", "error": str(exc)}
+        status = {"status": "unknown", "error": _HEALTH_FAILURE}
         code = 404
 
     duration_ms = (time.time() - start) * 1000

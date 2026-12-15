@@ -1,0 +1,396 @@
+name: Production First-Boot Smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      first_run_browser:
+        description: "Disposable first-run browser recovery after the mandatory HTTP smoke"
+        type: boolean
+        default: false
+      communications_browser:
+        description: "Disposable local Communications lifecycle and invalidation browser proof"
+        type: boolean
+        default: false
+  push:
+    branches:
+      - main
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - "requirements.txt"
+      - "src/ai_karen_engine/**"
+      - "src/ui_launchers/Karen-AI-Theme/Dockerfile.production"
+      - "src/ui_launchers/Karen-AI-Theme/src/plugin_repo/**"
+      - "src/ui_launchers/Karen-AI-Theme/src/plugin-import-map.generated.ts"
+      - "src/ui_launchers/Karen-AI-Theme/tools/sync-plugin-import-map.mjs"
+      - "src/ui_launchers/Karen-AI-Theme/server.mjs"
+      - "src/ui_launchers/Karen-AI-Theme/src/app/api/_lib/backend-proxy.ts"
+      - "src/ui_launchers/Karen-AI-Theme/package.json"
+      - "src/ui_launchers/Karen-AI-Theme/package-lock.json"
+      - "src/ui_launchers/Karen-AI-Theme/next.config.*"
+      - "supabase/migrations/**"
+      - "scripts/ci/production-first-boot-smoke.sh"
+      - "scripts/ci/docling-qualification/verify_mupdf_absence.py"
+      - "scripts/ci/standalone_task_live_proof.py"
+      - "scripts/ci/first_run_browser_smoke.py"
+      - "src/ui_launchers/Karen-AI-Theme/src/lib/setup.ts"
+      - "src/ui_launchers/Karen-AI-Theme/src/app/setup/**"
+      - "src/ui_launchers/Karen-AI-Theme/src/app/login/**"
+      - "src/ui_launchers/Karen-AI-Theme/e2e/first-run-recovery-live.spec.ts"
+      - "src/ui_launchers/Karen-AI-Theme/e2e/playwright.config.ts"
+      - "scripts/ci/communications_browser_smoke.py"
+      - "scripts/ci/communications_browser_fixture.py"
+      - "tests/architecture/test_first_run_system_contract.py"
+      - ".github/workflows/production-first-boot-smoke.yml"
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review]
+    branches:
+      - main
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - "requirements.txt"
+      - "src/ai_karen_engine/**"
+      - "src/ui_launchers/Karen-AI-Theme/Dockerfile.production"
+      - "src/ui_launchers/Karen-AI-Theme/src/plugin_repo/**"
+      - "src/ui_launchers/Karen-AI-Theme/src/plugin-import-map.generated.ts"
+      - "src/ui_launchers/Karen-AI-Theme/tools/sync-plugin-import-map.mjs"
+      - "src/ui_launchers/Karen-AI-Theme/server.mjs"
+      - "src/ui_launchers/Karen-AI-Theme/src/app/api/_lib/backend-proxy.ts"
+      - "src/ui_launchers/Karen-AI-Theme/package.json"
+      - "src/ui_launchers/Karen-AI-Theme/package-lock.json"
+      - "src/ui_launchers/Karen-AI-Theme/next.config.*"
+      - "supabase/migrations/**"
+      - "scripts/ci/production-first-boot-smoke.sh"
+      - "scripts/ci/docling-qualification/verify_mupdf_absence.py"
+      - "scripts/ci/standalone_task_live_proof.py"
+      - "scripts/ci/first_run_browser_smoke.py"
+      - "src/ui_launchers/Karen-AI-Theme/src/lib/setup.ts"
+      - "src/ui_launchers/Karen-AI-Theme/src/app/setup/**"
+      - "src/ui_launchers/Karen-AI-Theme/src/app/login/**"
+      - "src/ui_launchers/Karen-AI-Theme/e2e/first-run-recovery-live.spec.ts"
+      - "src/ui_launchers/Karen-AI-Theme/e2e/playwright.config.ts"
+      - "scripts/ci/communications_browser_smoke.py"
+      - "scripts/ci/communications_browser_fixture.py"
+      - "tests/architecture/test_first_run_system_contract.py"
+      - ".github/workflows/production-first-boot-smoke.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  first-boot:
+    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ci:merge-gate'))
+    # Playwright 1.59.1 supports Ubuntu 24.04, not ubuntu-latest (26.04).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      FIRST_RUN_BROWSER_REQUESTED: ${{ (github.event_name == 'workflow_dispatch' && inputs.first_run_browser == true) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ci:first-run-browser')) }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Attest exact worker SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run first-run architecture contract
+        run: |
+          python -m pip install --disable-pip-version-check pytest
+          pytest tests/architecture/test_first_run_system_contract.py -q
+
+      - name: Validate smoke harness
+        run: bash -n scripts/ci/production-first-boot-smoke.sh
+
+      - name: Authenticate registry before production build
+        env:
+          KAREN_CI_DOCKERHUB_USERNAME: ${{ secrets.KAREN_CI_DOCKERHUB_USERNAME }}
+          KAREN_CI_DOCKERHUB_TOKEN: ${{ secrets.KAREN_CI_DOCKERHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$KAREN_CI_DOCKERHUB_USERNAME" || -n "$KAREN_CI_DOCKERHUB_TOKEN" ]]; then
+            test -n "$KAREN_CI_DOCKERHUB_USERNAME" && test -n "$KAREN_CI_DOCKERHUB_TOKEN"
+            printf '%s' "$KAREN_CI_DOCKERHUB_TOKEN" |
+              docker login --username "$KAREN_CI_DOCKERHUB_USERNAME" --password-stdin >/dev/null
+          fi
+
+      - name: Build production API image
+        env:
+          KAREN_CI_PYTHON_BASE_IMAGE: ${{ vars.KAREN_CI_PYTHON_BASE_IMAGE || 'python:3.11-slim' }}
+        run: |
+          [[ "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ ]]
+          docker build --target app --build-arg PROFILE=runtime \
+            --build-arg KAREN_PYTHON_BASE_IMAGE="$KAREN_CI_PYTHON_BASE_IMAGE" \
+            --build-arg KAREN_DEPLOYED_COMMIT_SHA="$GITHUB_SHA" \
+            -t ai-karen-api:beta .
+
+      - name: Verify retired database assets are absent from production API image
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --network none -i ai-karen-api:beta python - <<'PY'
+          from pathlib import Path
+
+          root = Path("/app")
+          retired = (
+              "docker/database",
+              "docker/migrations/milvus",
+              "docker/milvus.yaml",
+              "docker/etcd.conf.yml",
+          )
+          for relative in retired:
+              candidate = root / relative
+              if candidate.exists() or candidate.is_symlink():
+                  raise SystemExit(f"Retired database asset present in image: {relative}")
+          # Positive control: verify we inspected the actual application image.
+          if not (root / "src/ai_karen_engine/app.py").is_file():
+              raise SystemExit("Expected application source missing from image")
+          print("RETIRED DATABASE ASSET EXCLUSION PASSED")
+          PY
+
+      - name: Verify retired MuPDF dependency absent from production API image
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --network none ai-karen-api:beta python -m pip check
+          docker run --rm --network none -i ai-karen-api:beta python - < scripts/ci/docling-qualification/verify_mupdf_absence.py
+
+      - name: Verify correlated logging sinks in production API image
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --network none -e ENVIRONMENT=test -i ai-karen-api:beta python - <<'PY'
+          import contextlib
+          import io
+          import json
+          import logging
+          import os
+          import tempfile
+          from pathlib import Path
+
+          correlations = (
+              "fe95b316-10ac-42ee-92ce-0cdbe4c5a7a6",
+              "fe95b316-10ac-42ee-92ce-0cdbe4c5a7a7",
+          )
+          marker = "KCOMM_CORRELATED_SINK_TEST"
+          console = io.StringIO()
+          with tempfile.TemporaryDirectory() as directory:
+              original = os.getcwd()
+              try:
+                  os.chdir(directory)
+                  with contextlib.redirect_stdout(console):
+                      from ai_karen_engine.server.logging_setup import configure_logging
+
+                      configure_logging()
+                      logger = logging.getLogger("kcomm.logging.integration")
+                      for value in correlations:
+                          logger.warning(marker, extra={"correlation_id": value})
+                          logger.warning(marker, extra={"correlation_id": value})
+                      logging.shutdown()
+                  assert console.getvalue().count(marker) == 2
+                  records = [
+                      json.loads(line)
+                      for line in Path("logs/kari.log").read_text(encoding="utf-8").splitlines()
+                      if marker in line
+                  ]
+                  assert len(records) == 2
+                  assert {entry["correlation_id"] for entry in records} == set(correlations)
+              finally:
+                  os.chdir(original)
+          print("PRODUCTION CORRELATED LOGGING SINK PROOF PASSED")
+          PY
+
+      - name: Build production web image
+        run: |
+          [[ "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ ]]
+          docker build \
+            --build-arg KAREN_DEPLOYED_COMMIT_SHA="$GITHUB_SHA" \
+            -f src/ui_launchers/Karen-AI-Theme/Dockerfile.production \
+            -t ai-karen-web:beta \
+            src/ui_launchers/Karen-AI-Theme
+
+      - name: Verify compiled File Explorer UI is inside the production web image
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Inspect the compiled image, not the source checkout or builder layer.
+          # This proves the UI component reached the deployable Next.js chunks;
+          # it does not grant File Explorer execution permissions or certify login.
+          docker run --rm -i --entrypoint node ai-karen-web:beta - <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const root = '/app/.next/static/chunks';
+          const evidence = 'File Explorer is unavailable.';
+          let checked = 0;
+          let bundled = false;
+          function walk(dir) {
+            for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
+              const file = path.join(dir, item.name);
+              if (item.isDirectory()) walk(file);
+              else if (item.isFile() && item.name.endsWith('.js')) {
+                checked += 1;
+                if (fs.readFileSync(file, 'utf8').includes(evidence)) bundled = true;
+              }
+            }
+          }
+          if (!fs.existsSync(root)) throw Error('Production Next.js client chunks are missing');
+          walk(root);
+          if (!checked || !bundled) {
+            throw Error('File Explorer UI is missing from compiled production client chunks');
+          }
+          process.stdout.write('Compiled File Explorer client UI verified in production image\n');
+          NODE
+
+      - name: Prove both built images carry the checked-out CI source identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ ]]
+          for service in api web; do
+            image="ai-karen-${service}:beta"
+            revision="$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image")"
+            image_id="$(docker image inspect --format '{{.Id}}' "$image")"
+            test "$revision" = "$GITHUB_SHA" || {
+              echo "::error::Image revision does not match the checked-out CI SHA"
+              exit 1
+            }
+            [[ "$image_id" =~ ^sha256:[a-f0-9]{64}$ ]] || {
+              echo "::error::Built image has no immutable local image ID"
+              exit 1
+            }
+            printf '%s image ID: %s\n' "$service" "$image_id" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Prove web ingress rejects missing or malformed public scheme
+        shell: bash
+        run: |
+          set -euo pipefail
+          log_dir="$(mktemp -d)"
+          trap 'rm -rf "$log_dir"' EXIT
+
+          # Exercise the exact built production image, never a source mock.
+          # The container must exit before Next.js or a listener can run.
+          for case_name in missing empty unsupported comma_list url_form; do
+            scheme_env=()
+            case "$case_name" in
+              missing) ;;
+              empty) scheme_env=(-e WEB_PUBLIC_SCHEME=) ;;
+              unsupported) scheme_env=(-e WEB_PUBLIC_SCHEME=ftp) ;;
+              comma_list) scheme_env=(-e WEB_PUBLIC_SCHEME=https,http) ;;
+              url_form) scheme_env=(-e WEB_PUBLIC_SCHEME=https://) ;;
+              *) echo "::error::Unexpected ingress scheme case" >&2; exit 1 ;;
+            esac
+
+            log="$log_dir/$case_name.log"
+            set +e
+            timeout 15s docker run --rm "${scheme_env[@]}" ai-karen-web:beta >"$log" 2>&1
+            status=$?
+            set -e
+
+            if [ "$status" -eq 0 ] || [ "$status" -eq 124 ]; then
+              echo "::error::Production web image did not reject $case_name scheme" >&2
+              exit 1
+            fi
+            if ! grep -Fq 'WEB_PUBLIC_SCHEME must be explicitly configured as "http" or "https"' "$log"; then
+              echo "::error::Production web image rejected $case_name without validated ingress error" >&2
+              exit 1
+            fi
+          done
+
+      - uses: actions/setup-node@v4
+        if: ${{ env.FIRST_RUN_BROWSER_REQUESTED == 'true' || ((github.event_name == 'workflow_dispatch' && inputs.communications_browser == true) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ci:communications-browser'))) }}
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: src/ui_launchers/Karen-AI-Theme/package-lock.json
+
+      - name: Install disposable browser proof dependencies
+        if: ${{ env.FIRST_RUN_BROWSER_REQUESTED == 'true' || ((github.event_name == 'workflow_dispatch' && inputs.communications_browser == true) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ci:communications-browser'))) }}
+        working-directory: src/ui_launchers/Karen-AI-Theme
+        run: |
+          npm ci --no-audit --no-fund
+          npx playwright install --with-deps chromium
+
+      - name: Execute real production first boot
+        env:
+          KAREN_SMOKE_API_IMAGE: ai-karen-api:beta
+          KAREN_SMOKE_STANDALONE_TASK_PROOF: "true"
+          KAREN_SMOKE_FIRST_RUN_BROWSER_PROOF: "false"
+          KAREN_SMOKE_COMMS_BROWSER_PROOF: ${{ (((github.event_name == 'workflow_dispatch' && inputs.communications_browser == true) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ci:communications-browser')))) && 'true' || 'false' }}
+        run: bash scripts/ci/production-first-boot-smoke.sh
+
+      - name: Execute separate disposable first-run browser recovery
+        if: ${{ env.FIRST_RUN_BROWSER_REQUESTED == 'true' }}
+        env:
+          KAREN_SMOKE_FIRST_RUN_BROWSER_PROOF: "true"
+          KAREN_SMOKE_STANDALONE_TASK_PROOF: "false"
+          KAREN_SMOKE_COMMS_BROWSER_PROOF: "false"
+        shell: bash
+        run: |
+          set -euo pipefail
+          api_image="$(docker image inspect --format '{{.Id}}' ai-karen-api:beta)"
+          [[ "$api_image" =~ ^sha256:[a-f0-9]{64}$ ]]
+          KAREN_SMOKE_API_IMAGE="$api_image" bash scripts/ci/production-first-boot-smoke.sh
+
+      - name: Execute real production web boot
+        shell: bash
+        run: |
+          set -euo pipefail
+          container="ai-karen-web-first-boot-${GITHUB_RUN_ID}"
+          cleanup() {
+            docker rm -f "$container" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          docker run -d \
+            --name "$container" \
+            -p 127.0.0.1:18010:8010 \
+            -e WEB_PUBLIC_SCHEME=http \
+            -e KAREN_BACKEND_URL=http://127.0.0.1:9 \
+            ai-karen-web:beta >/dev/null
+
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18010/login >/dev/null; then
+              exit 0
+            fi
+            if [ "$(docker inspect -f '{{.State.Running}}' "$container")" != "true" ]; then
+              docker logs "$container" >&2 || true
+              exit 1
+            fi
+            sleep 1
+          done
+
+          docker logs "$container" >&2 || true
+          exit 1
+
+  first-boot-acceptance:
+    # Required decision is never skipped: a skipped build is NOT acceptance.
+    if: ${{ always() }}
+    name: first-boot-acceptance
+    runs-on: ubuntu-latest
+    needs: [first-boot]
+    env:
+      ACCEPTANCE_REQUESTED: ${{ github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ci:merge-gate')) }}
+      FIRST_BOOT_RESULT: ${{ needs.first-boot.result }}
+    steps:
+      - name: Require completed first-boot proof
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$ACCEPTANCE_REQUESTED" != "true" || "$FIRST_BOOT_RESULT" != "success" ]]; then
+            echo "::error::First-boot acceptance missing or unsuccessful: $FIRST_BOOT_RESULT"
+            exit 1
+          fi
+          echo "FIRST-BOOT ACCEPTANCE PASSED"
+          echo "sha=$GITHUB_SHA"

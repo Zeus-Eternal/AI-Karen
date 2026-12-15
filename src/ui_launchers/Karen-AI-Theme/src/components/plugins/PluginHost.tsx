@@ -25,11 +25,13 @@ import {
   resolvePluginComponentAsync,
 } from '../../plugin_host/loader';
 import { PluginErrorBoundary } from '../../plugin_host/PluginErrorBoundary';
-import { setPluginMountState } from '../../plugin_host/registry';
+import { setPluginInstanceState } from '../../plugin_host/registry';
 
 export interface PluginHostProps {
   pluginId: string;
   fallback?: React.ReactNode;
+  /** Host-supplied data only; plugin components cannot use this as an ACL grant. */
+  componentProps?: Record<string, unknown>;
 }
 
 type LoadedPluginComponent =
@@ -102,7 +104,8 @@ function PluginUnavailableState({
   );
 }
 
-export function PluginHost({ pluginId, fallback }: PluginHostProps) {
+export function PluginHost({ pluginId, fallback, componentProps }: PluginHostProps) {
+  const [instance] = useState(() => Symbol('plugin-host'));
   const normalizedId = useMemo(
     () => normalizePluginId(cleanString(pluginId)),
     [pluginId],
@@ -127,7 +130,7 @@ export function PluginHost({ pluginId, fallback }: PluginHostProps) {
       setPluginComponent(null);
 
       if (!normalizedId) {
-        setPluginMountState(pluginId, 'uninstalled');
+        setPluginInstanceState(pluginId, instance, 'uninstalled');
         setIsLoading(false);
         setResolutionFailed(true);
         return;
@@ -138,7 +141,7 @@ export function PluginHost({ pluginId, fallback }: PluginHostProps) {
        * imports here, or the UI grows a second plugin registry by accident.
        */
       try {
-        setPluginMountState(pluginId, 'loading');
+        setPluginInstanceState(pluginId, instance, 'loading');
 
         const component = await resolvePluginComponentAsync(normalizedId);
 
@@ -148,11 +151,11 @@ export function PluginHost({ pluginId, fallback }: PluginHostProps) {
 
         if (component) {
           setPluginComponent(component);
-          setPluginMountState(pluginId, 'loading');
+          setPluginInstanceState(pluginId, instance, 'loading');
         } else {
           setPluginComponent(null);
           setResolutionFailed(true);
-          setPluginMountState(pluginId, 'uninstalled');
+          setPluginInstanceState(pluginId, instance, 'uninstalled');
         }
       } catch (error) {
         if (cancelled) {
@@ -161,7 +164,7 @@ export function PluginHost({ pluginId, fallback }: PluginHostProps) {
 
         setPluginComponent(null);
         setResolutionFailed(true);
-        setPluginMountState(pluginId, 'error');
+        setPluginInstanceState(pluginId, instance, 'error');
 
         if (process.env.NODE_ENV !== 'production') {
           console.warn(`Failed to resolve plugin ${normalizedId}:`, error);
@@ -177,8 +180,9 @@ export function PluginHost({ pluginId, fallback }: PluginHostProps) {
 
     return () => {
       cancelled = true;
+      setPluginInstanceState(pluginId, instance, 'idle');
     };
-  }, [normalizedId, pluginId]);
+  }, [normalizedId, pluginId, instance]);
 
   if (isLoading) {
     return (
@@ -207,9 +211,12 @@ export function PluginHost({ pluginId, fallback }: PluginHostProps) {
         />
       }
     >
-      <PluginErrorBoundary pluginId={pluginId}>
-        <PluginMountTracker pluginId={pluginId}>
-          {React.createElement(pluginComponent)}
+      <PluginErrorBoundary key={normalizedId} pluginId={pluginId}
+        onRenderError={() => setPluginInstanceState(pluginId, instance, 'error')}
+        onReload={() => setPluginInstanceState(pluginId, instance, 'loading')}>
+
+        <PluginMountTracker pluginId={pluginId} instance={instance}>
+          {React.createElement(pluginComponent, componentProps ?? {})}
         </PluginMountTracker>
       </PluginErrorBoundary>
     </Suspense>
@@ -223,18 +230,19 @@ export function PluginHost({ pluginId, fallback }: PluginHostProps) {
  */
 function PluginMountTracker({
   pluginId,
+  instance,
   children,
 }: {
   pluginId: string;
+  instance: symbol;
   children: React.ReactNode;
 }) {
   useEffect(() => {
-    setPluginMountState(pluginId, 'mounted');
+    setPluginInstanceState(pluginId, instance, 'mounted');
 
-    return () => {
-      setPluginMountState(pluginId, 'idle');
-    };
-  }, [pluginId]);
+    // Only the host releases this observation. Child cleanup must not
+    // resurrect it after host teardown or overwrite a boundary error.
+  }, [pluginId, instance]);
 
   return <>{children}</>;
 }

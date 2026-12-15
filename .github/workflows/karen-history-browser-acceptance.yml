@@ -1,0 +1,1301 @@
+name: KAREN Browser Acceptance
+
+on:
+  workflow_dispatch:
+    inputs:
+      scenario:
+        description: Browser acceptance scenario
+        type: choice
+        required: true
+        default: history
+        options:
+          - history
+          - search
+          - docker-search
+          - docker-specialist-participation
+          - docker-specialist-ordinary-chat
+          - docker-kexp-retry
+          - docker-kexp-content
+          - docker-kfile-upload-discovery
+          - copilotkit-protocol
+          - copilotkit-native
+          - copilotkit-native-stop
+          - copilotkit-consumer
+          - copilotkit-context
+          - copilotkit-failure
+          - copilotkit-persona
+          - copilotkit-feedback
+          - settings
+          - navigation
+          - file-explorer
+          - plugin-surfaces
+          - content-intelligence
+          - content-intelligence-denial
+          - content-intelligence-revocation
+          - pins-readback
+          - pins-mutation
+          - card-studio
+          - specialist-participation
+      target_sha:
+        description: Exact reviewed 40-character main commit SHA for protected acceptance
+        type: string
+        required: false
+      deployment_target:
+        description: Independently verify this exact immutable Vercel preview or production deployment
+        type: choice
+        required: true
+        default: preview
+        options:
+          - preview
+          - production
+
+permissions:
+  contents: read
+
+concurrency:
+  group: karen-history-acceptance-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  authenticated-history-restoration:
+    if: inputs.scenario == 'history' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: karen-sanitized-browser-acceptance
+    env:
+      TARGET_SHA: ${{ inputs.target_sha }}
+      KAREN_BASE_URL: ${{ vars.KAREN_HISTORY_ACCEPTANCE_URL }}
+      KAREN_VERCEL_ACCEPTANCE_TARGET: ${{ inputs.deployment_target }}
+      KAREN_HISTORY_CONVERSATION_ID: ${{ vars.KAREN_HISTORY_CONVERSATION_ID }}
+      KAREN_HISTORY_ACCEPTANCE_REQUIRED: "true"
+      KAREN_UX_IDENTITY_REPLAY: "true"
+      KAREN_E2E_CAPTURE_VIDEO: "false"
+      CI: "true"
+
+    defaults:
+      run:
+        working-directory: src/ui_launchers/Karen-AI-Theme
+
+    steps:
+      - name: Require exact approved current main for history acceptance
+        working-directory: .
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$TARGET_SHA" =~ ^[a-f0-9]{40}$ ]] || { echo "::error::Expected exact reviewed main SHA"; exit 1; }
+          test "$GITHUB_REF" = "refs/heads/main"
+          test "$TARGET_SHA" = "$GITHUB_SHA"
+          current="$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq '.commit.sha')"
+          test "$current" = "$TARGET_SHA"
+
+      - name: Check out exact requested head
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.target_sha }}
+          persist-credentials: false
+
+      - name: Validate approved acceptance configuration
+        shell: bash
+        env:
+          KAREN_UX_EMAIL: ${{ secrets.KAREN_UX_EMAIL }}
+          KAREN_UX_PASSWORD: ${{ secrets.KAREN_UX_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -n "$KAREN_BASE_URL" || { echo "::error::Missing approved deployment URL"; exit 1; }
+          test -n "$KAREN_UX_EMAIL" || { echo "::error::Missing acceptance identity"; exit 1; }
+          test -n "$KAREN_UX_PASSWORD" || { echo "::error::Missing acceptance credential"; exit 1; }
+          test -n "$KAREN_HISTORY_CONVERSATION_ID" || { echo "::error::Missing persisted conversation ID"; exit 1; }
+          case "$KAREN_BASE_URL" in
+            https://*) ;;
+            *) echo "::error::Acceptance URL must use HTTPS"; exit 1 ;;
+          esac
+
+      - name: Verify independent deployment provenance before history browser proof
+        working-directory: .
+        shell: bash
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+          VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
+          VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          python scripts/ci/verify_vercel_deployment.py
+          python scripts/ci/verify_deployment_revision.py
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: src/ui_launchers/Karen-AI-Theme/package-lock.json
+
+      - name: Install pinned dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Install Chromium and system dependencies
+        run: npx playwright install --with-deps chromium
+
+      - name: Prove live authenticated conversation restoration
+        shell: bash
+        env:
+          KAREN_UX_EMAIL: ${{ secrets.KAREN_UX_EMAIL }}
+          KAREN_UX_PASSWORD: ${{ secrets.KAREN_UX_PASSWORD }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: |
+          set -euo pipefail
+          # Browser assertion output can contain the approved user's saved
+          # messages or login state. Keep it private even on failure.
+          umask 077
+          private_log="$(mktemp "$RUNNER_TEMP/karen-history-acceptance.XXXXXX")"
+          trap 'rm -f -- "$private_log"' EXIT
+          if ! npx playwright test e2e/karen-durable-history-restoration.spec.ts \
+            --config=e2e/playwright.config.ts \
+            --project=chromium \
+            --reporter=list \
+            --retries=0 >"$private_log" 2>&1; then
+            echo "::error::Protected history browser acceptance failed (private diagnostics suppressed)"
+            exit 1
+          fi
+          echo "Protected history browser acceptance passed."
+
+      - name: Reattest deployment and reviewed main after history acceptance
+        working-directory: .
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PYTHONPATH: ${{ github.workspace }}
+          VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
+          VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: |
+          set -euo pipefail
+          python scripts/ci/verify_vercel_deployment.py
+          python scripts/ci/verify_deployment_revision.py
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          current="$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq '.commit.sha')"
+          test "$current" = "$TARGET_SHA"
+
+      # Intentionally no trace, video, screenshot, JSON/HTML artifact upload:
+      # authenticated test credentials and user conversation content are sensitive.
+
+  authenticated-search-replay:
+    if: inputs.scenario == 'search' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: karen-sanitized-browser-acceptance
+    env:
+      KAREN_BASE_URL: ${{ vars.KAREN_SEARCH_ACCEPTANCE_URL }}
+      KAREN_VERCEL_ACCEPTANCE_TARGET: ${{ inputs.deployment_target }}
+      KAREN_SEARCH_ACCEPTANCE_REQUIRED: "true"
+      KAREN_E2E_CAPTURE_VIDEO: "false"
+      CI: "true"
+
+    defaults:
+      run:
+        working-directory: src/ui_launchers/Karen-AI-Theme
+
+    steps:
+      - name: Require pinned reviewed source revision
+        working-directory: .
+        shell: bash
+        env:
+          TARGET_SHA: ${{ inputs.target_sha }}
+        run: |
+          [[ "$TARGET_SHA" =~ ^[a-f0-9]{40}$ ]] || { echo "::error::Provide a reviewed 40-character commit SHA"; exit 1; }
+
+      - name: Require the current reviewed main commit before checkout
+        working-directory: .
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ inputs.target_sha }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/heads/main" || {
+            echo "::error::Protected browser acceptance only runs from main"
+            exit 1
+          }
+          test "$TARGET_SHA" = "$GITHUB_SHA" || {
+            echo "::error::Requested SHA differs from the dispatched main revision"
+            exit 1
+          }
+          actual_sha="$(gh api repos/${GITHUB_REPOSITORY}/branches/main --jq '.commit.sha')"
+          test "$TARGET_SHA" = "$actual_sha" || {
+            echo "::error::Main moved before protected acceptance"
+            exit 1
+          }
+
+      - name: Check out exact reviewed source revision
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.target_sha }}
+          persist-credentials: false
+
+      - name: Validate approved search deployment
+        shell: bash
+        env:
+          KAREN_UX_EMAIL: ${{ secrets.KAREN_UX_EMAIL }}
+          KAREN_UX_PASSWORD: ${{ secrets.KAREN_UX_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ inputs.target_sha }}"
+          test -n "$KAREN_BASE_URL" || { echo "::error::Missing approved search deployment URL"; exit 1; }
+          test -n "$KAREN_UX_EMAIL" || { echo "::error::Missing acceptance identity"; exit 1; }
+          test -n "$KAREN_UX_PASSWORD" || { echo "::error::Missing acceptance credential"; exit 1; }
+          case "$KAREN_BASE_URL" in
+            https://*) ;;
+            *) echo "::error::Acceptance URL must use HTTPS"; exit 1 ;;
+          esac
+
+      - name: Verify independent Vercel deployment provenance before browser acceptance
+        shell: bash
+        env:
+          TARGET_SHA: ${{ inputs.target_sha }}
+          PYTHONPATH: ${{ github.workspace }}
+          VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
+          VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+        run: |
+          set -euo pipefail
+          python ../../../scripts/ci/verify_vercel_deployment.py
+
+      - name: Verify deployed revision before browser acceptance
+        shell: bash
+        env:
+          TARGET_SHA: ${{ inputs.target_sha }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: |
+          set -euo pipefail
+          python ../../../scripts/ci/verify_deployment_revision.py
+
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: src/ui_launchers/Karen-AI-Theme/package-lock.json
+
+      - name: Install pinned dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Install Chromium and system dependencies
+        run: npx playwright install --with-deps chromium
+
+      - name: Prove live authenticated grounded search and replay
+        shell: bash
+        env:
+          KAREN_UX_EMAIL: ${{ secrets.KAREN_UX_EMAIL }}
+          KAREN_UX_PASSWORD: ${{ secrets.KAREN_UX_PASSWORD }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: |
+          set -euo pipefail
+          npm run test:e2e:search-release -- --reporter=list --retries=0
+
+      - name: Revalidate platform, running deployment and reviewed main head after browser acceptance
+        shell: bash
+        env:
+          TARGET_SHA: ${{ inputs.target_sha }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+          GH_TOKEN: ${{ github.token }}
+          PYTHONPATH: ${{ github.workspace }}
+          VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
+          VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+        run: |
+          set -euo pipefail
+          python ../../../scripts/ci/verify_vercel_deployment.py
+          python ../../../scripts/ci/verify_deployment_revision.py
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          actual_sha="$(gh api repos/${GITHUB_REPOSITORY}/branches/main --jq '.commit.sha')"
+          test "$actual_sha" = "$TARGET_SHA" || {
+            echo "::error::Reviewed main revision changed during browser acceptance"
+            exit 1
+          }
+
+      # Never upload traces, videos, screenshots, or credential-bearing reports.
+
+
+  # Governed protocol and operator-approved real consumer acceptance. The
+  # consumer suite includes multiple first-turn live source/reload checks;
+  # leave enough job time for all scenarios without changing test deadlines.
+  authenticated-copilotkit-protocol:
+    if: (inputs.scenario == 'copilotkit-protocol' || inputs.scenario == 'copilotkit-native' || inputs.scenario == 'copilotkit-native-stop' || inputs.scenario == 'copilotkit-consumer' || inputs.scenario == 'copilotkit-context' || inputs.scenario == 'copilotkit-failure' || inputs.scenario == 'copilotkit-persona' || inputs.scenario == 'copilotkit-feedback') && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    environment: karen-sanitized-browser-acceptance
+    env:
+      KAREN_BASE_URL: ${{ vars.KAREN_COPILOTKIT_ACCEPTANCE_URL }}
+      KAREN_VERCEL_ACCEPTANCE_TARGET: ${{ inputs.deployment_target }}
+      KAREN_COPILOTKIT_ACCEPTANCE_REQUIRED: ${{ inputs.scenario == 'copilotkit-protocol' && 'true' || 'false' }}
+      KAREN_COPILOTKIT_NATIVE_ACCEPTANCE_REQUIRED: ${{ (inputs.scenario == 'copilotkit-native' || inputs.scenario == 'copilotkit-native-stop' || inputs.scenario == 'copilotkit-consumer' || inputs.scenario == 'copilotkit-failure' || inputs.scenario == 'copilotkit-persona') && 'true' || 'false' }}
+      KAREN_COPILOTKIT_PERSONA_MUTATION_REQUIRED: ${{ inputs.scenario == 'copilotkit-native' && vars.KAREN_COPILOTKIT_PERSONA_MUTATION_REQUIRED || 'false' }}
+      KAREN_COPILOTKIT_LIVE_STOP_REQUIRED: ${{ inputs.scenario == 'copilotkit-native-stop' && 'true' || 'false' }}
+      KAREN_COPILOTKIT_LIVE_STOP_CONVERSATION_ID: ${{ vars.KAREN_COPILOTKIT_LIVE_STOP_CONVERSATION_ID }}
+      KAREN_FEEDBACK_CONVERSATION_ID: ${{ vars.KAREN_FEEDBACK_CONVERSATION_ID }}
+      KAREN_HISTORY_CONVERSATION_ID: ${{ vars.KAREN_COPILOTKIT_CONVERSATION_ID }}
+      KAREN_COPILOTKIT_OBSERVED_RUN_ID: ${{ vars.KAREN_COPILOTKIT_OBSERVED_RUN_ID }}
+      KAREN_E2E_CAPTURE_VIDEO: "false"
+      CI: "true"
+
+    defaults:
+      run:
+        working-directory: src/ui_launchers/Karen-AI-Theme
+
+    steps:
+      - name: Require pinned reviewed source revision
+        working-directory: .
+        shell: bash
+        env:
+          TARGET_SHA: ${{ inputs.target_sha }}
+        run: |
+          [[ "$TARGET_SHA" =~ ^[a-f0-9]{40}$ ]] || { echo "::error::Provide a reviewed 40-character commit SHA"; exit 1; }
+
+      - name: Require the current reviewed main commit before checkout
+        working-directory: .
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ inputs.target_sha }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/heads/main" || {
+            echo "::error::Protected browser acceptance only runs from main"
+            exit 1
+          }
+          test "$TARGET_SHA" = "$GITHUB_SHA" || {
+            echo "::error::Requested SHA differs from the dispatched main revision"
+            exit 1
+          }
+          actual_sha="$(gh api repos/${GITHUB_REPOSITORY}/branches/main --jq '.commit.sha')"
+          test "$TARGET_SHA" = "$actual_sha" || {
+            echo "::error::Main moved before protected acceptance"
+            exit 1
+          }
+
+      - name: Check out exact reviewed source revision
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.target_sha }}
+          persist-credentials: false
+
+      - name: Validate approved CopilotKit protocol deployment
+        shell: bash
+        env:
+          KAREN_UX_EMAIL: ${{ secrets.KAREN_UX_EMAIL }}
+          KAREN_UX_PASSWORD: ${{ secrets.KAREN_UX_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ inputs.target_sha }}"
+          test -n "$KAREN_BASE_URL" || { echo "::error::Missing approved CopilotKit protocol deployment URL"; exit 1; }
+          test -n "$KAREN_UX_EMAIL" || { echo "::error::Missing acceptance identity"; exit 1; }
+          test -n "$KAREN_UX_PASSWORD" || { echo "::error::Missing acceptance credential"; exit 1; }
+          if test "${{ inputs.scenario }}" != "copilotkit-persona" && test "${{ inputs.scenario }}" != "copilotkit-failure" && test "${{ inputs.scenario }}" != "copilotkit-context"; then
+            test -n "$KAREN_HISTORY_CONVERSATION_ID" || { echo "::error::Missing approved conversation"; exit 1; }
+          fi
+          if test "${{ inputs.scenario }}" = "copilotkit-protocol"; then
+            test -n "$KAREN_COPILOTKIT_OBSERVED_RUN_ID" || { echo "::error::Missing observed run ID"; exit 1; }
+          fi
+          if test "${{ inputs.scenario }}" = "copilotkit-feedback"; then
+            test "$KAREN_VERCEL_ACCEPTANCE_TARGET" = "preview" || { echo "::error::Feedback mutation acceptance requires a reviewed preview"; exit 1; }
+            [[ "$KAREN_FEEDBACK_CONVERSATION_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || { echo "::error::Missing canonical disposable feedback conversation UUID"; exit 1; }
+            test "$KAREN_FEEDBACK_CONVERSATION_ID" != "$KAREN_HISTORY_CONVERSATION_ID" || { echo "::error::Feedback fixture must be distinct from history"; exit 1; }
+            test "$KAREN_FEEDBACK_CONVERSATION_ID" != "$KAREN_COPILOTKIT_LIVE_STOP_CONVERSATION_ID" || { echo "::error::Feedback fixture must be distinct from Stop"; exit 1; }
+          fi
+          if test "${{ inputs.scenario }}" = "copilotkit-native-stop"; then
+            test "$KAREN_COPILOTKIT_LIVE_STOP_REQUIRED" = "true" || { echo "::error::Live Stop acceptance cannot skip"; exit 1; }
+            test -n "$KAREN_COPILOTKIT_LIVE_STOP_CONVERSATION_ID" || { echo "::error::Missing disposable Stop conversation"; exit 1; }
+            test "$KAREN_COPILOTKIT_LIVE_STOP_CONVERSATION_ID" != "$KAREN_HISTORY_CONVERSATION_ID" || { echo "::error::Live Stop must use a distinct disposable conversation"; exit 1; }
+          fi
+          case "$KAREN_BASE_URL" in
+            https://*) ;;
+            *) echo "::error::Acceptance URL must use HTTPS"; exit 1 ;;
+          esac
+
+      - name: Verify independent Vercel deployment provenance before browser acceptance
+        shell: bash
+        env:
+          TARGET_SHA: ${{ inputs.target_sha }}
+          PYTHONPATH: ${{ github.workspace }}
+          VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
+          VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+        run: |
+          set -euo pipefail
+          python ../../../scripts/ci/verify_vercel_deployment.py
+
+
+      - name: Verify deployed revision before browser acceptance
+        shell: bash
+        env:
+          TARGET_SHA: ${{ inputs.target_sha }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: |
+          set -euo pipefail
+          python ../../../scripts/ci/verify_deployment_revision.py
+
+      - name: Verify canonical backend connectivity before CopilotKit browser acceptance
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: |
+          set -euo pipefail
+          python -m scripts.ci.verify_backend_target --base-url "$KAREN_BASE_URL"
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: src/ui_launchers/Karen-AI-Theme/package-lock.json
+
+      - name: Install pinned dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Install Chromium and system dependencies
+        run: npx playwright install --with-deps chromium
+
+      - name: Prove live authenticated CopilotKit protocol and observed replay
+        if: inputs.scenario == 'copilotkit-protocol'
+        shell: bash
+        env:
+          KAREN_UX_EMAIL: ${{ secrets.KAREN_UX_EMAIL }}
+          KAREN_UX_PASSWORD: ${{ secrets.KAREN_UX_PASSWORD }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: |
+          set -euo pipefail
+          npx playwright test e2e/karen-copilotkit-protocol-acceptance.spec.ts \
+            --config=e2e/playwright.config.ts --project=chromium \
+            --reporter=list --retries=0
+
+      - name: Prove isolated native CopilotKit UX without model inference
+        if: inputs.scenario == 'copilotkit-native'
+        shell: bash
+        env:
+          KAREN_UX_EMAIL: ${{ secrets.KAREN_UX_EMAIL }}
+          KAREN_UX_PASSWORD: ${{ secrets.KAREN_UX_PASSWORD }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: |
+          set -euo pipefail
+          npx playwright test e2e/karen-copilotkit-native-acceptance.spec.ts \
+            --config=e2e/playwright.config.ts --project=chromium \
+            --reporter=list --retries=0
+
+      - name: Prove authenticated consumer candidate session and no-inference navigation
+        if: inputs.scenario == 'copilotkit-consumer'
+        shell: bash
+        env:
+          KAREN_UX_EMAIL: ${{ secrets.KAREN_UX_EMAIL }}
+          KAREN_UX_PASSWORD: ${{ secrets.KAREN_UX_PASSWORD }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: |
+          set -euo pipefail
+          npx playwright test e2e/karen-copilotkit-native-acceptance.spec.ts \
+            --grep 'CK-CONSUMER-0[12]' \
+            --config=e2e/playwright.config.ts --project=chromium \
+            --reporter=list --retries=0
+
+      - name: Prove real consumer message, live UI, reload and inspector chunk absence
+        if: inputs.scenario == 'copilotkit-consumer'
+        shell: bash
+        env:
+          KAREN_UX_EMAIL: ${{ secrets.KAREN_UX_EMAIL }}
+          KAREN_UX_PASSWORD: ${{ secrets.KAREN_UX_PASSWORD }}
+          KAREN_CHAT_BOOT_ACCEPTANCE: "1"
+          KAREN_CHAT_BOOT_REVISION: ${{ inputs.target_sha }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: |
+          set -euo pipefail
+          npx playwright test e2e/copilotkit-consumer-boot.spec.ts \
+            --config=e2e/playwright.config.ts --project=chromium \
+            --reporter=list --retries=0
+
+      # The real-generation forensic suite reuses this job's protected identity,
+      # independently verified deployment revision, and backend readiness.
+      # It cannot pass on an assistant bubble, a fixture, or a configured-only model.
+      - name: Prove model-generated conversation with durable execution receipt
+        if: inputs.scenario == 'copilotkit-consumer'
+        shell: bash
+        env:
+          KAREN_CHAT_GENERATION_LIVE_ACCEPTANCE: "true"
+          KAREN_UX_EMAIL: ${{ secrets.KAREN_UX_EMAIL }}
+          KAREN_UX_PASSWORD: ${{ secrets.KAREN_UX_PASSWORD }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: |
+          set -euo pipefail
+          test "$KAREN_CHAT_GENERATION_LIVE_ACCEPTANCE" = "true"
+          npm run test:e2e:chat-live -- --reporter=list --retries=0
+
+      # Explicit opt-in, real six-turn follow-up proof on a reviewed main SHA.
+      # Reuse the same backend health and independent deployment provenance
+      # preflights as normal consumer acceptance. A missing model/backend MUST
+      # fail before sign-in, not skip or substitute canned answers.
+      - name: Prove real signed-in follow-up draft CAS and personal context
+        if: inputs.scenario == 'copilotkit-context'
+        shell: bash
+        env:
+          KAREN_UX_EMAIL: ${{ secrets.KAREN_UX_EMAIL }}
+          KAREN_UX_PASSWORD: ${{ secrets.KAREN_UX_PASSWORD }}
+          KAREN_CHAT_BOOT_ACCEPTANCE: "1"
+          KAREN_PERSONAL_CONTEXT_ACCEPTANCE: "1"
+          KAREN_CHAT_BOOT_REVISION: ${{ inputs.target_sha }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: |
+          set -euo pipefail
+          test "$KAREN_CHAT_BOOT_ACCEPTANCE" = "1"
+          test "$KAREN_PERSONAL_CONTEXT_ACCEPTANCE" = "1"
+          npx playwright test e2e/copilotkit-consumer-boot.spec.ts \
+            --grep 'persists a real user message and a real assistant reply' \
+            --config=e2e/playwright.config.ts --project=chromium \
+            --reporter=list --retries=0
+
+      # KCON-770 is an explicit operator-authorized real transcript-write fault.
+      # Do not accept a generic SDK/provider outage as case-08 evidence.
+      # Never inject a fault through Playwright or ordinary consumer CI.
+      # Screenshots, traces, videos and failure prompts are not public artifacts.
+      - name: Prove KCON-770 authenticated backend failure and truthful reload
+        if: inputs.scenario == 'copilotkit-failure'
+        shell: bash
+        env:
+          KAREN_UX_EMAIL: ${{ secrets.KAREN_UX_EMAIL }}
+          KAREN_UX_PASSWORD: ${{ secrets.KAREN_UX_PASSWORD }}
+          KAREN_CHAT_BOOT_ACCEPTANCE: "1"
+          KAREN_KCON770_FAULT_ACCEPTANCE: "1"
+          KAREN_KCON770_EXPECT_TRANSCRIPT_FAILURE: "1"
+          KAREN_KCON770_PRIVATE_EVIDENCE: "0"
+          KAREN_KCON770_FAILURE_PROMPT: ${{ secrets.KAREN_KCON770_FAILURE_PROMPT }}
+          KAREN_CHAT_BOOT_REVISION: ${{ inputs.target_sha }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: |
+          set -euo pipefail
+          test "$KAREN_KCON770_FAULT_ACCEPTANCE" = "1"
+          test "$KAREN_KCON770_EXPECT_TRANSCRIPT_FAILURE" = "1"
+          test -n "${KAREN_KCON770_FAILURE_PROMPT//[[:space:]]/}" || {
+            echo "::error::Operator-approved real backend failure prompt is required"
+            exit 1
+          }
+          npx playwright test e2e/copilotkit-consumer-boot.spec.ts \
+            --grep 'authorized backend failure stays honest after authenticated reload' \
+            --config=e2e/playwright.config.ts --project=chromium \
+            --reporter=list --retries=0
+
+      # Explicitly dispatched, approved sanitized-principal proof. The test
+      # changes saved persona preferences and sends two genuine model turns.
+      # Never include this in read-only, general CI, or ordinary consumer runs.
+      - name: Prove two real personas preserve facts, live reply and durable model receipt
+        if: inputs.scenario == 'copilotkit-persona'
+        shell: bash
+        env:
+          KAREN_UX_EMAIL: ${{ secrets.KAREN_UX_EMAIL }}
+          KAREN_UX_PASSWORD: ${{ secrets.KAREN_UX_PASSWORD }}
+          KAREN_KCON771_INVARIANCE_ACCEPTANCE: "1"
+          KAREN_CHAT_BOOT_REVISION: ${{ inputs.target_sha }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: |
+          set -euo pipefail
+          test "$KAREN_KCON771_INVARIANCE_ACCEPTANCE" = "1"
+          npx playwright test e2e/karen-persona-private-thread-handoff.spec.ts \
+            --grep 'two authenticated personas preserve the same user evidence and verified model receipts' \
+            --config=e2e/playwright.config.ts --project=chromium \
+            --reporter=list --retries=0
+
+      # Explicitly approved disposable feedback mutation; never run on production.
+      - name: Prove authenticated feedback persistence and clearing
+        if: inputs.scenario == 'copilotkit-feedback'
+        shell: bash
+        env:
+          KAREN_UX_EMAIL: ${{ secrets.KAREN_UX_EMAIL }}
+          KAREN_UX_PASSWORD: ${{ secrets.KAREN_UX_PASSWORD }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+          KAREN_COPILOTKIT_NATIVE_ACCEPTANCE_REQUIRED: "true"
+          KAREN_COPILOTKIT_FEEDBACK_ACCEPTANCE_REQUIRED: "true"
+        run: |
+          set -euo pipefail
+          test "$KAREN_COPILOTKIT_FEEDBACK_ACCEPTANCE_REQUIRED" = "true"
+          test "$KAREN_VERCEL_ACCEPTANCE_TARGET" = "preview"
+          # Keep assertion diagnostics private, including on browser failure.
+          umask 077
+          private_log="$(mktemp "$RUNNER_TEMP/karen-feedback-acceptance.XXXXXX")"
+          trap 'rm -f -- "$private_log"' EXIT
+          if ! npx playwright test e2e/karen-copilotkit-native-acceptance.spec.ts \
+            --grep 'CK-FEEDBACK-01 authenticated rating persists across reload and clears' \
+            --config=e2e/playwright.config.ts --project=chromium \
+            --reporter=list --retries=0 >"$private_log" 2>&1; then
+            echo "::error::Protected feedback browser acceptance failed (private diagnostics suppressed)"
+            exit 1
+          fi
+          echo "Protected feedback browser acceptance passed."
+
+      # Mutating model acceptance has its own explicit operator dispatch.
+      # Grep selects ONLY the positive test; a skipped test cannot make a
+      # wider native suite appear to have proven real cancellation.
+      - name: Prove real native Stop against disposable authenticated model run
+        if: inputs.scenario == 'copilotkit-native-stop'
+        shell: bash
+        env:
+          KAREN_UX_EMAIL: ${{ secrets.KAREN_UX_EMAIL }}
+          KAREN_UX_PASSWORD: ${{ secrets.KAREN_UX_PASSWORD }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: |
+          set -euo pipefail
+          test "$KAREN_COPILOTKIT_LIVE_STOP_REQUIRED" = "true"
+          npx playwright test e2e/karen-copilotkit-native-acceptance.spec.ts \
+            --grep 'CK-07F3 operator-approved real native stop confirms the durable worker outcome' \
+            --config=e2e/playwright.config.ts --project=chromium \
+            --reporter=list --retries=0
+
+      - name: Revalidate platform, running deployment and reviewed main head after browser acceptance
+        shell: bash
+        env:
+          TARGET_SHA: ${{ inputs.target_sha }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+          GH_TOKEN: ${{ github.token }}
+          PYTHONPATH: ${{ github.workspace }}
+          VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
+          VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+        run: |
+          set -euo pipefail
+          python ../../../scripts/ci/verify_vercel_deployment.py
+          python ../../../scripts/ci/verify_deployment_revision.py
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          actual_sha="$(gh api repos/${GITHUB_REPOSITORY}/branches/main --jq '.commit.sha')"
+          test "$actual_sha" = "$TARGET_SHA" || {
+            echo "::error::Reviewed main revision changed during browser acceptance"
+            exit 1
+          }
+
+      # Never upload traces, videos, screenshots, or credential-bearing reports.
+
+
+  # Operator-controlled Docker host proof. NEVER npm install or type browser
+  # credentials on this production-capable runner.
+  docker-provenance-before:
+    if: (inputs.scenario == 'docker-search' || inputs.scenario == 'docker-specialist-participation' || inputs.scenario == 'docker-specialist-ordinary-chat' || inputs.scenario == 'docker-kexp-retry' || inputs.scenario == 'docker-kexp-content' || inputs.scenario == 'docker-kfile-upload-discovery') && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, Linux, X64, karen-consumer-release]
+    timeout-minutes: 20
+    environment: karen-sanitized-browser-acceptance
+    permissions:
+      contents: read
+    env:
+      TARGET_SHA: ${{ inputs.target_sha }}
+      KAREN_RELEASE_REPO_ROOT: ${{ vars.KAREN_DOCKER_RELEASE_REPO_ROOT }}
+      KAREN_RELEASE_REPOSITORY: ${{ github.repository }}
+      KAREN_BASE_URL: ${{ vars.KAREN_DOCKER_SEARCH_ACCEPTANCE_URL }}
+      KAREN_SIGNED_API_IMAGE_REF: ${{ vars.KAREN_SIGNED_API_IMAGE_REF }}
+      KAREN_SIGNED_WEB_IMAGE_REF: ${{ vars.KAREN_SIGNED_WEB_IMAGE_REF }}
+      KAREN_EXPECTED_API_IMAGE_ID: ${{ vars.KAREN_EXPECTED_API_IMAGE_ID }}
+      KAREN_EXPECTED_WEB_IMAGE_ID: ${{ vars.KAREN_EXPECTED_WEB_IMAGE_ID }}
+    steps:
+      - name: Require reviewed current main before Docker checkout
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$TARGET_SHA" =~ ^[a-f0-9]{40}$ ]]
+          test "$GITHUB_REF" = "refs/heads/main"
+          test "$GITHUB_SHA" = "$TARGET_SHA"
+          current="$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq '.commit.sha')"
+          test "$current" = "$TARGET_SHA"
+
+      - name: Check out reviewed main for read-only host verifier
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.target_sha }}
+          persist-credentials: false
+
+      - name: Verify signed Docker host and public HTTPS before browser
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/ci/verify_docker_browser_host.sh
+
+  # Credentials and untrusted npm/Playwright setup are isolated on a GitHub-
+  # hosted runner with no operator-host Docker socket or production env file.
+  authenticated-docker-search-replay:
+    if: (inputs.scenario == 'docker-search' || inputs.scenario == 'docker-specialist-participation' || inputs.scenario == 'docker-specialist-ordinary-chat' || inputs.scenario == 'docker-kexp-retry' || inputs.scenario == 'docker-kexp-content' || inputs.scenario == 'docker-kfile-upload-discovery') && github.ref == 'refs/heads/main'
+    needs: docker-provenance-before
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    environment: karen-sanitized-browser-acceptance
+    permissions:
+      contents: read
+    env:
+      TARGET_SHA: ${{ inputs.target_sha }}
+      KAREN_BASE_URL: ${{ vars.KAREN_DOCKER_SEARCH_ACCEPTANCE_URL }}
+      KAREN_SEARCH_ACCEPTANCE_REQUIRED: "true"
+      KAREN_SEARCH_ACCEPTANCE_PLATFORM: docker
+      KAREN_E2E_CAPTURE_VIDEO: "false"
+      CI: "true"
+    defaults:
+      run:
+        working-directory: src/ui_launchers/Karen-AI-Theme
+    steps:
+      - name: Require current reviewed main before Docker browser checkout
+        working-directory: .
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$TARGET_SHA" =~ ^[a-f0-9]{40}$ ]]
+          test "$GITHUB_REF" = "refs/heads/main"
+          test "$TARGET_SHA" = "$GITHUB_SHA"
+          current="$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq '.commit.sha')"
+          test "$current" = "$TARGET_SHA"
+
+      - name: Check out exact reviewed Docker browser source
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.target_sha }}
+          persist-credentials: false
+
+      - name: Verify public Docker revision and canonical backend before browser setup
+        working-directory: .
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          python scripts/ci/verify_deployment_revision.py
+          if [[ "${{ inputs.scenario }}" == "docker-specialist-participation" || "${{ inputs.scenario }}" == "docker-specialist-ordinary-chat" || "${{ inputs.scenario }}" == "docker-kexp-retry" || "${{ inputs.scenario }}" == "docker-kexp-content" || "${{ inputs.scenario }}" == "docker-kfile-upload-discovery" ]]; then
+            python -m scripts.ci.verify_backend_target --base-url "$KAREN_BASE_URL"
+          fi
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: src/ui_launchers/Karen-AI-Theme/package-lock.json
+
+      - name: Install pinned Docker acceptance browser dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Install Chromium for Docker acceptance
+        run: npx playwright install --with-deps chromium
+
+      - name: Prove real authenticated Docker search and replay
+        if: inputs.scenario == 'docker-search'
+        shell: bash
+        env:
+          KAREN_UX_EMAIL: ${{ secrets.KAREN_UX_EMAIL }}
+          KAREN_UX_PASSWORD: ${{ secrets.KAREN_UX_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$KAREN_UX_EMAIL"
+          test -n "$KAREN_UX_PASSWORD"
+          npm run test:e2e:search-release -- --reporter=list --retries=0
+
+      - name: Prove signed Docker specialist lifecycle and cross-tenant readback
+        if: inputs.scenario == 'docker-specialist-participation'
+        shell: bash
+        env:
+          KAREN_SPECIALIST_PARTICIPATION_ACCEPTANCE: "true"
+          KAREN_SPECIALIST_LIFECYCLE_ACCEPTANCE: "true"
+          KAREN_SPECIALIST_CROSS_TENANT_ACCEPTANCE: "true"
+          KAREN_E2E_CAPTURE_VIDEO: "false"
+          KAREN_UX_EMAIL: ${{ secrets.KAREN_UX_EMAIL }}
+          KAREN_UX_PASSWORD: ${{ secrets.KAREN_UX_PASSWORD }}
+          KAREN_UX_ACCOUNT_B_EMAIL: ${{ secrets.KAREN_UX_ACCOUNT_B_EMAIL }}
+          KAREN_UX_ACCOUNT_B_PASSWORD: ${{ secrets.KAREN_UX_ACCOUNT_B_PASSWORD }}
+          KAREN_UX_ACCOUNT_C_EMAIL: ${{ secrets.KAREN_UX_ACCOUNT_C_EMAIL }}
+          KAREN_UX_ACCOUNT_C_PASSWORD: ${{ secrets.KAREN_UX_ACCOUNT_C_PASSWORD }}
+          KAREN_UX_ACCOUNT_A_PARTICIPATION_RUN_ID: ${{ secrets.KAREN_UX_ACCOUNT_A_PARTICIPATION_RUN_ID }}
+          KAREN_UX_ACCOUNT_B_PARTICIPATION_RUN_ID: ${{ secrets.KAREN_UX_ACCOUNT_B_PARTICIPATION_RUN_ID }}
+          KAREN_UX_ACCOUNT_A_EMPTY_PARTICIPATION_RUN_ID: ${{ secrets.KAREN_UX_ACCOUNT_A_EMPTY_PARTICIPATION_RUN_ID }}
+          KAREN_UX_ACCOUNT_C_PARTICIPATION_RUN_ID: ${{ secrets.KAREN_UX_ACCOUNT_C_PARTICIPATION_RUN_ID }}
+        run: bash "$GITHUB_WORKSPACE/scripts/ci/run_specialist_browser_acceptance.sh" docker
+
+      - name: Prove fresh ordinary-chat specialist execution on signed Docker
+        if: inputs.scenario == 'docker-specialist-ordinary-chat'
+        shell: bash
+        env:
+          KAREN_CHAT_BOOT_ACCEPTANCE: "1"
+          KAREN_CHAT_BOOT_REVISION: ${{ inputs.target_sha }}
+          KAREN_SPECIALIST_ORDINARY_CHAT_ACCEPTANCE: "true"
+          KAREN_SPECIALIST_ORDINARY_CHAT_APPROVED: ${{ vars.KAREN_SPECIALIST_ORDINARY_CHAT_APPROVED }}
+          KAREN_SPECIALIST_ORDINARY_CHAT_TENANT_ID: ${{ secrets.KAREN_SPECIALIST_ORDINARY_CHAT_TENANT_ID }}
+          KAREN_SPECIALIST_ORDINARY_CHAT_USER_ID: ${{ secrets.KAREN_SPECIALIST_ORDINARY_CHAT_USER_ID }}
+          KAREN_SPECIALIST_ORDINARY_CHAT_PROMPT: ${{ secrets.KAREN_SPECIALIST_ORDINARY_CHAT_PROMPT }}
+          KAREN_SPECIALIST_EXPECTED_PROVIDER: ${{ vars.KAREN_SPECIALIST_EXPECTED_PROVIDER }}
+          KAREN_SPECIALIST_EXPECTED_MODEL: ${{ vars.KAREN_SPECIALIST_EXPECTED_MODEL }}
+          KAREN_SPECIALIST_EXPECTED_ENGINE: ${{ vars.KAREN_SPECIALIST_EXPECTED_ENGINE }}
+          KAREN_UX_ACCOUNT_B_EMAIL: ${{ secrets.KAREN_UX_ACCOUNT_B_EMAIL }}
+          KAREN_UX_ACCOUNT_B_PASSWORD: ${{ secrets.KAREN_UX_ACCOUNT_B_PASSWORD }}
+          KAREN_UX_ACCOUNT_C_EMAIL: ${{ secrets.KAREN_UX_ACCOUNT_C_EMAIL }}
+          KAREN_UX_ACCOUNT_C_PASSWORD: ${{ secrets.KAREN_UX_ACCOUNT_C_PASSWORD }}
+          KAREN_SPECIALIST_EXPECTED_AGENT: ${{ vars.KAREN_SPECIALIST_EXPECTED_AGENT }}
+          KAREN_SPECIALIST_EXPECTED_TOOL: ${{ vars.KAREN_SPECIALIST_EXPECTED_TOOL }}
+          KAREN_UX_EMAIL: ${{ secrets.KAREN_UX_EMAIL }}
+          KAREN_UX_PASSWORD: ${{ secrets.KAREN_UX_PASSWORD }}
+        run: bash "$GITHUB_WORKSPACE/scripts/ci/run_specialist_browser_acceptance.sh" docker ordinary-chat
+
+      - name: Prove signed Docker KEXP recovery or attached content
+        if: inputs.scenario == 'docker-kexp-retry' || inputs.scenario == 'docker-kexp-content'
+        shell: bash
+        env:
+          KEXP_SCENARIO: ${{ inputs.scenario }}
+          KAREN_KEXP_BROWSER_APPROVED: ${{ vars.KAREN_KEXP_BROWSER_APPROVED }}
+          KAREN_SANITIZED_ACCOUNT: ${{ vars.KAREN_SANITIZED_ACCOUNT }}
+          KAREN_COPILOTKIT_NATIVE_ACCEPTANCE_REQUIRED: "true"
+          KAREN_CHAT_BOOT_REVISION: ${{ inputs.target_sha }}
+          KAREN_UX_EMAIL: ${{ secrets.KAREN_UX_EMAIL }}
+          KAREN_UX_PASSWORD: ${{ secrets.KAREN_UX_PASSWORD }}
+          KAREN_HISTORY_CONVERSATION_ID: ${{ secrets.KAREN_HISTORY_CONVERSATION_ID }}
+          KAREN_COPILOTKIT_LIVE_STOP_CONVERSATION_ID: ${{ secrets.KAREN_KEXP_RETRY_CONVERSATION_ID }}
+          KAREN_KEXP_RETRY_VARIANT: ${{ vars.KAREN_KEXP_RETRY_VARIANT }}
+          KAREN_KEXP_RETRY_SOURCE_ID: ${{ secrets.KAREN_KEXP_RETRY_SOURCE_ID }}
+          KAREN_KEXP_RETRY_SOURCE_REVISION: ${{ secrets.KAREN_KEXP_RETRY_SOURCE_REVISION }}
+          KAREN_KEXP_CONTENT_SOURCE_ID: ${{ secrets.KAREN_KEXP_CONTENT_SOURCE_ID }}
+          KAREN_KEXP_CONTENT_SOURCE_REVISION: ${{ secrets.KAREN_KEXP_CONTENT_SOURCE_REVISION }}
+          KAREN_KEXP_CONTENT_ANSWER_SHA256: ${{ secrets.KAREN_KEXP_CONTENT_ANSWER_SHA256 }}
+          KAREN_KEXP_CONTENT_CONVERSATION_ID: ${{ secrets.KAREN_KEXP_CONTENT_CONVERSATION_ID }}
+          KAREN_KEXP_CONTENT_CONVERSATION_TITLE: ${{ secrets.KAREN_KEXP_CONTENT_CONVERSATION_TITLE }}
+        run: |
+          set -euo pipefail
+          test "$KAREN_KEXP_BROWSER_APPROVED" = true
+          test "$KAREN_SANITIZED_ACCOUNT" = true
+          test -n "$KAREN_UX_EMAIL"
+          test -n "$KAREN_UX_PASSWORD"
+          if [[ -v VERCEL_AUTOMATION_BYPASS_SECRET ]]; then exit 2; fi
+          # Select exactly one scenario with no retries. A fresh disposable
+          # conversation is required for every independently approved run.
+          case "$KEXP_SCENARIO" in
+            docker-kexp-retry)
+              export KAREN_COPILOTKIT_LIVE_STOP_REQUIRED=true
+              export KAREN_KEXP_RETRY_ACCEPTANCE_REQUIRED=true
+              export KAREN_KEXP_RETRY_ATTACHMENT_REQUIRED=false
+              export KAREN_KEXP_RETRY_LOST_RESPONSE_REQUIRED=false
+              case "$KAREN_KEXP_RETRY_VARIANT" in
+                v1-normal) ;;
+                v1-lost) export KAREN_KEXP_RETRY_LOST_RESPONSE_REQUIRED=true ;;
+                v2-normal) export KAREN_KEXP_RETRY_ATTACHMENT_REQUIRED=true ;;
+                v2-lost)
+                  export KAREN_KEXP_RETRY_ATTACHMENT_REQUIRED=true
+                  export KAREN_KEXP_RETRY_LOST_RESPONSE_REQUIRED=true ;;
+                *) echo 'Unapproved KEXP retry variant' >&2; exit 2 ;;
+              esac
+              spec=e2e/karen-copilotkit-native-acceptance.spec.ts
+              pattern='CK-07F3 operator-approved real native stop confirms the durable worker outcome'
+              ;;
+            docker-kexp-content)
+              export KAREN_FILE_EXPLORER_ACCEPTANCE=true
+              export KAREN_KEXP_CONTENT_ACCEPTANCE_REQUIRED=true
+              spec=e2e/file-explorer-real-acceptance.spec.ts
+              pattern='KEXP-A7-ATTACHED-CONTENT:'
+              ;;
+            *) exit 2 ;;
+          esac
+          # Exit status alone accepts skipped tests. Require one real passing
+          # result using the existing exact scenario report validator. Never
+          # expose report contents, credentials or browser failure snapshots.
+          umask 077
+          evidence="$(mktemp -d "${RUNNER_TEMP:?}/kexp-evidence.XXXXXXXX")"
+          trap 'rm -rf -- "$evidence"' EXIT
+          export PLAYWRIGHT_NO_COPY_PROMPT=1
+          unset PW_TEST_REPORTER PLAYWRIGHT_JSON_ONLY_FAILURES
+          export PLAYWRIGHT_JSON_OUTPUT_FILE="$evidence/result.json"
+          if ! npx playwright test "$spec" --config=e2e/playwright.config.ts \
+              --project=chromium --grep "$pattern" --workers=1 --reporter=json --retries=0 --forbid-only \
+              --output="$evidence/artifacts" >"$evidence/runner.log" 2>&1; then
+            echo 'KEXP_BROWSER_EXECUTION_FAILED' >&2
+            exit 1
+          fi
+          PYTHONPATH="$GITHUB_WORKSPACE" python - "$evidence/result.json" "$pattern" "$spec" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+          from scripts.ci.verify_local_browser_report import validate_report
+
+          try:
+              report = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+              validate_report(report, (sys.argv[2],), Path(sys.argv[3]).name)
+          except (OSError, ValueError, TypeError, KeyError):
+              raise SystemExit("KEXP_BROWSER_EVIDENCE_REJECTED") from None
+          print("KEXP browser scenario passed exactly once; zero skips, retries or failures")
+          PY
+
+      - name: Prove signed Docker read-only upload discovery
+        if: inputs.scenario == 'docker-kfile-upload-discovery'
+        shell: bash
+        env:
+          KAREN_FILE_EXPLORER_ACCEPTANCE: "true"
+          KAREN_FILE_EXPLORER_UPLOAD_DISCOVERY_ACCEPTANCE: "true"
+          KAREN_FILE_EXPLORER_UPLOAD_EXPECTED_REASON: ${{ vars.KAREN_FILE_EXPLORER_UPLOAD_EXPECTED_REASON }}
+          KAREN_FILE_EXPLORER_UPLOAD_DISCOVERY_APPROVED: ${{ vars.KAREN_FILE_EXPLORER_UPLOAD_DISCOVERY_APPROVED }}
+          KAREN_SANITIZED_ACCOUNT: ${{ vars.KAREN_SANITIZED_ACCOUNT }}
+          KAREN_UX_EMAIL: ${{ secrets.KAREN_UX_EMAIL }}
+          KAREN_UX_PASSWORD: ${{ secrets.KAREN_UX_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test "$KAREN_FILE_EXPLORER_UPLOAD_DISCOVERY_APPROVED" = true
+          test "$KAREN_SANITIZED_ACCOUNT" = true
+          test -n "$KAREN_UX_EMAIL"
+          test -n "$KAREN_UX_PASSWORD"
+          if [[ -v VERCEL_AUTOMATION_BYPASS_SECRET ]]; then exit 2; fi
+          case "$KAREN_FILE_EXPLORER_UPLOAD_EXPECTED_REASON" in
+            transfer_ingress_disabled|transfer_acceptance_pending) ;;
+            *) echo 'Explicit read-only discovery expectation required' >&2; exit 2 ;;
+          esac
+          umask 077
+          evidence="$(mktemp -d "${RUNNER_TEMP:?}/kfile-discovery.XXXXXXXX")"
+          trap 'rm -rf -- "$evidence"' EXIT
+          export PLAYWRIGHT_NO_COPY_PROMPT=1
+          unset PW_TEST_REPORTER PLAYWRIGHT_JSON_ONLY_FAILURES
+          export PLAYWRIGHT_JSON_OUTPUT_FILE="$evidence/result.json"
+          spec=e2e/file-explorer-real-acceptance.spec.ts
+          pattern='KFILE-UPLOAD-DISCOVERY-LIVE:'
+          if ! npx playwright test "$spec" --config=e2e/playwright.config.ts \
+              --project=chromium --grep "$pattern" --workers=1 --reporter=json --retries=0 --forbid-only \
+              --output="$evidence/artifacts" >"$evidence/runner.log" 2>&1; then
+            echo 'KFILE_DISCOVERY_BROWSER_EXECUTION_FAILED' >&2
+            exit 1
+          fi
+          PYTHONPATH="$GITHUB_WORKSPACE" python - "$evidence/result.json" "$pattern" "$spec" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+          from scripts.ci.verify_local_browser_report import validate_report
+
+          try:
+              report = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+              validate_report(report, (sys.argv[2],), Path(sys.argv[3]).name)
+          except (OSError, ValueError, TypeError, KeyError):
+              raise SystemExit("KFILE_DISCOVERY_BROWSER_EVIDENCE_REJECTED") from None
+          print("KFILE discovery passed exactly once; zero skips, retries or failures")
+          PY
+
+      - name: Recheck public Docker revision and main after browser replay
+        working-directory: .
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python scripts/ci/verify_deployment_revision.py
+          if [[ "${{ inputs.scenario }}" == "docker-specialist-participation" || "${{ inputs.scenario }}" == "docker-specialist-ordinary-chat" || "${{ inputs.scenario }}" == "docker-kexp-retry" || "${{ inputs.scenario }}" == "docker-kexp-content" || "${{ inputs.scenario }}" == "docker-kfile-upload-discovery" ]]; then
+            python -m scripts.ci.verify_backend_target --base-url "$KAREN_BASE_URL"
+          fi
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          current="$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq '.commit.sha')"
+          test "$current" = "$TARGET_SHA"
+
+      # No trace/video/screenshot or credential-bearing report upload.
+
+  # Recheck the exact Docker signatures and running images only after the
+  # credentialed browser has demonstrated durable citations and replay.
+  docker-provenance-after:
+    if: (inputs.scenario == 'docker-search' || inputs.scenario == 'docker-specialist-participation' || inputs.scenario == 'docker-specialist-ordinary-chat' || inputs.scenario == 'docker-kexp-retry' || inputs.scenario == 'docker-kexp-content' || inputs.scenario == 'docker-kfile-upload-discovery') && github.ref == 'refs/heads/main'
+    needs: authenticated-docker-search-replay
+    runs-on: [self-hosted, Linux, X64, karen-consumer-release]
+    timeout-minutes: 20
+    environment: karen-sanitized-browser-acceptance
+    permissions:
+      contents: read
+    env:
+      TARGET_SHA: ${{ inputs.target_sha }}
+      KAREN_RELEASE_REPO_ROOT: ${{ vars.KAREN_DOCKER_RELEASE_REPO_ROOT }}
+      KAREN_RELEASE_REPOSITORY: ${{ github.repository }}
+      KAREN_BASE_URL: ${{ vars.KAREN_DOCKER_SEARCH_ACCEPTANCE_URL }}
+      KAREN_SIGNED_API_IMAGE_REF: ${{ vars.KAREN_SIGNED_API_IMAGE_REF }}
+      KAREN_SIGNED_WEB_IMAGE_REF: ${{ vars.KAREN_SIGNED_WEB_IMAGE_REF }}
+      KAREN_EXPECTED_API_IMAGE_ID: ${{ vars.KAREN_EXPECTED_API_IMAGE_ID }}
+      KAREN_EXPECTED_WEB_IMAGE_ID: ${{ vars.KAREN_EXPECTED_WEB_IMAGE_ID }}
+    steps:
+      - name: Require same reviewed main before Docker post-checkout
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$TARGET_SHA" =~ ^[a-f0-9]{40}$ ]]
+          test "$GITHUB_REF" = "refs/heads/main"
+          test "$GITHUB_SHA" = "$TARGET_SHA"
+          current="$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq '.commit.sha')"
+          test "$current" = "$TARGET_SHA"
+
+      - name: Check out reviewed main for final Docker host verification
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.target_sha }}
+          persist-credentials: false
+
+      - name: Reverify signed Docker containers and public HTTPS after browser
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/ci/verify_docker_browser_host.sh
+
+  # KUI: protected settings, navigation, and file-explorer browser acceptance.
+  # Reuse the approved main/deployment/credential boundary, not a second runner.
+  authenticated-settings-visual-acceptance:
+    if: (inputs.scenario == 'settings' || inputs.scenario == 'navigation' || inputs.scenario == 'card-studio' || inputs.scenario == 'file-explorer' || inputs.scenario == 'plugin-surfaces' || inputs.scenario == 'content-intelligence' || inputs.scenario == 'content-intelligence-denial' || inputs.scenario == 'content-intelligence-revocation' || inputs.scenario == 'pins-readback' || inputs.scenario == 'pins-mutation' || inputs.scenario == 'specialist-participation') && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    environment: karen-sanitized-browser-acceptance
+    permissions:
+      contents: read
+    env:
+      TARGET_SHA: ${{ inputs.target_sha }}
+      KAREN_BASE_URL: ${{ (inputs.scenario == 'specialist-participation' && vars.KAREN_SPECIALIST_ACCEPTANCE_URL) || (inputs.scenario == 'card-studio' && vars.KAREN_CARD_STUDIO_ACCEPTANCE_URL) || ((inputs.scenario == 'pins-readback' || inputs.scenario == 'pins-mutation') && vars.KAREN_PIN_ACCEPTANCE_URL) || ((inputs.scenario == 'plugin-surfaces' || inputs.scenario == 'file-explorer' || inputs.scenario == 'content-intelligence' || inputs.scenario == 'content-intelligence-denial' || inputs.scenario == 'content-intelligence-revocation') && vars.KAREN_FILE_EXPLORER_ACCEPTANCE_URL) || ((inputs.scenario == 'settings' || inputs.scenario == 'navigation') && vars.KAREN_SETTINGS_ACCEPTANCE_URL) || '' }}
+      KAREN_VERCEL_ACCEPTANCE_TARGET: ${{ inputs.deployment_target }}
+      KAREN_SETTINGS_VISUAL_ACCEPTANCE: ${{ (inputs.scenario == 'settings' || inputs.scenario == 'navigation') && 'true' || 'false' }}
+      KAREN_PLUGIN_SURFACES_ACCEPTANCE: ${{ inputs.scenario == 'plugin-surfaces' && 'true' || 'false' }}
+      KAREN_FILE_EXPLORER_ACCEPTANCE: ${{ (inputs.scenario == 'file-explorer' || inputs.scenario == 'content-intelligence' || inputs.scenario == 'content-intelligence-denial' || inputs.scenario == 'content-intelligence-revocation') && 'true' || 'false' }}
+      KAREN_CONTENT_INTELLIGENCE_ACCEPTANCE: ${{ inputs.scenario == 'content-intelligence' && 'true' || 'false' }}
+      KAREN_CONTENT_INTELLIGENCE_SOURCE_ID: ${{ vars.KAREN_CONTENT_INTELLIGENCE_SOURCE_ID }}
+      KAREN_CONTENT_INTELLIGENCE_ISOLATION_SOURCE_ID: ${{ vars.KAREN_CONTENT_INTELLIGENCE_ISOLATION_SOURCE_ID }}
+      KAREN_CONTENT_INTELLIGENCE_DENIAL_ACCEPTANCE: ${{ inputs.scenario == 'content-intelligence-denial' && 'true' || 'false' }}
+      KAREN_CONTENT_INTELLIGENCE_REVOCATION_ACCEPTANCE: ${{ inputs.scenario == 'content-intelligence-revocation' && 'true' || 'false' }}
+      KAREN_CONTENT_INTELLIGENCE_REVOKED_SOURCE_ID: ${{ vars.KAREN_CONTENT_INTELLIGENCE_REVOKED_SOURCE_ID }}
+      KAREN_CONTENT_INTELLIGENCE_REVOKED_REVISION: ${{ vars.KAREN_CONTENT_INTELLIGENCE_REVOKED_REVISION }}
+      KAREN_FILE_EXPLORER_REQUIRE_SECOND_PAGE: ${{ inputs.scenario == 'file-explorer' && 'true' || 'false' }}
+      KAREN_FILE_EXPLORER_REQUIRE_NESTED: ${{ inputs.scenario == 'file-explorer' && 'true' || 'false' }}
+      KAREN_PIN_READBACK_ACCEPTANCE: ${{ (inputs.scenario == 'pins-readback' || inputs.scenario == 'pins-mutation') && '1' || '0' }}
+      KAREN_PIN_MUTATION_ACCEPTANCE: ${{ inputs.scenario == 'pins-mutation' && '1' || '0' }}
+      KAREN_PIN_MUTATION_DISPOSABLE_APPROVED: ${{ vars.KAREN_PIN_MUTATION_DISPOSABLE_APPROVED }}
+      KAREN_PIN_READBACK_PIN_ID: ${{ vars.KAREN_PIN_READBACK_PIN_ID }}
+      KAREN_PIN_MUTATION_SECOND_PIN_ID: ${{ vars.KAREN_PIN_MUTATION_SECOND_PIN_ID }}
+      KAREN_CARD_STUDIO_VISUAL_ACCEPTANCE: ${{ inputs.scenario == 'card-studio' && 'true' || 'false' }}
+      KAREN_CARD_STUDIO_MUTATION_APPROVED: ${{ vars.KAREN_CARD_STUDIO_MUTATION_APPROVED || 'false' }}
+      KAREN_CARD_STUDIO_SANITIZED_CAPTURE: "false"
+      KAREN_NAV_VISUAL_ACCEPTANCE: ${{ inputs.scenario == 'navigation' && 'true' || 'false' }}
+      KAREN_NAV_SANITIZED_CAPTURE: "false"
+      KAREN_SANITIZED_ACCOUNT: "true"
+      KAREN_SETTINGS_VERIFIED_DEPLOYMENT: "true"
+      KAREN_SETTINGS_SANITIZED_CAPTURE: "false"
+      CI: "true"
+    defaults:
+      run:
+        working-directory: src/ui_launchers/Karen-AI-Theme
+
+    steps:
+      - name: Require exact approved current main for protected browser acceptance
+        working-directory: .
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$TARGET_SHA" =~ ^[a-f0-9]{40}$ ]] || { echo "::error::Expected an exact reviewed 40-character SHA"; exit 1; }
+          test "$GITHUB_REF" = "refs/heads/main"
+          test "$TARGET_SHA" = "$GITHUB_SHA"
+          main_sha="$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq '.commit.sha')"
+          test "$main_sha" = "$TARGET_SHA" || { echo "::error::Main changed before acceptance"; exit 1; }
+
+      - name: Check out exact reviewed browser acceptance source
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.target_sha }}
+          persist-credentials: false
+
+      # This trial writes a persistent PostgreSQL ordinal. Protected env approval
+      # and disposable fixtures must be explicit; never run it on production,
+      # even if deployment provenance and the code revision match.
+      - name: Deny destructive pin trial without preview-only disposable approval
+        if: inputs.scenario == 'pins-mutation'
+        working-directory: .
+        shell: bash
+        env:
+          SELECTED_TARGET: ${{ inputs.deployment_target }}
+        run: |
+          set -euo pipefail
+          test "$SELECTED_TARGET" = "preview" || {
+            echo "::error::Persistent pin mutation acceptance is preview-only"
+            exit 1
+          }
+          test "$KAREN_PIN_MUTATION_DISPOSABLE_APPROVED" = "true" || {
+            echo "::error::Explicit environment approval for disposable pin mutation is required"
+            exit 1
+          }
+          [[ "$KAREN_PIN_READBACK_PIN_ID" =~ ^[a-fA-F0-9-]{36}$ ]] || {
+            echo "::error::Valid disposable owner pin ID required"
+            exit 1
+          }
+          [[ "$KAREN_PIN_MUTATION_SECOND_PIN_ID" =~ ^[a-fA-F0-9-]{36}$ ]] || {
+            echo "::error::Valid second disposable pin ID required"
+            exit 1
+          }
+          test "$KAREN_PIN_READBACK_PIN_ID" != "$KAREN_PIN_MUTATION_SECOND_PIN_ID" || {
+            echo "::error::Two distinct disposable pins are required"
+            exit 1
+          }
+
+      - name: Require disposable preview approval for persistent Card Studio acceptance
+        if: inputs.scenario == 'card-studio'
+        working-directory: .
+        shell: bash
+        env:
+          SELECTED_TARGET: ${{ inputs.deployment_target }}
+        run: |
+          set -euo pipefail
+          test "$SELECTED_TARGET" = "preview" || {
+            echo "::error::Card Studio browser mutations are preview-only"
+            exit 1
+          }
+          test "$KAREN_CARD_STUDIO_MUTATION_APPROVED" = "true" || {
+            echo "::error::Card Studio requires explicitly approved disposable mutation scope"
+            exit 1
+          }
+          test -n "$KAREN_BASE_URL" || {
+            echo "::error::Missing approved Card Studio preview URL"
+            exit 1
+          }
+
+      - name: Verify independent Vercel deployment and live revision
+        working-directory: .
+        shell: bash
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+          VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
+          VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          test -n "$KAREN_BASE_URL" || { echo "::error::Missing approved immutable browser acceptance deployment URL"; exit 1; }
+          python scripts/ci/verify_vercel_deployment.py
+          python scripts/ci/verify_deployment_revision.py
+          if [[ "${{ inputs.scenario }}" == "specialist-participation" ]]; then
+            python -m scripts.ci.verify_backend_target --base-url "$KAREN_BASE_URL"
+          fi
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: src/ui_launchers/Karen-AI-Theme/package-lock.json
+
+      - name: Install reproducible browser dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Install Chromium for protected browser acceptance
+        run: npx playwright install --with-deps chromium
+
+      - name: Verify authenticated workspace browser acceptance
+        if: inputs.scenario != 'specialist-participation'
+        shell: bash
+        env:
+          KAREN_UX_EMAIL: ${{ secrets.KAREN_UX_EMAIL }}
+          KAREN_UX_PASSWORD: ${{ secrets.KAREN_UX_PASSWORD }}
+          KAREN_UX_ISOLATION_EMAIL: ${{ secrets.KAREN_UX_ISOLATION_EMAIL }}
+          KAREN_UX_ISOLATION_PASSWORD: ${{ secrets.KAREN_UX_ISOLATION_PASSWORD }}
+          KAREN_PIN_FOREIGN_EMAIL: ${{ secrets.KAREN_UX_ISOLATION_EMAIL }}
+          KAREN_PIN_FOREIGN_PASSWORD: ${{ secrets.KAREN_UX_ISOLATION_PASSWORD }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: |
+          set -euo pipefail
+          test -n "$KAREN_UX_EMAIL" || { echo "::error::Missing sanitized test identity"; exit 1; }
+          test -n "$KAREN_UX_PASSWORD" || { echo "::error::Missing sanitized test credential"; exit 1; }
+          if [[ "${{ inputs.scenario }}" == "pins-mutation" ]]; then
+            test -n "$KAREN_PIN_READBACK_PIN_ID" || { echo "::error::Missing first disposable owner pin"; exit 1; }
+            test -n "$KAREN_PIN_MUTATION_SECOND_PIN_ID" || { echo "::error::Missing second disposable owner pin"; exit 1; }
+            test -n "$KAREN_PIN_FOREIGN_EMAIL" || { echo "::error::Missing second sanitized identity"; exit 1; }
+            test -n "$KAREN_PIN_FOREIGN_PASSWORD" || { echo "::error::Missing second sanitized credential"; exit 1; }
+            npx playwright test e2e/karen-pinned-readback-acceptance.spec.ts \
+              --config=e2e/playwright.config.ts --project=chromium \
+              --grep='KPIN-MUTATION-LIVE' --reporter=list --retries=0
+          elif [[ "${{ inputs.scenario }}" == "pins-readback" ]]; then
+            test -n "$KAREN_PIN_READBACK_PIN_ID" || { echo "::error::Missing persistent, authorized owner pin"; exit 1; }
+            test -n "$KAREN_PIN_FOREIGN_EMAIL" || { echo "::error::Missing second sanitized identity"; exit 1; }
+            test -n "$KAREN_PIN_FOREIGN_PASSWORD" || { echo "::error::Missing second sanitized credential"; exit 1; }
+            npx playwright test e2e/karen-pinned-readback-acceptance.spec.ts \
+              --config=e2e/playwright.config.ts --project=chromium \
+              --grep='real authenticated saved-pin reference readback' --reporter=list --retries=0
+          elif [[ "${{ inputs.scenario }}" == "card-studio" ]]; then
+            test -n "$KAREN_UX_ISOLATION_EMAIL" || { echo "::error::Card Studio requires a second sanitized identity"; exit 1; }
+            test -n "$KAREN_UX_ISOLATION_PASSWORD" || { echo "::error::Card Studio requires a second sanitized credential"; exit 1; }
+            npx playwright test e2e/card-studio-live-acceptance.spec.ts \
+              --config=e2e/playwright.config.ts \
+              --project=chromium --reporter=list --retries=0
+          elif [[ "${{ inputs.scenario }}" == "navigation" ]]; then
+            npx playwright test e2e/ux-user-journeys.spec.ts \
+              --config=e2e/playwright.config.ts \
+              --project=chromium --grep="UX-16" --reporter=list --retries=0
+          elif [[ "${{ inputs.scenario }}" == "content-intelligence-revocation" ]]; then
+            test -n "$KAREN_CONTENT_INTELLIGENCE_SOURCE_ID" || { echo "::error::Missing active owner source"; exit 1; }
+            test -n "$KAREN_CONTENT_INTELLIGENCE_REVOKED_SOURCE_ID" || { echo "::error::Missing attested retired source"; exit 1; }
+            test -n "$KAREN_CONTENT_INTELLIGENCE_REVOKED_REVISION" || { echo "::error::Missing attested retired revision"; exit 1; }
+            npx playwright test e2e/file-explorer-real-acceptance.spec.ts \
+              --config=e2e/playwright.config.ts \
+              --project=chromium --grep='KCONTENT-REVOKED-LIVE' --reporter=list --retries=0
+          elif [[ "${{ inputs.scenario }}" == "content-intelligence-denial" ]]; then
+            test -n "$KAREN_CONTENT_INTELLIGENCE_SOURCE_ID" || { echo "::error::Missing genuine owner source ID"; exit 1; }
+            test -n "$KAREN_CONTENT_INTELLIGENCE_ISOLATION_SOURCE_ID" || { echo "::error::Missing genuine second-owner source ID"; exit 1; }
+            test -n "$KAREN_UX_ISOLATION_EMAIL" || { echo "::error::Missing second sanitized identity"; exit 1; }
+            test -n "$KAREN_UX_ISOLATION_PASSWORD" || { echo "::error::Missing second sanitized credential"; exit 1; }
+            npx playwright test e2e/file-explorer-real-acceptance.spec.ts \
+              --config=e2e/playwright.config.ts \
+              --project=chromium --grep='KCONTENT-DENY-LIVE' --reporter=list --retries=0
+          elif [[ "${{ inputs.scenario }}" == "content-intelligence" ]]; then
+            test -n "$KAREN_CONTENT_INTELLIGENCE_SOURCE_ID" || { echo "::error::Missing genuinely seeded owner text source ID"; exit 1; }
+            npx playwright test e2e/file-explorer-real-acceptance.spec.ts \
+              --config=e2e/playwright.config.ts \
+              --project=chromium --grep='KCONTENT-LIVE' --reporter=list --retries=0
+          elif [[ "${{ inputs.scenario }}" == "plugin-surfaces" ]]; then
+            test "$KAREN_PLUGIN_SURFACES_ACCEPTANCE" = "true" || {
+              echo "::error::Refusing skipped plugin live acceptance"
+              exit 1
+            }
+            npx playwright test e2e/first-party-plugin-live-acceptance.spec.ts \
+              --config=e2e/playwright.config.ts \
+              --project=chromium --reporter=list --retries=0
+          elif [[ "${{ inputs.scenario }}" == "file-explorer" ]]; then
+            npx playwright test e2e/file-explorer-real-acceptance.spec.ts \
+              --config=e2e/playwright.config.ts \
+              --project=chromium --grep='KFILE-LIVE' --reporter=list --retries=0
+          else
+            npx playwright test e2e/settings-visual-acceptance.spec.ts \
+              --config=e2e/playwright.config.ts \
+              --project=chromium --reporter=list --retries=0
+          fi
+
+      - name: Prove protected specialist lifecycle and cross-tenant readback
+        if: inputs.scenario == 'specialist-participation'
+        shell: bash
+        env:
+          KAREN_SPECIALIST_PARTICIPATION_ACCEPTANCE: "true"
+          KAREN_SPECIALIST_LIFECYCLE_ACCEPTANCE: "true"
+          KAREN_SPECIALIST_CROSS_TENANT_ACCEPTANCE: "true"
+          KAREN_E2E_CAPTURE_VIDEO: "false"
+          KAREN_UX_EMAIL: ${{ secrets.KAREN_UX_EMAIL }}
+          KAREN_UX_PASSWORD: ${{ secrets.KAREN_UX_PASSWORD }}
+          KAREN_UX_ACCOUNT_B_EMAIL: ${{ secrets.KAREN_UX_ACCOUNT_B_EMAIL }}
+          KAREN_UX_ACCOUNT_B_PASSWORD: ${{ secrets.KAREN_UX_ACCOUNT_B_PASSWORD }}
+          KAREN_UX_ACCOUNT_C_EMAIL: ${{ secrets.KAREN_UX_ACCOUNT_C_EMAIL }}
+          KAREN_UX_ACCOUNT_C_PASSWORD: ${{ secrets.KAREN_UX_ACCOUNT_C_PASSWORD }}
+          KAREN_UX_ACCOUNT_A_PARTICIPATION_RUN_ID: ${{ secrets.KAREN_UX_ACCOUNT_A_PARTICIPATION_RUN_ID }}
+          KAREN_UX_ACCOUNT_B_PARTICIPATION_RUN_ID: ${{ secrets.KAREN_UX_ACCOUNT_B_PARTICIPATION_RUN_ID }}
+          KAREN_UX_ACCOUNT_A_EMPTY_PARTICIPATION_RUN_ID: ${{ secrets.KAREN_UX_ACCOUNT_A_EMPTY_PARTICIPATION_RUN_ID }}
+          KAREN_UX_ACCOUNT_C_PARTICIPATION_RUN_ID: ${{ secrets.KAREN_UX_ACCOUNT_C_PARTICIPATION_RUN_ID }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: bash "$GITHUB_WORKSPACE/scripts/ci/run_specialist_browser_acceptance.sh" vercel
+
+      - name: Reattest deployed provenance and current main after browser proof
+        working-directory: .
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PYTHONPATH: ${{ github.workspace }}
+          VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
+          VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: |
+          set -euo pipefail
+          python scripts/ci/verify_vercel_deployment.py
+          python scripts/ci/verify_deployment_revision.py
+          if [[ "${{ inputs.scenario }}" == "specialist-participation" ]]; then
+            python -m scripts.ci.verify_backend_target --base-url "$KAREN_BASE_URL"
+          fi
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          main_sha="$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq '.commit.sha')"
+          test "$main_sha" = "$TARGET_SHA" || { echo "::error::Reviewed main moved during acceptance"; exit 1; }
+
+      # Do not upload artifacts, credentials, traces, video or screenshots.

@@ -1,29 +1,19 @@
-"""
-Production-grade tenant management system for AI Karen.
-Handles tenant lifecycle, schema management, and data isolation.
-"""
+from __future__ import annotations
 
-import asyncio
 import logging
 import uuid
 from datetime import datetime, timedelta
-from typing import Dict, List, Optional, Any, Union
-from contextlib import asynccontextmanager
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 from dataclasses import dataclass, field
 
 from sqlalchemy import text, select, update, delete
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.exc import IntegrityError
 
 from ai_karen_engine.database.client import MultiTenantPostgresClient
-from ai_karen_engine.database.models import (
-    Tenant,
-    AuthUser,
-    TenantConversation,
-    TenantMemoryEntry,
-)
-from ai_karen_engine.core.model_runtime.milvus_client import MilvusClient
-from ai_karen_engine.core.model_runtime.embedding_manager import EmbeddingManager
+from ai_karen_engine.database.models import AuditLog, Tenant
+
+if TYPE_CHECKING:
+    from ai_karen_engine.core.model_runtime.embedding_manager import EmbeddingManager
 
 logger = logging.getLogger(__name__)
 
@@ -39,12 +29,10 @@ class TenantConfig:
     limits: Dict[str, int] = field(default_factory=dict)
     
     def __post_init__(self):
-        """Set default limits based on subscription tier."""
         if not self.limits:
             self.limits = self._get_default_limits()
     
     def _get_default_limits(self) -> Dict[str, int]:
-        """Get default limits based on subscription tier."""
         limits_map = {
             "basic": {
                 "max_users": 5,
@@ -61,7 +49,7 @@ class TenantConfig:
                 "storage_mb": 1000
             },
             "enterprise": {
-                "max_users": -1,  # unlimited
+                "max_users": -1,
                 "max_conversations": -1,
                 "max_memory_items": -1,
                 "max_plugins": -1,
@@ -84,7 +72,6 @@ class TenantStats:
     created_at: datetime
     
     def to_dict(self) -> Dict[str, Any]:
-        """Convert to dictionary."""
         return {
             "tenant_id": self.tenant_id,
             "user_count": self.user_count,
@@ -103,18 +90,9 @@ class TenantManager:
     def __init__(
         self,
         db_client: MultiTenantPostgresClient,
-        milvus_client: Optional[MilvusClient] = None,
         embedding_manager: Optional[EmbeddingManager] = None
     ):
-        """Initialize tenant manager.
-        
-        Args:
-            db_client: Database client
-            milvus_client: Milvus vector database client
-            embedding_manager: Embedding manager for vector operations
-        """
         self.db_client = db_client
-        self.milvus_client = milvus_client
         self.embedding_manager = embedding_manager
         self._tenant_cache: Dict[str, Tenant] = {}
         self._stats_cache: Dict[str, TenantStats] = {}
@@ -125,26 +103,40 @@ class TenantManager:
         self,
         config: TenantConfig,
         admin_email: str,
-        admin_roles: Optional[List[str]] = None
+        admin_roles: Optional[List[str]] = None,
+        *,
+        admin_password: str,
+        admin_full_name: str,
+        operator_id: str,
     ) -> Tenant:
-        """Create a new tenant with complete setup.
-        
-        Args:
-            config: Tenant configuration
-            admin_email: Admin user email
-            admin_roles: Admin user roles
-            
-        Returns:
-            Created tenant
+        """Create the tenant, initial administrator and audit receipt atomically.
+
+        Only the trusted platform-authorized caller may invoke this operation.
+        The operator identifies that caller, not the newly created administrator.
         """
-        if admin_roles is None:
-            admin_roles = ["admin", "user"]
-        
-        logger.info(f"Creating tenant: {config.name} ({config.slug})")
-        
+        from ai_karen_engine.auth.auth_service import get_auth_service
+        from ai_karen_engine.persistence.postgres.transactions import (
+            apply_authenticated_transaction_context,
+        )
+
+        roles = ["admin", "user"] if admin_roles is None else list(admin_roles)
+        if "admin" not in roles or any(role not in {"admin", "user"} for role in roles):
+            raise ValueError("Initial tenant administrator roles are invalid")
+        if not admin_password or not admin_full_name.strip():
+            raise ValueError("Administrator credentials and name are required")
+
         try:
+            operator = uuid.UUID(str(operator_id))
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError("A valid authenticated operator is required") from None
+        if operator.int == 0:
+            raise ValueError("A valid authenticated operator is required")
+
+        auth = await get_auth_service()
+        try:
+            # Shared tables are migration-owned. The session scope is the sole
+            # commit/rollback owner; no compatibility schema operations.
             async with self.db_client.get_async_session() as session:
-                # Create tenant record
                 tenant = Tenant(
                     name=config.name,
                     slug=config.slug,
@@ -152,61 +144,54 @@ class TenantManager:
                     settings={
                         **config.settings,
                         "features": config.features,
-                        "limits": config.limits
-                    }
+                        "limits": config.limits,
+                    },
                 )
-                
                 session.add(tenant)
-                await session.flush()  # Get the tenant ID
-                
-                # Create tenant schema
-                schema_created = self.db_client.create_tenant_schema(tenant.id)
-                if not schema_created:
-                    raise RuntimeError(f"Failed to create schema for tenant {tenant.id}")
-                
-                # Create admin user
-                admin_user = AuthUser(
-                    tenant_id=tenant.id,
-                    email=admin_email,
-                    roles=admin_roles,
-                    preferences={"is_admin": True}
+                await session.flush()
+                # The platform-authorized operation owns this fresh transaction.
+                # Bind the newly staged tenant before any RLS-protected account
+                # read or insert. Global uniqueness remains database-enforced.
+                await apply_authenticated_transaction_context(
+                    session, tenant_id=str(tenant.id), user_id=str(operator),
                 )
-                
-                session.add(admin_user)
-                await session.commit()
-                
-                # Initialize vector collections if Milvus is available
-                if self.milvus_client:
-                    await self._initialize_tenant_vectors(tenant.id)
-                
-                # Cache the tenant
-                self._tenant_cache[str(tenant.id)] = tenant
-                
-                logger.info(f"Successfully created tenant {tenant.id} with admin user {admin_user.id}")
-                return tenant
-                
-        except IntegrityError as e:
-            logger.error(f"Tenant creation failed - integrity error: {e}")
-            raise ValueError(f"Tenant with slug '{config.slug}' already exists")
-        except Exception as e:
-            logger.error(f"Failed to create tenant: {e}")
-            # Cleanup on failure
-            if 'tenant' in locals():
-                await self._cleanup_failed_tenant(tenant.id)
-            raise
-    
+                user = await auth.create_user_in_transaction(
+                    session,
+                    email=admin_email,
+                    password=admin_password,
+                    full_name=admin_full_name,
+                    tenant_id=str(tenant.id),
+                    roles=roles,
+                    is_verified=True,
+                )
+                if user.tenant_id != str(tenant.id):
+                    raise RuntimeError("Initial administrator tenant assignment failed")
+
+                session.add(AuditLog(
+                    tenant_id=str(tenant.id),
+                    user_id=str(operator),
+                    actor_type="user",
+                    action="admin_tenant_create",
+                    resource_type="tenant",
+                    resource_id=str(tenant.id),
+                    details={"initial_admin_user_id": user.id},
+                ))
+                # Surface an audit constraint failure before reporting success.
+                # The existing session owner commits or rolls back all rows.
+                await session.flush()
+        except IntegrityError:
+            logger.warning("Tenant creation rejected by database integrity constraint")
+            raise ValueError("Tenant or administrator already exists or violates a constraint") from None
+
+        logger.info(
+            "Tenant and initial administrator created",
+            extra={"tenant_id": str(tenant.id), "admin_user_id": user.id},
+        )
+        return tenant
+
     async def get_tenant(self, tenant_id: Union[str, uuid.UUID]) -> Optional[Tenant]:
-        """Get tenant by ID with caching.
-        
-        Args:
-            tenant_id: Tenant ID
-            
-        Returns:
-            Tenant if found
-        """
         tenant_id_str = str(tenant_id)
         
-        # Check cache first
         if tenant_id_str in self._tenant_cache:
             cache_time = self._last_cache_update.get(tenant_id_str)
             if cache_time and datetime.utcnow() - cache_time < self._cache_ttl:
@@ -230,14 +215,6 @@ class TenantManager:
             return None
     
     async def get_tenant_by_slug(self, slug: str) -> Optional[Tenant]:
-        """Get tenant by slug.
-        
-        Args:
-            slug: Tenant slug
-            
-        Returns:
-            Tenant if found
-        """
         try:
             async with self.db_client.get_async_session() as session:
                 result = await session.execute(
@@ -254,15 +231,6 @@ class TenantManager:
         tenant_id: Union[str, uuid.UUID],
         updates: Dict[str, Any]
     ) -> bool:
-        """Update tenant configuration.
-        
-        Args:
-            tenant_id: Tenant ID
-            updates: Fields to update
-            
-        Returns:
-            True if successful
-        """
         try:
             async with self.db_client.get_async_session() as session:
                 await session.execute(
@@ -272,7 +240,6 @@ class TenantManager:
                 )
                 await session.commit()
                 
-                # Invalidate cache
                 self._tenant_cache.pop(str(tenant_id), None)
                 
                 logger.info(f"Updated tenant {tenant_id}")
@@ -283,40 +250,24 @@ class TenantManager:
             return False
     
     async def delete_tenant(self, tenant_id: Union[str, uuid.UUID]) -> bool:
-        """Delete tenant and all associated data.
-        
-        Args:
-            tenant_id: Tenant ID
-            
-        Returns:
-            True if successful
-        """
         logger.warning(f"Deleting tenant {tenant_id} and ALL associated data")
         
         try:
             async with self.db_client.get_async_session() as session:
-                # Get tenant first
                 tenant = await self.get_tenant(tenant_id)
                 if not tenant:
                     logger.warning(f"Tenant {tenant_id} not found")
                     return False
                 
-                # Delete vector collections
-                if self.milvus_client:
-                    await self._cleanup_tenant_vectors(tenant_id)
-                
-                # Drop tenant schema (cascades to all tenant data)
                 schema_dropped = self.db_client.drop_tenant_schema(tenant_id)
                 if not schema_dropped:
                     logger.error(f"Failed to drop schema for tenant {tenant_id}")
                 
-                # Delete tenant record
                 await session.execute(
                     delete(Tenant).where(Tenant.id == tenant_id)
                 )
                 await session.commit()
                 
-                # Clear caches
                 self._tenant_cache.pop(str(tenant_id), None)
                 self._stats_cache.pop(str(tenant_id), None)
                 self._last_cache_update.pop(str(tenant_id), None)
@@ -329,17 +280,8 @@ class TenantManager:
             return False
     
     async def get_tenant_stats(self, tenant_id: Union[str, uuid.UUID]) -> Optional[TenantStats]:
-        """Get comprehensive tenant statistics.
-        
-        Args:
-            tenant_id: Tenant ID
-            
-        Returns:
-            Tenant statistics
-        """
         tenant_id_str = str(tenant_id)
         
-        # Check cache
         if tenant_id_str in self._stats_cache:
             cache_time = self._last_cache_update.get(f"stats_{tenant_id_str}")
             if cache_time and datetime.utcnow() - cache_time < self._cache_ttl:
@@ -353,7 +295,6 @@ class TenantManager:
             async with self.db_client.get_async_session() as session:
                 schema_name = self.db_client.get_tenant_schema_name(tenant_id)
                 
-                # Get counts from tenant tables
                 queries = {
                     "user_count": f"SELECT COUNT(*) FROM users WHERE tenant_id = '{tenant_id}'",
                     "conversation_count": f"SELECT COUNT(*) FROM {schema_name}.conversations",
@@ -366,8 +307,7 @@ class TenantManager:
                     result = await session.execute(text(query))
                     stats_data[key] = result.scalar() or 0
                 
-                # Get storage usage
-                storage_query = text(f"""
+                storage_query = text("""
                     SELECT COALESCE(
                         SUM(pg_total_relation_size(schemaname||'.'||tablename))::bigint / (1024*1024), 
                         0
@@ -377,7 +317,6 @@ class TenantManager:
                 result = await session.execute(storage_query, {"schema_name": schema_name})
                 storage_used_mb = float(result.scalar() or 0)
                 
-                # Get last activity
                 activity_query = text(f"""
                     SELECT MAX(created_at) FROM (
                         SELECT created_at FROM {schema_name}.conversations
@@ -401,7 +340,6 @@ class TenantManager:
                     created_at=tenant.created_at
                 )
                 
-                # Cache the stats
                 self._stats_cache[tenant_id_str] = stats
                 self._last_cache_update[f"stats_{tenant_id_str}"] = datetime.utcnow()
                 
@@ -417,16 +355,6 @@ class TenantManager:
         limit: int = 100,
         offset: int = 0
     ) -> List[Tenant]:
-        """List tenants with pagination.
-        
-        Args:
-            active_only: Only return active tenants
-            limit: Maximum number of tenants to return
-            offset: Number of tenants to skip
-            
-        Returns:
-            List of tenants
-        """
         try:
             async with self.db_client.get_async_session() as session:
                 query = select(Tenant).order_by(Tenant.created_at.desc())
@@ -448,15 +376,6 @@ class TenantManager:
         tenant_id: Union[str, uuid.UUID],
         resource_type: str
     ) -> Dict[str, Any]:
-        """Check if tenant is within resource limits.
-        
-        Args:
-            tenant_id: Tenant ID
-            resource_type: Type of resource to check
-            
-        Returns:
-            Limit check results
-        """
         tenant = await self.get_tenant(tenant_id)
         if not tenant:
             return {"error": "Tenant not found"}
@@ -467,7 +386,6 @@ class TenantManager:
         
         limits = tenant.settings.get("limits", {})
         
-        # Map resource types to stats and limits
         resource_map = {
             "users": ("user_count", "max_users"),
             "conversations": ("conversation_count", "max_conversations"),
@@ -482,7 +400,6 @@ class TenantManager:
         current_usage = getattr(stats, stat_key, 0)
         limit = limits.get(limit_key, 0)
         
-        # -1 means unlimited
         if limit == -1:
             return {
                 "resource_type": resource_type,
@@ -504,80 +421,16 @@ class TenantManager:
             "remaining": max(0, limit - current_usage)
         }
     
-    async def _initialize_tenant_vectors(self, tenant_id: Union[str, uuid.UUID]):
-        """Initialize vector collections for tenant."""
-        if not self.milvus_client:
-            return
-        
-        try:
-            collection_name = f"tenant_{str(tenant_id).replace('-', '_')}"
-            
-            # Create collection for tenant memories
-            await self.milvus_client.create_collection(
-                collection_name=collection_name,
-                dimension=384,  # Default embedding dimension
-                description=f"Memory vectors for tenant {tenant_id}"
-            )
-            
-            logger.info(f"Initialized vector collection for tenant {tenant_id}")
-            
-        except Exception as e:
-            logger.error(f"Failed to initialize vectors for tenant {tenant_id}: {e}")
-    
-    async def _cleanup_tenant_vectors(self, tenant_id: Union[str, uuid.UUID]):
-        """Cleanup vector collections for tenant."""
-        if not self.milvus_client:
-            return
-        
-        try:
-            collection_name = f"tenant_{str(tenant_id).replace('-', '_')}"
-            await self.milvus_client.drop_collection(collection_name)
-            logger.info(f"Cleaned up vector collection for tenant {tenant_id}")
-            
-        except Exception as e:
-            logger.error(f"Failed to cleanup vectors for tenant {tenant_id}: {e}")
-    
-    async def _cleanup_failed_tenant(self, tenant_id: Union[str, uuid.UUID]):
-        """Cleanup after failed tenant creation."""
-        try:
-            # Drop schema if it was created
-            self.db_client.drop_tenant_schema(tenant_id)
-            
-            # Cleanup vectors if they were created
-            if self.milvus_client:
-                await self._cleanup_tenant_vectors(tenant_id)
-            
-            logger.info(f"Cleaned up failed tenant creation for {tenant_id}")
-            
-        except Exception as e:
-            logger.error(f"Failed to cleanup failed tenant {tenant_id}: {e}")
-    
     async def health_check(self) -> Dict[str, Any]:
-        """Perform health check on tenant management system.
-        
-        Returns:
-            Health check results
-        """
         try:
-            # Check database connectivity
             db_health = self.db_client.health_check()
             
-            # Check tenant count
             tenants = await self.list_tenants(limit=1)
             tenant_count = len(tenants)
             
-            # Check vector database if available
-            vector_health = None
-            if self.milvus_client:
-                try:
-                    vector_health = await self.milvus_client.health_check()
-                except Exception as e:
-                    vector_health = {"status": "unhealthy", "error": str(e)}
-            
             return {
-                "status": "healthy" if db_health["status"] == "healthy" else "unhealthy",
+                "status": "healthy" if db_health.get("status") == "healthy" else "unhealthy",
                 "database": db_health,
-                "vector_database": vector_health,
                 "tenant_count": tenant_count,
                 "cache_size": len(self._tenant_cache),
                 "timestamp": datetime.utcnow().isoformat()
@@ -589,3 +442,174 @@ class TenantManager:
                 "error": str(e),
                 "timestamp": datetime.utcnow().isoformat()
             }
+
+
+class ActiveTenantNotFound(LookupError):
+    """The requested tenant has no active durable row."""
+
+
+WORKSPACE_MODEL_SETTINGS_KEY = "workspace_model_settings"
+_ALLOWED_WORKSPACE_MODEL_SCALARS = frozenset(
+    {"provider", "model", "last_selected_model", "chat_response_mode"}
+)
+_ALLOWED_WORKSPACE_MODEL_FIELDS = _ALLOWED_WORKSPACE_MODEL_SCALARS | frozenset(
+    {"provider_models"}
+)
+_FORBIDDEN_SECRET_TOKENS = ("api_key", "secret", "token", "password", "credential", "authorization")
+
+
+def _parse_canonical_tenant_uuid(tenant_id: Union[str, uuid.UUID]) -> uuid.UUID:
+    raw = str(tenant_id or "").strip()
+    if not raw or raw.lower() == "default":
+        raise ValueError("Explicit valid tenant UUID is required")
+    parsed = uuid.UUID(raw)
+    if parsed.int == 0:
+        raise ValueError("Explicit non-zero tenant UUID is required")
+    return parsed
+
+
+def _sanitize_workspace_model_updates(updates: Dict[str, Any]) -> Dict[str, Any]:
+    """Allow only typed workspace model defaults; reject secrets and unknown keys."""
+    if not isinstance(updates, dict):
+        raise ValueError("Workspace model settings update must be a mapping")
+    cleaned: Dict[str, Any] = {}
+    for key, value in updates.items():
+        key_str = str(key or "").strip()
+        key_lower = key_str.lower()
+        if any(tok in key_lower for tok in _FORBIDDEN_SECRET_TOKENS):
+            raise ValueError(f"Secret-bearing field '{key_str}' cannot be stored in tenant settings")
+        if key_str not in _ALLOWED_WORKSPACE_MODEL_FIELDS:
+            raise ValueError(f"Unsupported workspace model setting field: {key_str}")
+        if key_str == "provider_models":
+            if not isinstance(value, dict):
+                raise ValueError("provider_models must be a mapping of provider_id to model_id")
+            pm: Dict[str, str] = {}
+            for pid, mid in value.items():
+                pid_s = str(pid or "").strip()
+                mid_s = str(mid or "").strip()
+                if not pid_s or any(tok in pid_s.lower() for tok in _FORBIDDEN_SECRET_TOKENS):
+                    raise ValueError("Invalid provider key in provider_models")
+                if mid_s:
+                    pm[pid_s] = mid_s
+            cleaned["provider_models"] = pm
+        else:
+            val_s = str(value or "").strip()
+            if val_s:
+                cleaned[key_str] = val_s
+    return cleaned
+
+
+def _extract_workspace_model_settings(raw_settings: Any) -> Dict[str, Any]:
+    if not isinstance(raw_settings, dict):
+        return {}
+    block = raw_settings.get(WORKSPACE_MODEL_SETTINGS_KEY)
+    if not isinstance(block, dict):
+        return {}
+    result: Dict[str, Any] = {}
+    for key in _ALLOWED_WORKSPACE_MODEL_SCALARS:
+        val = block.get(key)
+        if isinstance(val, str) and val.strip():
+            result[key] = val.strip()
+    raw_pm = block.get("provider_models")
+    if isinstance(raw_pm, dict):
+        result["provider_models"] = {
+            str(k).strip(): str(v).strip()
+            for k, v in raw_pm.items()
+            if isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()
+        }
+    return result
+
+
+async def load_tenant_workspace_model_settings(
+    tenant_id: Union[str, uuid.UUID],
+) -> Dict[str, Any]:
+    """Read durable tenant-scoped workspace model defaults directly from PostgreSQL.
+
+    Never reads from an in-process cache so multi-worker/multi-container API
+    instances always observe immediately consistent tenant configuration.
+    """
+    from ai_karen_engine.persistence.postgres.transactions import async_transaction_scope
+
+    tenant_uuid = _parse_canonical_tenant_uuid(tenant_id)
+    async with async_transaction_scope(tenant_id=str(tenant_uuid)) as session:
+        row = (
+            await session.execute(
+                text(
+                    "SELECT settings FROM public.tenants "
+                    "WHERE id = :tenant_id AND is_active = true"
+                ),
+                {"tenant_id": tenant_uuid},
+            )
+        ).first()
+    if row is None:
+        raise ActiveTenantNotFound("Active tenant not found")
+    return _extract_workspace_model_settings(row[0])
+
+
+async def save_tenant_workspace_model_settings(
+    tenant_id: Union[str, uuid.UUID],
+    updates: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Atomically merge tenant workspace model defaults in PostgreSQL under row lock.
+
+    Uses SELECT ... FOR UPDATE on the canonical public.tenants row so concurrent
+    multi-process writes serialize cleanly without lost updates or file races.
+    """
+    import copy
+    import json
+    from ai_karen_engine.persistence.postgres.transactions import async_transaction_scope
+
+    tenant_uuid = _parse_canonical_tenant_uuid(tenant_id)
+    cleaned = _sanitize_workspace_model_updates(updates)
+
+    async with async_transaction_scope(tenant_id=str(tenant_uuid)) as session:
+        row = (
+            await session.execute(
+                text(
+                    "SELECT settings FROM public.tenants "
+                    "WHERE id = :tenant_id AND is_active = true FOR UPDATE"
+                ),
+                {"tenant_id": tenant_uuid},
+            )
+        ).first()
+        if row is None:
+            raise ActiveTenantNotFound("Active tenant not found")
+
+        current_settings = copy.deepcopy(row[0]) if isinstance(row[0], dict) else {}
+        ws = _extract_workspace_model_settings(current_settings)
+        provider_models = dict(ws.get("provider_models") or {})
+
+        for key in _ALLOWED_WORKSPACE_MODEL_SCALARS:
+            if key in cleaned:
+                ws[key] = cleaned[key]
+        if "provider_models" in cleaned:
+            provider_models.update(cleaned["provider_models"])
+        if provider_models:
+            ws["provider_models"] = provider_models
+
+        current_settings[WORKSPACE_MODEL_SETTINGS_KEY] = ws
+        await session.execute(
+            text(
+                "UPDATE public.tenants "
+                "SET settings = CAST(:settings_json AS jsonb), updated_at = NOW() "
+                "WHERE id = :tenant_id AND is_active = true"
+            ),
+            {
+                "tenant_id": tenant_uuid,
+                "settings_json": json.dumps(current_settings, ensure_ascii=False),
+            },
+        )
+    return ws
+
+
+async def count_active_tenants() -> int:
+    """Return the live count of active tenants in PostgreSQL."""
+    from ai_karen_engine.persistence.postgres.transactions import async_transaction_scope
+
+    async with async_transaction_scope() as session:
+        count = (
+            await session.execute(
+                text("SELECT COUNT(*) FROM public.tenants WHERE is_active = true")
+            )
+        ).scalar()
+    return int(count or 0)

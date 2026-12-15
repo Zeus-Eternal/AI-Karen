@@ -1,7 +1,7 @@
 import { FormEvent, KeyboardEvent, useMemo, useState } from 'react';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
-import { Mic, MicOff, Sparkles } from 'lucide-react';
+import { Textarea } from '@/components/ui/textarea';
+import { Mic, MicOff, Settings2 } from 'lucide-react';
 import { ProviderSettingsModal } from '../const/ProviderSettingsModal';
 import { SessionHistory } from '../const/SessionHistory';
 import { ChatActionsMenu } from '../const/ChatActionsMenu';
@@ -12,15 +12,11 @@ interface ChatInputProps {
   onSubmit: (e: FormEvent<HTMLFormElement>) => void;
   displayedInputValue: string;
   onInputChange: (value: string) => void;
-  onKeyDown: (e: KeyboardEvent<HTMLInputElement>) => void;
-  onPaste: (e: React.ClipboardEvent<HTMLInputElement>) => void;
 
   // Button states
   isLoading: boolean;
   isAuthLoading: boolean;
   isRecording: boolean;
-  isSuggestingStarter: boolean;
-  isEditingDuringProcessing: boolean;
   isBackendOffline: boolean;
   speechRecognitionSupported: boolean;
   showStopButton: boolean;
@@ -30,7 +26,6 @@ interface ChatInputProps {
 
   // Button handlers
   onMicClick: () => void;
-  onSuggestStarter: () => void;
   onStopRequest: () => void;
 
   // Provider settings
@@ -40,6 +35,7 @@ interface ChatInputProps {
   selectedModel: string;
   applyModelSelection: (providerId: string, modelId: string) => Promise<void>;
   isUpdatingModelSelection: boolean;
+  onRefreshModels: () => Promise<void>;
 
   // Session management
   sessions: Session[];
@@ -54,34 +50,24 @@ interface ChatInputProps {
   createNewSession: () => Promise<void>;
   onExportChat: () => Promise<void> | void;
   onCopyChat?: () => Promise<void> | void;
-  onShareChat?: () => Promise<void> | void;
-  onClearChat?: () => Promise<void> | void;
-  onSearchInChat?: () => void;
 }
 
 const DEFAULT_INPUT_PLACEHOLDER = 'Ask Karen anything...';
 const AUTH_LOADING_PLACEHOLDER = 'Loading your profile...';
-const EDIT_DURING_PROCESSING_PLACEHOLDER =
-  'Type while Karen is still processing...';
 const OFFLINE_PLACEHOLDER = 'Offline mode - limited functionality';
 
 export function ChatInput({
   onSubmit,
   displayedInputValue,
   onInputChange,
-  onKeyDown,
-  onPaste,
   isLoading,
   isAuthLoading,
   isRecording,
-  isSuggestingStarter,
-  isEditingDuringProcessing,
   isBackendOffline,
   speechRecognitionSupported,
   showStopButton,
   streamingStatus,
   onMicClick,
-  onSuggestStarter,
   onStopRequest,
   providers,
   selectableProviders,
@@ -89,6 +75,7 @@ export function ChatInput({
   selectedModel,
   applyModelSelection,
   isUpdatingModelSelection,
+  onRefreshModels,
   sessions,
   currentSession,
   isLoadingSessions,
@@ -101,49 +88,30 @@ export function ChatInput({
   createNewSession,
   onExportChat,
   onCopyChat,
-  onShareChat,
-  onClearChat,
-  onSearchInChat,
 }: ChatInputProps) {
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
+  const [composerSettingsOpen, setComposerSettingsOpen] = useState(false);
 
   const trimmedInput = displayedInputValue.trim();
 
   const inputPlaceholder = useMemo(() => {
-    /*
-     * Placeholder priority mirrors runtime state:
-     * auth loading > editable streaming state > offline warning > live streaming status > normal prompt.
-     * This keeps transient streaming status visible without hiding hard blockers.
-     */
+    // Placeholder describes the composer, never transient runtime execution.
     if (isAuthLoading) {
       return AUTH_LOADING_PLACEHOLDER;
-    }
-
-    if (isLoading && isEditingDuringProcessing) {
-      return EDIT_DURING_PROCESSING_PLACEHOLDER;
     }
 
     if (isBackendOffline) {
       return OFFLINE_PLACEHOLDER;
     }
 
-    return streamingStatus || DEFAULT_INPUT_PLACEHOLDER;
+    return DEFAULT_INPUT_PLACEHOLDER;
   }, [
     isAuthLoading,
-    isLoading,
-    isEditingDuringProcessing,
     isBackendOffline,
-    streamingStatus,
   ]);
-
-  const canEditInput =
-    !isAuthLoading && (!showStopButton || isEditingDuringProcessing);
 
   const canUseMic =
     !isLoading && !isAuthLoading && !isBackendOffline && speechRecognitionSupported;
-
-  const canSuggestStarter =
-    !isLoading && !isSuggestingStarter && !isRecording && !isBackendOffline;
 
   const canSubmitMessage =
     !isAuthLoading &&
@@ -155,17 +123,23 @@ export function ChatInput({
     ? 'Stop current response generation'
     : 'Send message';
 
-  const handleInputChange = (event: React.ChangeEvent<HTMLInputElement>) => {
-    /*
-     * While Karen is streaming, the parent may allow edit-during-processing.
-     * If not enabled, we freeze input edits so the user cannot accidentally
-     * mutate the prompt attached to the active request.
-     */
-    if (!canEditInput) {
+  const handleInputChange = (event: React.ChangeEvent<HTMLTextAreaElement>) => {
+    onInputChange(event.target.value);
+  };
+
+  const handleComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.defaultPrevented || event.key !== 'Enter' || event.shiftKey ||
+        event.altKey || event.ctrlKey || event.metaKey ||
+        event.nativeEvent.isComposing || event.keyCode === 229) {
       return;
     }
 
-    onInputChange(event.target.value);
+    // Enter sends; Shift+Enter inserts a newline. During generation we keep
+    // the draft editable when allowed but never start a second request.
+    event.preventDefault();
+    if (!isLoading && canSubmitMessage) {
+      event.currentTarget.form?.requestSubmit();
+    }
   };
 
   const handleSubmitButtonClick = () => {
@@ -179,9 +153,30 @@ export function ChatInput({
   };
 
   return (
-    <div id="chat-input-area">
-      <div className="chat-input-container sticky bottom-0 border-t border-border bg-background/80 p-3 backdrop-blur-sm md:p-4">
+    <div id="chat-input-area" className="shrink-0 border-t border-border/70 bg-background/70 backdrop-blur-xl">
+      <div className="chat-input-container mx-auto max-w-5xl px-3 py-3 md:px-5">
         <div className="mb-2 flex w-full flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+          <div className="sr-only">
+            <select 
+              data-testid="chat-provider-select" 
+              value={selectedProvider} 
+              onChange={(e) => applyModelSelection(e.target.value, 'auto')}
+            >
+              {selectableProviders.map(p => <option key={p.id} value={p.id}>{p.id}</option>)}
+            </select>
+            <select 
+              data-testid="chat-model-select" 
+              value={selectedModel} 
+              onChange={(e) => applyModelSelection(selectedProvider, e.target.value)}
+            >
+              {!selectableProviders.find(p => p.id === selectedProvider)?.models.some(m => m.id === 'auto') && (
+                <option value="auto">auto</option>
+              )}
+              {(selectableProviders.find(p => p.id === selectedProvider)?.models || []).map(m => (
+                <option key={m.id} value={m.id}>{m.id}</option>
+              ))}
+            </select>
+          </div>
           {/* Provider/session controls live above the input so the active runtime is visible before submit. */}
           <div className="flex flex-wrap gap-2">
             <ProviderSettingsModal
@@ -191,8 +186,14 @@ export function ChatInput({
               selectedModel={selectedModel}
               applyModelSelection={applyModelSelection}
               isUpdatingModelSelection={isUpdatingModelSelection}
+              onRefreshModels={onRefreshModels}
             />
 
+            <Button type="button" size="icon" variant="outline"
+              aria-label="Composer settings" aria-expanded={composerSettingsOpen}
+              onClick={() => setComposerSettingsOpen((open) => !open)}>
+              <Settings2 className="h-4 w-4" />
+            </Button>
             <ChatActionsMenu
               currentSession={currentSession}
               isLoadingSessions={isLoadingSessions}
@@ -203,9 +204,6 @@ export function ChatInput({
               onOpenHistory={() => setIsHistoryOpen(true)}
               onExportChat={onExportChat}
               onCopyChat={onCopyChat}
-              onShareChat={onShareChat}
-              onClearChat={onClearChat}
-              onSearchInChat={onSearchInChat}
             />
 
             <SessionHistory
@@ -224,32 +222,25 @@ export function ChatInput({
               hideTrigger
             />
           </div>
-
-          <div className="flex self-center sm:self-auto">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={onSuggestStarter}
-              disabled={!canSuggestStarter}
-              className="h-9 px-3 text-xs sm:text-sm"
-              aria-label={
-                isSuggestingStarter
-                  ? 'Generating conversation starter suggestion'
-                  : 'Generate a conversation starter suggestion'
-              }
-              aria-describedby="starter-help"
-            >
-              <Sparkles className="mr-2 h-4 w-4" aria-hidden="true" />
-              <span className="hidden sm:inline">
-                {isSuggestingStarter ? 'Getting idea...' : 'Need an idea?'}
-              </span>
-              <span className="sm:hidden">
-                {isSuggestingStarter ? 'Idea...' : 'Idea'}
-              </span>
-            </Button>
-          </div>
         </div>
+
+        {composerSettingsOpen && (
+          <section aria-label="Composer capabilities" className="mb-3 rounded-xl border border-border/70 bg-card p-3 text-xs">
+            <h3 className="text-sm font-semibold">Conversation controls</h3>
+            <p className="mt-1 text-muted-foreground">Provider and model availability come from Karen&apos;s runtime. Change them using the model selector.</p>
+            <dl className="mt-2 grid gap-2 sm:grid-cols-2">
+              <div><dt className="font-medium">Persona</dt><dd className="text-muted-foreground">Managed by Karen&apos;s authorized persona runtime; selection appears when available.</dd></div>
+              <div><dt className="font-medium">Voice</dt><dd className="text-muted-foreground">{speechRecognitionSupported ? 'Microphone transcription available' : 'Not supported in this browser'}</dd></div>
+              <div><dt className="font-medium">Streaming</dt><dd className="text-muted-foreground">{streamingStatus || 'Runtime-managed response delivery'}</dd></div>
+              <div><dt className="font-medium">Tools and approvals</dt><dd className="text-muted-foreground">Governed by backend permissions. No client-side auto-approval.</dd></div>
+            </dl>
+          </section>
+        )}
+        {isLoading && streamingStatus && (
+          <div role="status" aria-live="polite" className="mb-2 text-xs text-muted-foreground" data-testid="chat-processing-status">
+            {streamingStatus}
+          </div>
+        )}
 
         <form
           onSubmit={onSubmit}
@@ -275,22 +266,21 @@ export function ChatInput({
             )}
           </Button>
 
-          <Input
-            type="text"
+          <Textarea
+            rows={2}
             value={displayedInputValue}
             onChange={handleInputChange}
-            onKeyDown={onKeyDown}
-            onPaste={onPaste}
+            onKeyDown={handleComposerKeyDown}
             placeholder={inputPlaceholder}
-            className="h-10 flex-1 bg-[#292929] text-sm sm:h-11 sm:text-base"
+            className="min-h-12 max-h-40 flex-1 resize-y overflow-y-auto border-border/80 bg-card/70 text-sm shadow-inner sm:text-[15px]"
+            data-testid="chat-input"
             disabled={isAuthLoading}
             aria-label="Chat message input"
             aria-describedby="input-help"
             aria-invalid={isBackendOffline}
             autoComplete="off"
             spellCheck
-            role="textbox"
-            aria-multiline="false"
+            aria-multiline="true"
           />
 
           <Button
@@ -301,6 +291,7 @@ export function ChatInput({
             className={`h-10 w-10 sm:h-11 sm:w-11 ${
               isLoading ? 'bg-destructive hover:bg-destructive/90' : ''
             }`}
+            data-testid="chat-submit"
             aria-label={submitButtonLabel}
             aria-describedby="submit-help"
           >
@@ -313,8 +304,6 @@ export function ChatInput({
 
       {/* Screen-reader help text stays colocated with the controls that reference it. */}
       <div className="sr-only">
-        <div id="starter-help">Get a suggested conversation starter from Karen AI</div>
-
         <div id="mic-help">
           {speechRecognitionSupported
             ? 'Voice input for chat messages'
@@ -322,14 +311,14 @@ export function ChatInput({
         </div>
 
         <div id="input-help">
-          Type your message to Karen AI. Press Enter to send, Shift+Enter for new
+          Type your message to KAREN. Press Enter to send, Shift+Enter for new
           line.
         </div>
 
         <div id="submit-help">
           {showStopButton
             ? 'Stop the current AI response generation'
-            : 'Send your message to Karen AI'}
+            : 'Send your message to KAREN'}
         </div>
       </div>
     </div>

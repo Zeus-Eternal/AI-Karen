@@ -1,0 +1,86 @@
+"""
+AI-Karen Personalization Goals Module.
+
+Exports cognitive contracts for goals, intentions, commitments, and
+prospective memory.
+"""
+
+from __future__ import annotations
+
+from .conflicts import ConflictDetector
+from .contracts import (
+    Commitment,
+    CommitmentCondition,
+    CommitmentEvidence,
+    CommitmentParty,
+    CommitmentSource,
+    CommitmentStatus,
+    CommitmentStrength,
+    CompletionEvidenceSource,
+    ConflictSeverity,
+    ConflictType,
+    Goal,
+    GoalConflict,
+    GoalEvidence,
+    GoalId,
+    GoalOrigin,
+    GoalOutcome,
+    GoalPriority,
+    GoalPriorityAssessment,
+    GoalProgress,
+    GoalRevision,
+    GoalSnapshot,
+    GoalState,
+    GoalType,
+    Intention,
+    IntentionEvidence,
+    IntentionPriority,
+    IntentionState,
+    IntentionTriggerType,
+    ProspectiveMemory,
+    ProspectiveState,
+    ProspectiveTrigger,
+    UserGoal,
+    goal_from_user_goal,
+    to_snapshot,
+)
+from .prioritization import GoalPrioritizer
+
+__all__ = [
+    "Commitment",
+    "CommitmentCondition",
+    "CommitmentEvidence",
+    "CommitmentParty",
+    "CommitmentSource",
+    "CommitmentStatus",
+    "CommitmentStrength",
+    "CompletionEvidenceSource",
+    "ConflictDetector",
+    "ConflictSeverity",
+    "ConflictType",
+    "Goal",
+    "GoalConflict",
+    "GoalEvidence",
+    "GoalId",
+    "GoalOrigin",
+    "GoalOutcome",
+    "GoalPrioritizer",
+    "GoalPriority",
+    "GoalPriorityAssessment",
+    "GoalProgress",
+    "GoalRevision",
+    "GoalSnapshot",
+    "GoalState",
+    "GoalType",
+    "Intention",
+    "IntentionEvidence",
+    "IntentionPriority",
+    "IntentionState",
+    "IntentionTriggerType",
+    "ProspectiveMemory",
+    "ProspectiveState",
+    "ProspectiveTrigger",
+    "UserGoal",
+    "goal_from_user_goal",
+    "to_snapshot",
+]

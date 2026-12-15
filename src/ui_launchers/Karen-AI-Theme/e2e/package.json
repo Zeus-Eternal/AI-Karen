@@ -1,0 +1,21 @@
+{
+  "name": "karen-e2e-tests",
+  "version": "1.0.0",
+  "description": "Playwright browser contracts for the KAREN web UI",
+  "scripts": {
+    "test": "playwright test",
+    "test:headed": "playwright test --headed",
+    "test:debug": "playwright test --debug",
+    "test:ui": "playwright test --ui",
+    "report": "playwright show-report",
+    "install": "playwright install chromium"
+  },
+  "keywords": ["playwright", "browser-contract", "e2e", "karen"],
+  "author": "Karen AI Team",
+  "license": "MIT",
+  "devDependencies": {
+    "@playwright/test": "^1.40.0",
+    "@types/node": "^20.10.0",
+    "typescript": "^5.3.0"
+  }
+}

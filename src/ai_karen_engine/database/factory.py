@@ -16,8 +16,6 @@ class DatabaseServiceConfig:
         self,
         # Core database settings
         enable_multi_tenant: bool = True,
-        enable_migrations: bool = True,
-        auto_migrate: bool = False,  # Set to True for auto-migration in dev
         # Manager settings
         enable_conversation_manager: bool = True,
         enable_memory_manager: bool = True,
@@ -32,9 +30,6 @@ class DatabaseServiceConfig:
         enable_audit_logging: bool = True,
     ):
         self.enable_multi_tenant = enable_multi_tenant
-        self.enable_migrations = enable_migrations
-        self.auto_migrate = auto_migrate
-
         self.enable_conversation_manager = enable_conversation_manager
         self.enable_memory_manager = enable_memory_manager
         self.enable_tenant_manager = enable_tenant_manager
@@ -68,6 +63,7 @@ class DatabaseServiceFactory:
                 MultiTenantPostgresClient,
                 DatabaseClient,
             )
+            from ai_karen_engine.integrations.supabase_client import get_supabase_platform
 
             if self.config.enable_multi_tenant:
                 client = MultiTenantPostgresClient()
@@ -78,39 +74,13 @@ class DatabaseServiceFactory:
                 self._services["database_client"] = client
                 logger.info("Standard database client created successfully")
 
+            platform = get_supabase_platform()
+            self._services["supabase_platform"] = platform
+
             return client
 
         except Exception as e:
             logger.error(f"Failed to create database client: {e}")
-            return None
-
-    def create_migration_manager(self):
-        """Create and configure migration manager."""
-        if not self.config.enable_migrations:
-            logger.info("Migration manager disabled by configuration")
-            return None
-
-        try:
-            from ai_karen_engine.database.migration_manager import MigrationManager
-
-            manager = MigrationManager()
-            self._services["migration_manager"] = manager
-            logger.info("Migration manager created successfully")
-
-            # Auto-migrate if configured
-            if self.config.auto_migrate:
-                logger.info("Running auto-migration...")
-                try:
-                    # Run pending migrations
-                    manager.apply_pending_migrations()
-                    logger.info("Auto-migration completed successfully")
-                except Exception as e:
-                    logger.error(f"Auto-migration failed: {e}")
-
-            return manager
-
-        except Exception as e:
-            logger.error(f"Failed to create migration manager: {e}")
             return None
 
     def create_conversation_manager(self):
@@ -203,11 +173,74 @@ class DatabaseServiceFactory:
             logger.error(f"Failed to create tenant manager: {e}")
             return None
 
+    def create_canonical_repositories(self):
+        """Create canonical DATA-CONVERGE-1 repositories."""
+        # A failed reconstruction must not leave an old upload service advertised.
+        self._services.pop("owner_text_upload", None)
+        try:
+            from ai_karen_engine.services.database.repositories import RepositoryFactory
+            from ai_karen_engine.persistence.postgres.transactions import async_transaction_scope
+            from ai_karen_engine.integrations.supabase_client import get_supabase_platform
+
+            db_client = self.get_service("database_client")
+            if not db_client:
+                db_client = self.create_database_client()
+            if not db_client:
+                logger.error("Cannot create canonical repositories: database client unavailable")
+                return None
+
+            session_factory = getattr(db_client, "get_async_session", None)
+            if session_factory is None:
+                logger.error("Cannot create canonical repositories: session factory unavailable")
+                return None
+
+            supabase_platform = get_supabase_platform()
+            # ArtifactStore needs the initialized platform, not its raw SDK
+            # Storage object: the platform owns the bucket, origin and TLS policy.
+            factory = RepositoryFactory(
+                session_factory=session_factory,
+                storage_client=supabase_platform,
+                hierarchy_transaction=async_transaction_scope,
+            )
+
+            self._services["memory_repository"] = factory.create_memory_repository()
+            if "memory_manager" in self._services and hasattr(self._services["memory_manager"], "memory_repository"):
+                self._services["memory_manager"].memory_repository = self._services["memory_repository"]
+
+            self._services["conversation_repository"] = factory.create_conversation_repository()
+
+            self._services["artifact_store"] = factory.create_artifact_store()
+            self._services["upload_session_repository"] = factory.create_upload_session_repository()
+            from ai_karen_engine.core.runtime.owner_text_upload import OwnerTextUploadService
+            owner_text_upload = OwnerTextUploadService(
+                sessions=self._services["upload_session_repository"],
+                artifacts=self._services["artifact_store"],
+            )
+
+            # Reuse the SAME canonical artifact owner for KariSignature
+            # delegate-use verification. A bare style repository without
+            # this dependency must deny document-backed use.
+            from ai_karen_engine.services.writing_style_profile_repository import (
+                WritingStyleProfileRepository,
+            )
+            self._services["writing_style_repository"] = WritingStyleProfileRepository(
+                client_factory=lambda: db_client,
+                artifact_store=self._services["artifact_store"],
+            )
+
+            logger.info("Canonical repositories created successfully")
+            self._services["owner_text_upload"] = owner_text_upload
+            return factory
+
+        except Exception as e:
+            logger.error(f"Failed to create canonical repositories: {e}")
+            return None
+
     def initialize_database(self):
         """
-        Initialize database: create tables, run migrations, seed data.
+        Initialize runtime database services and seed application data.
 
-        This should be called during application startup.
+        Schema migrations are deployment-owned and MUST be applied before startup.
         """
         logger.info("Initializing database...")
 
@@ -221,34 +254,14 @@ class DatabaseServiceFactory:
                 logger.error("Cannot initialize database: client creation failed")
                 return False
 
-            # Create tables
-            try:
-                db_client.create_tables()
-                logger.info("Database tables created/verified")
-            except Exception as e:
-                logger.warning(f"Table creation failed (may already exist): {e}")
+            # Initialize canonical repositories and Supabase platform
+            if self.create_canonical_repositories() is None:
+                logger.error("Canonical database repository initialization failed")
+                return False
 
-            # Run migrations
-            if self.config.enable_migrations:
-                migration_manager = self.get_service("migration_manager")
-                if not migration_manager:
-                    migration_manager = self.create_migration_manager()
-
-            # Seed initial data if needed
-            try:
-                from ai_karen_engine.database.seed.auth_seed import seed_default_auth
-                from ai_karen_engine.database.seed.rbac_seed import seed_rbac_data
-
-                # Seed auth data
-                seed_default_auth()
-                logger.info("Auth data seeded")
-
-                # Seed RBAC data
-                seed_rbac_data()
-                logger.info("RBAC data seeded")
-
-            except Exception as e:
-                logger.warning(f"Data seeding failed (may already exist): {e}")
+            # Runtime initialization never seeds identities or tenant-scoped RBAC.
+            # Schema/baseline data are migration-owned; first-user creation belongs
+            # exclusively to the canonical AuthService first-run transaction.
 
             logger.info("Database initialization completed successfully")
             return True
@@ -270,10 +283,10 @@ class DatabaseServiceFactory:
 
         # Create core services in dependency order
         self.create_database_client()
-        self.create_migration_manager()
         self.create_conversation_manager()
         self.create_memory_manager()
         self.create_tenant_manager()
+        self.create_canonical_repositories()
 
         logger.info(f"All database services created: {list(self._services.keys())}")
         return self._services
@@ -349,6 +362,24 @@ def get_database_service_factory(
     return _global_factory
 
 
+def get_owner_text_upload_service():
+    """Resolve the canonical upload runtime without a second factory or registry.
+
+    Startup may already have constructed the repositories. A cold local
+    runtime may initialize them through this same factory; failure is explicit.
+    A constructed service is not evidence that remote Storage is healthy.
+    """
+    from ai_karen_engine.core.runtime.owner_text_upload import OwnerTextUploadService
+
+    factory = get_database_service_factory()
+    service = factory.get_service("owner_text_upload")
+    if service is None:
+        if factory.create_canonical_repositories() is None:
+            return None
+        service = factory.get_service("owner_text_upload")
+    return service if isinstance(service, OwnerTextUploadService) else None
+
+
 def get_database_client():
     """Get or create global database client."""
     factory = get_database_service_factory()
@@ -421,6 +452,7 @@ __all__ = [
     "DatabaseServiceFactory",
     "get_database_service_factory",
     "get_database_client",
+    "get_owner_text_upload_service",
     "get_conversation_manager",
     "get_memory_manager",
     "get_tenant_manager",

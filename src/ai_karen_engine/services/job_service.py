@@ -1,194 +1,375 @@
-"""
-Job Service for AI Karen Engine.
+"""Durable multi-step automation job service.
 
-Manages persistent multi-step job sequences and their execution.
+Job definitions live in PostgreSQL and every AI-bearing step delegates to the
+canonical ChatRuntime task adapter. The one-time legacy JSON cutover is guarded
+explicitly so pre-existing definitions never disappear silently or leak across
+tenants.
 """
+
+from __future__ import annotations
 
 import asyncio
-import json
 import logging
-import os
 import uuid
-from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from ai_karen_engine.agents import get_agent_integration_service, AgentExecutionMode
-from ai_karen_engine.agents.internal.agent_schemas import AgentTask
+from ai_karen_engine.auth.models import UserData
+from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionStatus
+from ai_karen_engine.core.runtime.task_execution import (
+    build_task_execution_context, execute_task_definition,
+)
+from ai_karen_engine.services.automation.execution import (
+    AutomationTaskExecutionForbidden, owned_execution_authorizer,
+    owned_execution_claim_settings, ScheduledSourceClaim, scheduled_source_authorizer,
+)
+from ai_karen_engine.services.automation.claim_lease import (
+    ClaimLeaseLost, run_with_claim_heartbeat,
+)
+from ai_karen_engine.persistence.repositories.automation_repository import (
+    SqlAutomationRepository,
+    get_automation_repository,
+)
+from ai_karen_engine.services.automation.legacy_job_migration import (
+    LegacyAutomationMigrationRequired,
+    assert_legacy_job_cutover_complete,
+)
+
+
+class JobNotFoundError(LookupError):
+    """Tenant-scoped job definition does not exist."""
+
+
+class JobExecutionError(RuntimeError):
+    """Job execution failed."""
+
+
+class JobBusyError(JobExecutionError):
+    """The job has a running or unreconciled claim."""
+
+
+class JobClaimLost(ClaimLeaseLost, JobExecutionError):
+    """A job no longer owns the execution under which it started."""
+
 
 logger = logging.getLogger(__name__)
 
+
 class JobService:
-    """Service for managing multi-step job sequences."""
+    """Canonical product-level owner for durable multi-step automation jobs."""
 
-    def __init__(self, storage_path: str = "data/automation_jobs.json"):
-        self.storage_path = storage_path
-        self._jobs: Dict[str, Dict[str, Any]] = {}
-        self._load_jobs()
+    def __init__(self, repository: Optional[SqlAutomationRepository] = None) -> None:
+        self._repository = repository or get_automation_repository()
 
-    def _load_jobs(self):
-        """Load jobs from persistent storage."""
-        try:
-            if os.path.exists(self.storage_path):
-                with open(self.storage_path, "r") as f:
-                    self._jobs = json.load(f)
-                logger.info(f"Loaded {len(self._jobs)} jobs from {self.storage_path}")
-            else:
-                # Create directory if it doesn't exist
-                os.makedirs(os.path.dirname(self.storage_path), exist_ok=True)
-                self._jobs = {}
-                self._save_jobs()
-        except Exception as e:
-            logger.error(f"Error loading jobs: {e}")
-            self._jobs = {}
+    @staticmethod
+    def _user(user_context: Any) -> UserData:
+        user = UserData.ensure(user_context)
+        if not str(user.user_id or "").strip():
+            raise ValueError("Authenticated user_id is required")
+        if not str(user.tenant_id or "").strip() or str(user.tenant_id) == "default":
+            raise ValueError("Explicit tenant_id is required")
+        return user
 
-    def _save_jobs(self):
-        """Save jobs to persistent storage."""
-        try:
-            os.makedirs(os.path.dirname(self.storage_path), exist_ok=True)
-            with open(self.storage_path, "w") as f:
-                json.dump(self._jobs, f, indent=2, default=str)
-        except Exception as e:
-            logger.error(f"Error saving jobs: {e}")
+    @staticmethod
+    def _assert_legacy_cutover() -> None:
+        assert_legacy_job_cutover_complete()
 
-    async def list_jobs(self) -> List[Dict[str, Any]]:
-        """List all defined jobs."""
-        jobs = list(self._jobs.values())
-        # Sort by creation date (newest first)
-        jobs.sort(key=lambda x: x.get("created_at", ""), reverse=True)
-        return jobs
+    async def list_jobs(self, user_context: Any) -> List[Dict[str, Any]]:
+        self._assert_legacy_cutover()
+        user = self._user(user_context)
+        return await self._repository.list_jobs(
+            str(user.tenant_id), created_by=str(user.user_id)
+        )
 
-    async def get_job(self, job_id: str) -> Optional[Dict[str, Any]]:
-        """Get a specific job definition."""
-        return self._jobs.get(job_id)
+    async def get_job(
+        self, job_id: str, user_context: Any
+    ) -> Optional[Dict[str, Any]]:
+        self._assert_legacy_cutover()
+        user = self._user(user_context)
+        return await self._repository.get_job(
+            job_id, str(user.tenant_id), created_by=str(user.user_id)
+        )
 
-    async def create_job(self, job_data: Dict[str, Any]) -> Dict[str, Any]:
-        """Create a new job sequence definition."""
-        job_id = f"job_{uuid.uuid4().hex[:8]}"
-        now = datetime.utcnow().isoformat()
-        
-        job_record = {
-            "id": job_id,
-            "name": job_data["name"],
-            "description": job_data["description"],
-            "tasks": job_data.get("tasks", []),
-            "trigger": job_data.get("trigger", "Manual Run"),
-            "created_at": now,
-            "updated_at": now,
-            "status": "Pending",
+    async def get_job_interruption_evidence(
+        self, job_id: str, *, user: UserData,
+    ) -> Dict[str, Any]:
+        """Owner-scoped current-claim evidence, not a recovery mutation."""
+        self._assert_legacy_cutover()
+        if not isinstance(user, UserData) or user.is_active is not True or user.is_verified is not True:
+            raise AutomationTaskExecutionForbidden("job_evidence_not_authorized")
+        user = self._user(user)
+        result = await self._repository.get_job_interruption_evidence(
+            job_id, str(user.tenant_id), created_by=str(user.user_id),
+        )
+        if result is None:
+            raise JobNotFoundError("Job not found")
+        return result
+
+    async def abandon_interrupted_job(
+        self, job_id: str, *, user: UserData, expected_revision: str,
+        acknowledge_unknown_effects: bool,
+    ) -> Dict[str, Any]:
+        """One explicit owner decision; never call runtime or schedule execution."""
+        self._assert_legacy_cutover()
+        if not isinstance(user, UserData) or acknowledge_unknown_effects is not True:
+            raise AutomationTaskExecutionForbidden("job_reconciliation_not_authorized")
+        user = self._user(user)
+        owned = await self._repository.get_job(job_id, str(user.tenant_id), created_by=str(user.user_id))
+        if owned is None:
+            raise JobNotFoundError("Job not found")
+        request_id = f"job-reconciliation:{uuid.uuid4()}"
+        context = build_task_execution_context(
+            job_id, user=user, request_id=request_id, correlation_id=request_id,
+        )
+        authorize = owned_execution_authorizer(user, context=context)
+        result = await self._repository.abandon_interrupted_job(
+            job_id, str(user.tenant_id), created_by=str(user.user_id),
+            expected_revision=expected_revision, authorize_reconciliation=authorize,
+        )
+        if result is None:
+            raise JobBusyError("Interrupted claim changed or is not eligible for abandonment")
+        return result
+
+    async def create_job(
+        self,
+        job_data: Dict[str, Any],
+        *,
+        user_context: Any,
+    ) -> Dict[str, Any]:
+        self._assert_legacy_cutover()
+        user = self._user(user_context)
+        name = str(job_data.get("name") or "").strip()
+        description = str(job_data.get("description") or "").strip()
+        if not name or not description:
+            raise ValueError("Job name and description are required")
+        record = {
+            "id": f"job_{uuid.uuid4().hex[:12]}",
+            "name": name,
+            "description": description,
+            "tasks": list(job_data.get("tasks") or []),
+            "trigger": str(job_data.get("trigger") or "Manual Run"),
         }
-        
-        self._jobs[job_id] = job_record
-        self._save_jobs()
-        return job_record
+        return await self._repository.create_job(
+            tenant_id=str(user.tenant_id),
+            created_by=str(user.user_id),
+            record=record,
+        )
 
-    async def delete_job(self, job_id: str) -> bool:
-        """Delete a job definition."""
-        if job_id in self._jobs:
-            del self._jobs[job_id]
-            self._save_jobs()
-            return True
-        return False
+    async def delete_job(self, job_id: str, *, user_context: Any) -> bool:
+        self._assert_legacy_cutover()
+        user = self._user(user_context)
+        return await self._repository.delete_job(
+            job_id, str(user.tenant_id), created_by=str(user.user_id)
+        )
 
-    async def execute_job(self, job_id: str, user_context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """Trigger the execution of a multi-step job."""
-        if job_id not in self._jobs:
-            raise ValueError(f"Job {job_id} not found")
-        
-        job = self._jobs[job_id]
-        job["status"] = "Running"
-        job["updated_at"] = datetime.utcnow().isoformat()
-        self._save_jobs()
-        
-        # Start execution in the background
-        asyncio.create_task(self._run_job_sequence(job_id, user_context))
-        
-        return {
-            "message": f"Job {job_id} queued for execution",
-            "job_id": job_id,
-            "status": "Running"
-        }
+    async def execute_job(
+        self, job_id: str, user_context: Any, *, idempotency_key: uuid.UUID,
+    ) -> Dict[str, Any]:
+        """Manual execution requires an original authenticated session."""
+        if not isinstance(user_context, UserData):
+            raise AutomationTaskExecutionForbidden("job_authenticated_principal_required")
+        if not isinstance(idempotency_key, uuid.UUID) or idempotency_key.version != 4:
+            raise ValueError("A UUIDv4 execution request key is required")
+        return await self._execute_job(
+            job_id, user_context, require_session=True, idempotency_key=idempotency_key,
+        )
 
-    async def _run_job_sequence(self, job_id: str, user_context: Optional[Dict[str, Any]] = None):
-        """Execute the task sequence for a job."""
-        try:
-            job = self._jobs[job_id]
-            tasks = job.get("tasks", [])
-            
-            integration_service = get_agent_integration_service()
-            await integration_service.initialize()
-            
-            job_results = []
-            job_success = True
-            
-            for i, task_def in enumerate(tasks):
-                logger.info(f"Executing step {i+1}/{len(tasks)} for job {job_id}: {task_def.get('name')}")
-                
-                runtime_task = AgentTask(
-                    task_id=f"job_{job_id}_step_{i}_{uuid.uuid4().hex[:4]}",
-                    agent_id=str(task_def.get("agent") or "default_agent"),
-                    task_type="automation_step",
-                    description=str(task_def.get("name") or f"Step {i+1}"),
-                    input_data={
-                        "instructions": task_def.get("instructions"),
-                        "job_id": job_id,
-                        "step_index": i,
-                        "previous_results": job_results
-                    },
-                    metadata={
-                        "source": "job_service",
-                        "job_id": job_id,
-                        "user_id": user_context.get("user_id") if user_context else "system"
-                    }
-                )
-                
+    async def execute_scheduled_job(
+        self, job_id: str, *, user: UserData, occurrence_key: uuid.UUID,
+        source_claim: ScheduledSourceClaim,
+    ) -> Dict[str, Any]:
+        """Internal scheduled execution uses fresh account authority."""
+        if not isinstance(user, UserData):
+            raise AutomationTaskExecutionForbidden("job_authenticated_principal_required")
+        if not isinstance(occurrence_key, uuid.UUID) or occurrence_key.version != 5:
+            raise ValueError("Stable scheduled occurrence required")
+        return await self._execute_job(
+            job_id, user, require_session=False, idempotency_key=occurrence_key,
+            source_claim=source_claim,
+        )
+
+    async def _execute_job(
+        self, job_id: str, user: UserData, *, require_session: bool,
+        idempotency_key: uuid.UUID,
+        source_claim: Optional[ScheduledSourceClaim] = None,
+    ) -> Dict[str, Any]:
+        """Run serial steps through ChatRuntime under one exclusive job lease."""
+        self._assert_legacy_cutover()
+        user = self._user(user)
+        tenant_id, owner_id = str(user.tenant_id), str(user.user_id)
+        owned = await self._repository.get_job(job_id, tenant_id, created_by=owner_id)
+        if owned is None:
+            raise JobNotFoundError("Job not found")
+        lease_seconds, heartbeat_seconds = owned_execution_claim_settings()
+        claim_token = str(uuid.uuid4())
+        request_id = f"job:{idempotency_key}"
+        context = build_task_execution_context(
+            job_id, user=user, request_id=request_id, correlation_id=request_id,
+        ) if require_session else None
+        authorize = owned_execution_authorizer(user, context=context)
+        authorize_source = None if require_session else scheduled_source_authorizer(
+            source_claim, user=user, job_type="Job", target_id=job_id,
+            occurrence_key=idempotency_key,
+        )
+
+        job = await self._repository.mark_job_running(
+            job_id, tenant_id, created_by=owner_id, claim_token=claim_token,
+            lease_seconds=lease_seconds, authorize_claim=authorize,
+            idempotency_key=idempotency_key,
+            **({"authorize_source": authorize_source} if authorize_source is not None else {}),
+        )
+        if job is None:
+            raise JobBusyError("Job has an active or unreconciled execution claim")
+
+        results: List[Dict[str, Any]] = []
+        unresolved_step = False
+
+        async def renew() -> bool:
+            return await self._repository.renew_job_claim(
+                job_id, tenant_id, created_by=owner_id, claim_token=claim_token,
+                lease_seconds=lease_seconds, authorize_claim=authorize,
+            )
+
+        async def run_steps() -> None:
+            nonlocal unresolved_step
+            steps = job.get("tasks") or []
+            if not steps:
+                raise JobExecutionError("Job has no executable steps")
+            for index, step in enumerate(steps):
+                # Check authority again before each AI-bearing step. This is
+                # not a grant of tool permissions or a new session witness.
+                if not await renew():
+                    raise JobClaimLost("Job execution lost its durable ownership")
+                step_name = str(step.get("name") or f"Step {index + 1}")
+                agent = str(step.get("agent") or "").strip()
+                if not agent:
+                    raise JobExecutionError(f"Job step {index + 1} has no assigned agent")
+                inline_task = {
+                    "id": f"{job_id}:step:{index}",
+                    "name": step_name,
+                    "description": str(step.get("instructions") or step_name),
+                    "primaryAgent": agent,
+                    "primaryAgentInstructions": str(step.get("instructions") or ""),
+                    "taskType": "automation_step",
+                    "subAgents": [],
+                    "tenant_id": tenant_id,
+                    "created_by": owner_id,
+                }
+                correlation_id = f"job:{claim_token}:step:{index}"
+                # The dispatch marker commits before execution. If its
+                # commit is uncertain, do not invoke runtime or clear the claim.
+                unresolved_step = True
                 try:
-                    execution_response = await integration_service.execute_task(
-                        runtime_task, execution_mode=AgentExecutionMode.LANGGRAPH
+                    dispatched = await self._repository.record_job_step(
+                        job_id, tenant_id, created_by=owner_id, claim_token=claim_token,
+                        step_index=index, phase="dispatch", authorize_start=authorize,
                     )
-                    
-                    job_results.append({
-                        "step": task_def.get("name"),
-                        "success": execution_response.success,
-                        "data": execution_response.data,
-                        "error": execution_response.error
-                    })
-                    
-                    if not execution_response.success:
-                        logger.error(f"Step {i+1} failed for job {job_id}: {execution_response.error}")
-                        job_success = False
-                        break
-                        
-                except Exception as step_err:
-                    logger.error(f"Exception in job {job_id} step {i+1}: {step_err}")
-                    job_results.append({
-                        "step": task_def.get("name"),
-                        "success": False,
-                        "error": str(step_err)
-                    })
-                    job_success = False
-                    break
-            
-            # Update final job status
-            job["status"] = "Success" if job_success else "Failed"
-            job["last_results"] = job_results
-            job["last_run"] = datetime.utcnow().isoformat()
-            job["updated_at"] = datetime.utcnow().isoformat()
-            self._save_jobs()
-            
-            logger.info(f"Job {job_id} execution finished with status: {job['status']}")
-            
-        except Exception as e:
-            logger.error(f"Critical error in job sequence {job_id}: {e}")
-            if job_id in self._jobs:
-                self._jobs[job_id]["status"] = "Failed"
-                self._jobs[job_id]["error"] = str(e)
-                self._save_jobs()
+                except AutomationTaskExecutionForbidden:
+                    # The transaction guard denied before writing dispatch.
+                    unresolved_step = False
+                    raise
+                except Exception as exc:
+                    raise JobClaimLost("Job step dispatch evidence unavailable") from exc
+                if not dispatched:
+                    raise JobClaimLost("Job step dispatch lost its durable ownership")
+                runtime_result = await execute_task_definition(
+                    inline_task, user=user,
+                    request_id=correlation_id, correlation_id=correlation_id,
+                )
+                if runtime_result.metadata.correlation_id != correlation_id:
+                    raise JobClaimLost("Job step runtime identity could not be established")
+                success = (
+                    runtime_result.status == ChatExecutionStatus.OK
+                    and not runtime_result.metadata.degraded_mode
+                    and bool(runtime_result.answer and runtime_result.answer.strip())
+                )
+                try:
+                    observed = await self._repository.record_job_step(
+                        job_id, tenant_id, created_by=owner_id, claim_token=claim_token,
+                        step_index=index, phase="observed",
+                        runtime_status=runtime_result.status.value, runtime_completed=success,
+                    )
+                except Exception as exc:
+                    raise JobClaimLost("Job step result evidence unavailable") from exc
+                if not observed:
+                    raise JobClaimLost("Job step result lost its durable ownership")
+                unresolved_step = False
+                results.append({
+                    "step": step_name,
+                    "success": success,
+                    "runtime_task_id": runtime_result.metadata.correlation_id,
+                    "status": runtime_result.status.value,
+                    "response": runtime_result.answer if success else None,
+                })
+                if not success:
+                    raise JobExecutionError(f"Job step {index + 1} did not complete")
 
-# Factory function
-_job_service = None
+        async def finish(status: str, error: Optional[str]) -> Optional[Dict[str, Any]]:
+            return await self._repository.complete_job(
+                job_id, tenant_id, created_by=owner_id, claim_token=claim_token,
+                status=status, results=results, last_error=error,
+                authorize_success=authorize if status == "Success" else None,
+            )
+
+        try:
+            await run_with_claim_heartbeat(
+                run_steps(), renew=renew, heartbeat_seconds=heartbeat_seconds,
+                lost_error=JobClaimLost, lost_message="Job execution lost its durable ownership",
+            )
+            # Authorization and the live claim fence share the final transaction.
+            try:
+                completed = await finish("Success", None)
+            except AutomationTaskExecutionForbidden:
+                raise
+            except Exception as exc:
+                raise JobClaimLost("Job terminal evidence unavailable") from exc
+            if completed is None:
+                raise JobClaimLost("Job completion lost its durable ownership")
+        except asyncio.CancelledError:
+            if unresolved_step:
+                # No terminal outcome is known. Preserve the non-reclaimable
+                # Running claim and its dispatch marker for reconciliation.
+                raise
+            try:
+                await finish("Failed", "Job execution cancelled")
+            except Exception:
+                logger.exception("automation.job.cancel_finalization_failed",
+                                 extra={"job_id": job_id, "tenant_id": tenant_id})
+            raise
+        except JobClaimLost:
+            # A stale owner cannot publish even a failure over another run.
+            raise
+        except Exception as exc:
+            if unresolved_step:
+                raise JobClaimLost("Job step outcome requires reconciliation") from exc
+            if await finish("Failed", type(exc).__name__) is None:
+                raise JobClaimLost("Job failed after ownership was lost") from exc
+            raise
+
+        return {
+            "message": "Job runtime steps completed",
+            "job_id": job_id,
+            "status": "Success",
+            "results": results,
+            "independently_verified": False,
+        }
+
+
+_job_service: Optional[JobService] = None
+
 
 def get_job_service() -> JobService:
     global _job_service
     if _job_service is None:
         _job_service = JobService()
     return _job_service
+
+
+__all__ = [
+    "JobExecutionError",
+    "JobBusyError",
+    "JobClaimLost",
+    "JobNotFoundError",
+    "JobService",
+    "LegacyAutomationMigrationRequired",
+    "get_job_service",
+]

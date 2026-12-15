@@ -1,4 +1,5 @@
 import logging
+import time
 from typing import Any, Dict, Optional
 
 from .base import BaseWebSearchModeHandler
@@ -167,84 +168,13 @@ class GeneralHandler(BaseWebSearchModeHandler):
             },
         )
 
-        # Perform actual web search
-        client = self._get_search_client()
-        if not client:
-            self.logger.warning(
-                "Web search client not initialized",
-                extra={"handler": self.__class__.__name__},
-            )
-            prepared["error"] = "Search client not initialized"
-            prepared["sources"] = []
-            return prepared
-
-        try:
-            max_results = prepared.get("max_urls", self.DEFAULTS["max_urls"])
-            time_range = prepared.get("time_policy", {}).get("time_range")
-
-            async with client:
-                search_response = await client.search(
-                    query=normalized_query,
-                    max_results=max_results,
-                    time_range=time_range,
-                )
-
-            if search_response.error:
-                prepared["error"] = search_response.error
-                prepared["sources"] = []
-                self.logger.warning(
-                    f"Web search failed: {search_response.error}",
-                    extra={
-                        "query": normalized_query,
-                        "provider": search_response.provider,
-                        "error": search_response.error,
-                    },
-                )
-            else:
-                # Convert search results to the format expected by frontend
-                prepared["sources"] = [
-                    {
-                        "title": result.title,
-                        "url": result.url,
-                        "snippet": result.snippet,
-                        "content": result.content,
-                        "publishedDate": result.published_date,
-                    }
-                    for result in search_response.results
-                ]
-                prepared["results"] = prepared.get("results", [])
-                prepared["extractedData"] = None
-                prepared["provider"] = search_response.provider
-                prepared["total_results"] = search_response.total_results
-                prepared["search_time"] = search_response.search_time
-                
-                # Ensure diagnostic fields are present for UI counters
-                prepared.setdefault("diagnostics", {
-                    "mode": self.MODE,
-                    "sourceCount": len(prepared["sources"]),
-                    "urlsFound": len(prepared["sources"]),
-                    "pagesCrawled": 0,
-                    "chunksProduced": 0,
-                    "latencyMs": int((search_response.search_time or 0) * 1000)
-                })
-
-                self.logger.info(
-                    f"Web search completed",
-                    extra={
-                        "query": normalized_query,
-                        "provider": search_response.provider,
-                        "results_count": len(search_response.results),
-                        "total_results": search_response.total_results,
-                    },
-                )
-
-        except Exception as e:
-            prepared["error"] = str(e)
-            prepared["sources"] = []
-            self.logger.error(
-                f"Web search exception: {e}",
-                exc_info=True,
-                extra={"query": normalized_query},
-            )
+        self.logger.debug(
+            "Prepared general web search strategy",
+            extra={
+                "mode": self.MODE,
+                "query": normalized_query,
+                "can_execute": prepared.get("can_execute"),
+            },
+        )
 
         return prepared

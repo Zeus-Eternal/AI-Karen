@@ -8,7 +8,6 @@ import {
   Clock,
   FileText,
   Globe,
-  History,
   Lightbulb,
   Lock,
   Mail,
@@ -55,6 +54,7 @@ import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 
 import { useToast } from '@/hooks/use-toast';
 import { apiClient } from '@/lib/api';
+import { useAuth } from '@/lib/useAuth';
 import { cn } from '@/lib/utils';
 
 type FactVisibility = 'private' | 'personal' | 'global';
@@ -122,8 +122,9 @@ type ApiEndpointStatus = {
   lastError: string;
 };
 
-const FACTS_ENDPOINT = '/api/memory/facts';
-const FACT_SUGGESTIONS_ENDPOINT = '/api/memory/facts/suggestions';
+const MY_FACTS_ENDPOINT = '/api/memory/control/my-facts?limit=50';
+const PROFILE_CORRECTION_ENDPOINT = '/api/memory/control/profile/correction';
+const MEMORY_DELETE_ENDPOINT = '/api/memory/memory';
 
 const DEFAULT_CATEGORY = 'General';
 const DEFAULT_VISIBILITY: FactVisibility = 'personal';
@@ -214,7 +215,7 @@ const normalizeFact = (value: unknown): Fact | null => {
       ? Math.max(0, Number(value.usage_count))
       : 0,
     created_at:
-      cleanString(value.created_at || value.createdAt) || new Date().toISOString(),
+      cleanString(value.created_at || value.createdAt),
     last_used: cleanString(value.last_used || value.lastUsed) || null,
   };
 };
@@ -240,35 +241,97 @@ const normalizeSuggestion = (value: unknown): FactSuggestion | null => {
   };
 };
 
-const extractFacts = (response: unknown): Fact[] => {
-  if (Array.isArray(response)) {
-    return response.map(normalizeFact).filter(Boolean) as Fact[];
-  }
-
+const extractProfileFacts = (response: unknown): Fact[] => {
   if (!isRecord(response)) {
     return [];
   }
-
-  const payload = response as FactListResponse;
-  const rawFacts = payload.facts || payload.items || payload.data || [];
-
-  return rawFacts.map(normalizeFact).filter(Boolean) as Fact[];
+  const rawProfileFacts = Array.isArray(response.recent_profile_facts)
+    ? response.recent_profile_facts
+    : null;
+  if (!rawProfileFacts) {
+    return [];
+  }
+  const mapped: Fact[] = [];
+  for (const row of rawProfileFacts) {
+    if (!isRecord(row) || row.valid_to) {
+      continue;
+    }
+    const id = cleanString(row.fact_id) || cleanString(row.event_id);
+    if (!id) continue;
+    const attribute = cleanString(row.attribute) || 'fact';
+    const category = cleanString(row.category) || DEFAULT_CATEGORY;
+    let displayValue = '';
+    let stability = '';
+    let sourceText = '';
+    const rawVal = row.value;
+    if (isRecord(rawVal)) {
+      displayValue = cleanString(rawVal.value) || cleanString(rawVal.text);
+      stability = cleanString(rawVal.stability);
+      sourceText = cleanString(rawVal.text);
+    } else if (typeof rawVal === 'string') {
+      try {
+        const parsed: unknown = JSON.parse(rawVal);
+        if (isRecord(parsed)) {
+          displayValue = cleanString(parsed.value) || cleanString(parsed.text);
+          stability = cleanString(parsed.stability);
+          sourceText = cleanString(parsed.text);
+        } else {
+          displayValue = rawVal.trim();
+        }
+      } catch {
+        displayValue = rawVal.trim();
+      }
+    }
+    if (!displayValue) continue;
+    const scopeHint = stability === 'short_term' ? ' (temporary / current)' : '';
+    const label = attribute.replaceAll('_', ' ');
+    mapped.push({
+      id,
+      text: `${label}: ${displayValue}${scopeHint}`,
+      visibility: 'personal',
+      domain: category === 'work' ? 'professional' : 'lifestyle',
+      category,
+      importance: 5,
+      confidence: clamp01(row.confidence, 0.8),
+      source: sourceText || cleanString(row.source_type) || 'profile',
+      sourceType: cleanString(row.source_type) || 'chat',
+      usage_count: 0,
+      created_at: cleanString(row.created_at) || cleanString(row.valid_from),
+      last_used: null,
+    });
+  }
+  return mapped;
 };
 
-const extractSuggestions = (response: unknown): FactSuggestion[] => {
-  if (Array.isArray(response)) {
-    return response.map(normalizeSuggestion).filter(Boolean) as FactSuggestion[];
-  }
-
+const extractContradictionSuggestions = (response: unknown): FactSuggestion[] => {
   if (!isRecord(response)) {
     return [];
   }
-
-  const payload = response as FactSuggestionResponse;
-  const rawSuggestions =
-    payload.suggestions || payload.items || payload.data || [];
-
-  return rawSuggestions.map(normalizeSuggestion).filter(Boolean) as FactSuggestion[];
+  const rawContradictions = Array.isArray(response.open_contradictions)
+    ? response.open_contradictions
+    : null;
+  if (!rawContradictions) {
+    return [];
+  }
+  const mapped: FactSuggestion[] = [];
+  for (const row of rawContradictions) {
+    if (!isRecord(row)) continue;
+    const id = cleanString(row.contradiction_id) || cleanString(row.id) || cleanString(row.fact_key);
+    const candidateText =
+      cleanString(row.candidate_value) ||
+      cleanString(row.incoming_value) ||
+      cleanString(row.description) ||
+      cleanString(row.fact_key);
+    if (!id || !candidateText) continue;
+    mapped.push({
+      id,
+      text: candidateText,
+      confidence: clamp01(row.confidence, 0.75),
+      reasoning: cleanString(row.reason) || 'Conflicting assertion requires confirmation.',
+      source: cleanString(row.source_type) || 'conflict',
+    });
+  }
+  return mapped;
 };
 
 const getSafeDateLabel = (value: unknown): string => {
@@ -324,6 +387,7 @@ export default function PersonalFactsSettings() {
   const [domainFilter, setDomainFilter] = useState<'all' | FactDomain>('all');
   const [showSensitive, setShowSensitive] = useState<Record<string, boolean>>({});
   const [isAddDialogOpen, setIsAddDialogOpen] = useState(false);
+  const [factPendingDeletion, setFactPendingDeletion] = useState<Fact | null>(null);
   const [isSavingFact, setIsSavingFact] = useState(false);
   const [endpointStatus, setEndpointStatus] = useState<ApiEndpointStatus>({
     factsAvailable: true,
@@ -332,6 +396,7 @@ export default function PersonalFactsSettings() {
   });
 
   const { toast } = useToast();
+  const { user } = useAuth();
 
   const [newFactText, setNewFactText] = useState('');
   const [newVisibility, setNewVisibility] =
@@ -346,69 +411,30 @@ export default function PersonalFactsSettings() {
     setNewCategory(DEFAULT_CATEGORY);
   }, []);
 
-  const loadFacts = useCallback(async (): Promise<Fact[]> => {
-    const response = await apiClient.get<FactListResponse | Fact[]>(FACTS_ENDPOINT);
-    return extractFacts(response);
-  }, []);
-
-  const loadSuggestions = useCallback(async (): Promise<FactSuggestion[]> => {
-    const response = await apiClient.get<FactSuggestionResponse | FactSuggestion[]>(
-      FACT_SUGGESTIONS_ENDPOINT,
-    );
-    return extractSuggestions(response);
-  }, []);
-
   const loadData = useCallback(async () => {
     setLoading(true);
 
-    /*
-     * PersonalFactsSettings is live-backed. Facts and suggestions must come
-     * from backend memory endpoints. Missing endpoints are shown honestly as
-     * unavailable instead of silently falling back to synthetic memory.
-     */
-    const [factsResult, suggestionsResult] = await Promise.allSettled([
-      loadFacts(),
-      loadSuggestions(),
-    ]);
-
-    if (factsResult.status === 'fulfilled') {
-      setFacts(factsResult.value);
-      setEndpointStatus((current) => ({
-        ...current,
+    try {
+      const snapshot = await apiClient.get<unknown>(MY_FACTS_ENDPOINT);
+      setFacts(extractProfileFacts(snapshot));
+      setSuggestions(extractContradictionSuggestions(snapshot));
+      setEndpointStatus({
         factsAvailable: true,
-      }));
-    } else {
-      setFacts([]);
-      setEndpointStatus((current) => ({
-        ...current,
-        factsAvailable: false,
-        lastError: getErrorMessage(
-          factsResult.reason,
-          'Failed to load personal facts.',
-        ),
-      }));
-    }
-
-    if (suggestionsResult.status === 'fulfilled') {
-      setSuggestions(suggestionsResult.value);
-      setEndpointStatus((current) => ({
-        ...current,
         suggestionsAvailable: true,
-      }));
-    } else {
+        lastError: '',
+      });
+    } catch (error) {
+      setFacts([]);
       setSuggestions([]);
-      setEndpointStatus((current) => ({
-        ...current,
+      setEndpointStatus({
+        factsAvailable: false,
         suggestionsAvailable: false,
-        lastError: getErrorMessage(
-          suggestionsResult.reason,
-          'Failed to load fact suggestions.',
-        ),
-      }));
+        lastError: getErrorMessage(error, 'Failed to load personal facts.'),
+      });
+    } finally {
+      setLoading(false);
     }
-
-    setLoading(false);
-  }, [loadFacts, loadSuggestions]);
+  }, []);
 
   useEffect(() => {
     void loadData();
@@ -457,25 +483,76 @@ export default function PersonalFactsSettings() {
     setIsSavingFact(true);
 
     try {
-      const payload: FactCreatePayload = {
-        text,
-        visibility: newVisibility,
-        domain: newDomain,
-        category: newCategory.trim() || DEFAULT_CATEGORY,
-        importance: 5,
-        confidence: 1,
-        source: 'Manual Entry',
-        sourceType: 'manual',
-      };
+      const tenantId = cleanString(user?.tenant_id);
+      const userId = cleanString(user?.user_id);
+      if (!tenantId || !userId) {
+        throw new Error('Authenticated user and tenant session required.');
+      }
+      const correctionResponse = await apiClient.post<Record<string, unknown>>(
+        PROFILE_CORRECTION_ENDPOINT,
+        {
+          tenant_id: tenantId,
+          user_id: userId,
+          profile_area: (newCategory.trim() || DEFAULT_CATEGORY).toLowerCase(),
+          correction_text: text,
+          confidence: 1,
+        },
+      );
+      const topStatus = cleanString(correctionResponse?.status).toLowerCase();
+      const innerResult = isRecord(correctionResponse?.result)
+        ? correctionResponse.result
+        : {};
+      const innerStatus = cleanString(innerResult.status).toLowerCase();
+      const persistedCount = Number(innerResult.persisted ?? 0);
+      const extractedCount = Number(innerResult.extracted ?? 0);
+      const persistenceFailures = Number(innerResult.persistence_failures ?? 0);
+      const projectionFailures = Number(innerResult.projection_failures ?? 0);
 
-      await apiClient.post(FACTS_ENDPOINT, payload);
+      if (topStatus === 'disabled' || innerStatus === 'skipped') {
+        toast({
+          title: 'Memory Unavailable',
+          description:
+            cleanString(innerResult.reason) ||
+            'Memory profile corrections are disabled.',
+          variant: 'destructive',
+        });
+        return;
+      }
+      if (
+        persistenceFailures > 0 ||
+        (Number.isFinite(persistedCount) &&
+          Number.isFinite(extractedCount) &&
+          persistedCount === 0 &&
+          extractedCount === 0 &&
+          topStatus !== 'ok')
+      ) {
+        toast({
+          title: 'No Fact Saved',
+          description:
+            cleanString(innerResult.reason) ||
+            'No eligible personal fact was persisted from that input.',
+          variant: 'destructive',
+        });
+        return;
+      }
+
       resetNewFactForm();
       setIsAddDialogOpen(false);
       await loadData();
 
+      if (projectionFailures > 0) {
+        toast({
+          title: 'Saved; Projection Incomplete',
+          description:
+            'Memory event recorded, but profile projection reported an incomplete update.',
+          variant: 'destructive',
+        });
+        return;
+      }
+
       toast({
-        title: 'Memory Updated',
-        description: 'Karen stored this fact in live long-term memory.',
+        title: 'Memory Saved',
+        description: 'Karen persisted this fact through governed memory formation.',
       });
     } catch (error) {
       toast({
@@ -493,11 +570,10 @@ export default function PersonalFactsSettings() {
     isSavingFact,
     loadData,
     newCategory,
-    newDomain,
     newFactText,
-    newVisibility,
     resetNewFactForm,
     toast,
+    user,
   ]);
 
   const handleProcessSuggestion = useCallback(
@@ -512,18 +588,46 @@ export default function PersonalFactsSettings() {
       }));
 
       try {
-        await apiClient.post(`${FACT_SUGGESTIONS_ENDPOINT}/${encodeURIComponent(id)}`, {
-          status,
-        });
+        const suggestion = suggestions.find((item) => item.id === id);
+        if (status === 'ignored') {
+          setSuggestions((current) => current.filter((item) => item.id !== id));
+          toast({
+            title: 'Hidden From Current View',
+            description:
+              'Hidden locally for this view only; durable conflict resolution is not yet applied.',
+          });
+          return;
+        }
+        if (status === 'accepted' && suggestion) {
+          const tenantId = cleanString(user?.tenant_id);
+          const userId = cleanString(user?.user_id);
+          if (!tenantId || !userId) {
+            throw new Error('Authenticated user and tenant session required.');
+          }
+          const resp = await apiClient.post<Record<string, unknown>>(
+            PROFILE_CORRECTION_ENDPOINT,
+            {
+              tenant_id: tenantId,
+              user_id: userId,
+              profile_area: 'general',
+              correction_text: suggestion.text,
+              confidence: 1,
+            },
+          );
+          const topStatus = cleanString(resp?.status).toLowerCase();
+          const inner = isRecord(resp?.result) ? resp.result : {};
+          if (topStatus === 'disabled' || cleanString(inner.status).toLowerCase() === 'skipped') {
+            throw new Error(
+              cleanString(inner.reason) || 'Memory profile corrections are disabled.',
+            );
+          }
+        }
 
         await loadData();
 
         toast({
-          title: status === 'accepted' ? 'Fact Confirmed' : 'Suggestion Ignored',
-          description:
-            status === 'accepted'
-              ? 'Insight was promoted to live memory.'
-              : 'Karen will ignore this suggested memory pattern.',
+          title: 'Fact Confirmed',
+          description: 'Correction was submitted through governed memory formation.',
         });
       } catch (error) {
         toast({
@@ -539,7 +643,7 @@ export default function PersonalFactsSettings() {
         });
       }
     },
-    [loadData, processingSuggestionIds, toast],
+    [loadData, processingSuggestionIds, suggestions, toast, user],
   );
 
   const handleDeleteFact = useCallback(
@@ -554,8 +658,17 @@ export default function PersonalFactsSettings() {
       }));
 
       try {
-        await apiClient.delete(`${FACTS_ENDPOINT}/${encodeURIComponent(id)}`);
+        const deleteResponse = await apiClient.delete<Record<string, unknown>>(
+          `${MEMORY_DELETE_ENDPOINT}/${encodeURIComponent(id)}`,
+        );
+        if (isRecord(deleteResponse) && deleteResponse.success === false) {
+          throw new Error(
+            cleanString(deleteResponse.message) ||
+              'Backend did not confirm memory deletion.',
+          );
+        }
         await loadData();
+        setFactPendingDeletion(null);
 
         toast({
           title: 'Memory Deleted',
@@ -857,14 +970,9 @@ export default function PersonalFactsSettings() {
                             align="end"
                             className="w-48 rounded-xl border-border/40 p-1"
                           >
-                            <DropdownMenuItem className="cursor-pointer rounded-lg text-[10px] font-bold uppercase tracking-widest">
-                              <History className="mr-2 h-3.5 w-3.5" aria-hidden="true" />
-                              Use History
-                            </DropdownMenuItem>
-
                             <DropdownMenuItem
                               className="cursor-pointer rounded-lg text-[10px] font-bold uppercase tracking-widest text-rose-500 focus:text-rose-500"
-                              onClick={() => void handleDeleteFact(fact.id)}
+                              onClick={() => setFactPendingDeletion(fact)}
                               disabled={isDeleting}
                             >
                               <Trash2 className="mr-2 h-3.5 w-3.5" aria-hidden="true" />
@@ -1150,6 +1258,23 @@ export default function PersonalFactsSettings() {
               disabled={!newFactText.trim() || isSavingFact}
             >
               {isSavingFact ? 'SYNCING...' : 'INITIALIZE SYNC'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <Dialog open={Boolean(factPendingDeletion)} onOpenChange={(open) => { if (!open && !deletingFactIds[factPendingDeletion?.id || '']) setFactPendingDeletion(null); }}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Delete saved fact?</DialogTitle>
+            <DialogDescription>
+              This requests deletion from Karen&apos;s live memory. Other retained records may be governed by separate retention rules.
+            </DialogDescription>
+          </DialogHeader>
+          <p className="max-h-36 overflow-auto rounded-lg border border-border/50 bg-muted/30 p-3 text-sm">{factPendingDeletion?.text}</p>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => setFactPendingDeletion(null)} disabled={Boolean(factPendingDeletion && deletingFactIds[factPendingDeletion.id])}>Cancel</Button>
+            <Button type="button" variant="destructive" disabled={!factPendingDeletion || Boolean(deletingFactIds[factPendingDeletion.id])} onClick={() => { if (factPendingDeletion) void handleDeleteFact(factPendingDeletion.id); }}>
+              {factPendingDeletion && deletingFactIds[factPendingDeletion.id] ? 'Deleting…' : 'Confirm deletion'}
             </Button>
           </DialogFooter>
         </DialogContent>

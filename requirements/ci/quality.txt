@@ -1,0 +1,12 @@
+-r runtime-contract.txt
+
+ruff
+mypy
+langgraph==1.1.9
+langchain-core
+croniter
+tzdata
+psutil
+
+# Existing production error-analysis HTTP router dependency.
+slowapi

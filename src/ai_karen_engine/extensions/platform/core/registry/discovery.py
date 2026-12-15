@@ -25,6 +25,8 @@ from ..manifest import (
     ExtensionManifest,
     ExtensionStatus,
     ExtensionCapabilities,
+    backend_manifest_names,
+    find_backend_manifest_file,
 )
 from .menu_discovery import discover_menu_contributions
 from .validator import ExtensionValidator
@@ -100,8 +102,8 @@ class ExtensionDiscoveryService:
         self._dependency_graph: Dict[str, Set[str]] = {}
         self._category_index: Dict[str, List[str]] = {}
 
-        # Ensure extensions directory exists
-        self.extensions_dir.mkdir(parents=True, exist_ok=True)
+        # Discovery is read-only. A missing configured root is an error, not
+        # an invitation to create an empty shadow plugin catalog.
 
         self.logger.info(
             f"Extension discovery service initialized for {self.extensions_dir}"
@@ -128,7 +130,9 @@ class ExtensionDiscoveryService:
                 self.logger.error(
                     f"Extensions directory does not exist: {self.extensions_dir}"
                 )
-                return {}
+                raise FileNotFoundError(
+                    f"Extensions directory does not exist: {self.extensions_dir}"
+                )
 
             # Check cache
             if not force_refresh and self._discovered_extensions:
@@ -152,7 +156,7 @@ class ExtensionDiscoveryService:
                 try:
                     metadata = await self._analyze_extension(extension_dir)
 
-                    if metadata or include_invalid:
+                    if metadata is not None:
                         self._discovered_extensions[metadata.name] = metadata
 
                         # Update indexes
@@ -186,13 +190,14 @@ class ExtensionDiscoveryService:
 
             return self._discovered_extensions
 
-        except Exception as e:
-            self.logger.error(f"Extension discovery failed: {e}")
-            return {}
+        except Exception:
+            self.logger.exception("Extension discovery failed")
+            raise
 
     async def _scan_extension_directories(self) -> List[Path]:
         """
         Scan for extension directories using configured patterns.
+        Optimized to skip junk directories and avoid deep recursive scans.
 
         Returns:
             List of extension directory paths
@@ -200,21 +205,48 @@ class ExtensionDiscoveryService:
         extension_dirs: List[Path] = []
         seen_dirs: Set[Path] = set()
 
+        # Directories to skip entirely during scanning
+        skip_dirs = {
+            "node_modules",
+            "__pycache__",
+            ".git",
+            ".pytest_cache",
+            ".artifacts",
+            "venv",
+            ".venv",
+            "dist",
+            "build",
+        }
+
         try:
-            for path in self.extensions_dir.rglob("*"):
-                if not path.is_dir() or path.name.startswith("_"):
+            # Start non-recursive scan for immediate subdirectories first
+            # Extensions are usually organized in one level under the extensions root
+            for path in self.extensions_dir.iterdir():
+                # Upload staging directories are dot-prefixed and may hold
+                # a valid manifest before publication. Never discover them,
+                # symlinks, or hidden cache folders during concurrent refresh.
+                if (
+                    not path.is_dir()
+                    or path.is_symlink()
+                    or path.name.startswith(("_", "."))
+                    or path.name in skip_dirs
+                ):
                     continue
 
                 manifest_file = self._find_manifest_file(path)
-                if manifest_file and path not in seen_dirs:
+                if manifest_file:
                     extension_dirs.append(path)
                     seen_dirs.add(path)
 
+            # If no extensions found in top level, or if specifically needed,
+            # we could fall back to a limited recursive scan, but for now 
+            # we stick to the top-level for performance.
+            
             return extension_dirs
 
-        except Exception as e:
-            self.logger.error(f"Failed to scan extension directories: {e}")
-            return []
+        except Exception:
+            self.logger.exception("Failed to scan extension directories")
+            raise
 
     async def _analyze_extension(
         self, extension_dir: Path
@@ -309,39 +341,12 @@ class ExtensionDiscoveryService:
             return None
 
     def _find_manifest_file(self, extension_dir: Path) -> Optional[Path]:
-        """
-        Find the manifest file in an extension directory.
-
-        Args:
-            extension_dir: Extension directory
-
-        Returns:
-            Path to manifest file or None
-        """
-        manifest_names = self._manifest_name_candidates(extension_dir)
-
-        for manifest_name in manifest_names:
-            manifest_file = extension_dir / manifest_name
-            if manifest_file.exists():
-                return manifest_file
-
-        return None
+        """Select backend metadata through the canonical manifest boundary."""
+        return find_backend_manifest_file(extension_dir)
 
     def _manifest_name_candidates(self, extension_dir: Path) -> List[str]:
-        path_parts = set(extension_dir.parts)
-        if "sys_extensions" in path_parts:
-            return [
-                "extension_manifest.json",
-                "plugin_manifest.json",
-                "extension.json",
-                "manifest.json",
-            ]
-        return [
-            "plugin_manifest.json",
-            "extension_manifest.json",
-            "extension.json",
-            "manifest.json",
-        ]
+        """Compatibility surface; the manifest model owns filename precedence."""
+        return list(backend_manifest_names(extension_dir))
 
     async def _calculate_file_hash(self, extension_dir: Path) -> Optional[str]:
         """
@@ -358,8 +363,25 @@ class ExtensionDiscoveryService:
 
             hash_md5 = hashlib.md5()
 
+            # Directories to skip entirely during hashing
+            skip_dirs = {
+                "node_modules",
+                "__pycache__",
+                ".git",
+                ".pytest_cache",
+                ".artifacts",
+                "venv",
+                ".venv",
+                "dist",
+                "build",
+            }
+
             # Hash all Python and JSON files
             for file_path in extension_dir.rglob("*"):
+                # Skip files in junk directories
+                if any(part in skip_dirs for part in file_path.parts):
+                    continue
+
                 if file_path.is_file() and file_path.suffix in [
                     ".py",
                     ".json",

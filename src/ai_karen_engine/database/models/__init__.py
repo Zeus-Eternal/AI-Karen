@@ -29,7 +29,7 @@ from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import declarative_base, relationship
 from sqlalchemy.sql import expression, func
 
-from ai_karen_engine.automation_manager.encryption_utils import (
+from ai_karen_engine.core.security.encryption_utils import (
     decrypt_data,
     encrypt_data,
 )
@@ -117,6 +117,7 @@ class TenantConversation(Base):
     __tablename__ = "conversations"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id = Column(UUID(as_uuid=True), nullable=False, index=True)
     user_id = Column(UUID(as_uuid=True), nullable=False)
     title = Column(String(255))
     conversation_metadata = Column(JSON, default={})
@@ -136,6 +137,7 @@ class TenantConversation(Base):
     last_ai_response_id = Column(String(255))  # Track last AI response for continuity
 
     __table_args__ = (
+        Index("idx_conversation_tenant_user", "tenant_id", "user_id"),
         Index("idx_conversation_user", "user_id"),
         Index("idx_conversation_created", "created_at"),
         Index("idx_conversation_active", "is_active"),
@@ -182,10 +184,23 @@ class TenantMemoryItem(Base):
     kind = Column(String(255), nullable=False)
     content = Column(Text, nullable=False)
     embedding = Column(ARRAY(Float), nullable=True)
+    embedding_vector = Column("embedding_vector", Text, nullable=True)
     item_metadata = Column("metadata", JSON, default={})
+    tenant_id = Column(UUID(as_uuid=True), nullable=True, index=True)
+    user_id = Column(UUID(as_uuid=True), nullable=True, index=True)
+    conversation_id = Column(UUID(as_uuid=True), nullable=True)
+    importance = Column(Float, nullable=True, default=0.5)
+    confidence = Column(Float, nullable=True, default=1.0)
+    source_type = Column(String(100), nullable=True, default="system")
+    source_ref = Column(String(255), nullable=True)
+    expires_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
-    __table_args__ = (Index("idx_memory_items_scope_kind", "scope", "kind"),)
+    __table_args__ = (
+        Index("idx_memory_items_scope_kind", "scope", "kind"),
+        Index("idx_memory_items_tenant_user", "tenant_id", "user_id", "created_at"),
+    )
 
     def __repr__(self):
         return f"<TenantMemoryItem(id={self.id}, scope='{self.scope}', kind='{self.kind}')>"
@@ -312,8 +327,9 @@ class AuditLog(Base):
     __tablename__ = "audit_log"
 
     event_id = Column(BigInteger, primary_key=True, autoincrement=True)
-    tenant_id = Column(String)
-    user_id = Column(String)
+    # The canonical migration uses UUID; retain the historical string-facing API.
+    tenant_id = Column(UUID(as_uuid=False))
+    user_id = Column(UUID(as_uuid=False))
     actor_type = Column(String)
     action = Column(String, nullable=False)
     resource_type = Column(String)
@@ -646,6 +662,7 @@ class AuthSession(Base):
     __table_args__ = (
         Index("idx_auth_sessions_user_active", "user_id", "is_active"),
         Index("idx_auth_sessions_last_accessed", "last_accessed"),
+        Index("idx_auth_sessions_refresh_token", "refresh_token"),
     )
 
     def __repr__(self) -> str:  # pragma: no cover - simple repr

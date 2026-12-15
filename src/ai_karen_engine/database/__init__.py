@@ -4,17 +4,18 @@ Database package for AI-Karen multi-tenant architecture.
 
 Provides production-ready database services:
 - Multi-tenant database client with connection pooling
-- Multi-database support (MySQL, MongoDB, Firestore)
-- Migration management
+- Read-only schema/migration health inspection
 - Conversation, memory, and tenant managers
 - Factory for centralized initialization
+
+NOTE: Multi-database support (MySQL, MongoDB, Firestore) has been retired.
+Supabase/PostgreSQL is the canonical relational data spine.
 """
 
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator, Optional
 
 from ai_karen_engine.database.client import MultiTenantPostgresClient
-from ai_karen_engine.database.migrations import MigrationManager
 from ai_karen_engine.database.models import (
     AuditLog,
     AuthUser,
@@ -50,19 +51,6 @@ from ai_karen_engine.database.dependencies import (
     DatabaseTransaction,
     get_database_transaction,
 )
-
-# Import multi-database configuration and factory
-from ai_karen_engine.database.multi_db_config import (
-    DatabaseType,
-    MySQLConfig,
-    MongoDBConfig,
-    FirestoreConfig,
-    MultiDatabaseConfig,
-    MultiDatabaseConfigLoader,
-    load_multi_database_config,
-)
-
-from ai_karen_engine.database.multi_db_factory import DatabaseConnectionFactory
 
 _default_client: Optional[MultiTenantPostgresClient] = None
 _import_error: Optional[Exception] = None
@@ -107,7 +95,6 @@ __all__ = [
     "AuditLog",
     # Clients
     "MultiTenantPostgresClient",
-    "MigrationManager",
     "get_postgres_session",
     # Factory
     "DatabaseServiceConfig",
@@ -130,13 +117,10 @@ __all__ = [
     "get_current_tenant_id",
     "DatabaseTransaction",
     "get_database_transaction",
-    # Multi-Database Support
-    "DatabaseType",
-    "MySQLConfig",
-    "MongoDBConfig",
-    "FirestoreConfig",
-    "MultiDatabaseConfig",
-    "MultiDatabaseConfigLoader",
-    "load_multi_database_config",
-    "DatabaseConnectionFactory",
+    # Canonical persistence config
+    "DatabaseSettings",
+    "SupabaseSettings",
+    "PostgresSettings",
+    "get_database_settings",
+    "refresh_database_settings",
 ]

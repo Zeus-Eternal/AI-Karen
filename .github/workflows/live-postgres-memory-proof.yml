@@ -1,0 +1,550 @@
+name: Live PostgreSQL Profile Memory Proof
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "src/ai_karen_engine/core/memory/**"
+      - "src/ai_karen_engine/platform/memory/**"
+      - "src/ai_karen_engine/persistence/**"
+      - "src/ai_karen_engine/core/runtime/**"
+      - "src/ai_karen_engine/core/cortex/**"
+      - "src/ai_karen_engine/api_routes/chat/**"
+      - "src/ai_karen_engine/services/memory/**"
+      - "supabase/migrations/**"
+      - "scripts/ci/start-postgres-container.sh"
+      - "scripts/deploy/database-backup.sh"
+      - "scripts/deploy/postgres-recovery-client.sh"
+      - "scripts/deploy/database-recovery-cutoff.sh"
+      - "scripts/deploy/database-recovery-replay.py"
+      - "scripts/deploy/database-restore.sh"
+      - "tests/core/memory/**"
+      - "tests/platform/memory/**"
+      - "tests/memory/**"
+      - "tests/architecture/test_*memory*.py"
+      - "tests/integration/test_*memory*.py"
+      - "tests/integration/test_live_profile_*.py"
+      - "tests/integration/test_live_name_formation_path.py"
+      - "tests/integration/test_live_belief_recovery_selection.py"
+      - "tests/integration/test_live_automation_task_claims.py"
+      - "tests/integration/test_runtime_chat_stop_concurrency_postgres.py"
+      - "tests/api_routes/test_chat_run_event_journal.py"
+      - "tests/api_routes/test_composer_drafts.py"
+      - "src/ai_karen_engine/services/database/repositories/**"
+      - "tests/integration/test_persona_activation_postgres.py"
+      - "tests/integration/test_live_persona_memory_provenance.py"
+      - "tests/integration/test_live_persona_vault_neurorecall.py"
+      - "src/ai_karen_engine/services/persona/**"
+      - "scripts/audit/persona_memory_references.py"
+      - "tests/architecture/test_persona_memory_reference_audit.py"
+      - "src/ai_karen_engine/core/persona/**"
+      - "src/ai_karen_engine/services/automation/**"
+      - "tests/services/automation/**"
+      - "requirements/ci/chat.txt"
+      - ".github/workflows/live-postgres-memory-proof.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-postgres-memory-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  chat-run-replay-postgres:
+    name: chat-run-replay-postgres
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PYTHONPATH: src
+      CHAT_RUN_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/karen_chat_run_test
+      KAREN_TEST_DISPOSABLE_DATABASE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start canonical isolated PostgreSQL service
+        env:
+          KAREN_CI_DOCKERHUB_USERNAME: ${{ secrets.KAREN_CI_DOCKERHUB_USERNAME }}
+          KAREN_CI_DOCKERHUB_TOKEN: ${{ secrets.KAREN_CI_DOCKERHUB_TOKEN }}
+          KAREN_CI_POSTGRES_IMAGE: ${{ vars.KAREN_CI_POSTGRES_IMAGE || 'pgvector/pgvector:pg16' }}
+        run: bash scripts/ci/start-postgres-container.sh
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements/ci/*.txt
+      - name: Install canonical chat and PostgreSQL test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements/ci/chat.txt
+      - name: Create dedicated disposable run-ledger test database
+        run: |
+          python - <<'PY'
+          import asyncio
+          import asyncpg
+
+          async def create():
+              root = await asyncpg.connect(
+                  "postgresql://postgres:postgres@127.0.0.1:5432/ai_karen"
+              )
+              try:
+                  exists = await root.fetchval(
+                      "SELECT 1 FROM pg_database WHERE datname='karen_chat_run_test'"
+                  )
+                  assert not exists, "Refuse pre-existing test database"
+                  await root.execute("CREATE DATABASE karen_chat_run_test")
+              finally:
+                  await root.close()
+          asyncio.run(create())
+          PY
+      - name: Prove atomic stop and observed-event replay on actual PostgreSQL
+        run: |
+          python -m compileall -q src/ai_karen_engine/core/runtime src/ai_karen_engine/persistence/repositories
+          pytest tests/api_routes/test_chat_run_event_journal.py tests/api_routes/test_chat_run_atomic_transcript.py tests/api_routes/test_chat_run_repository.py tests/api_routes/test_composer_drafts.py -q -rs
+          pytest tests/integration/test_runtime_chat_stop_concurrency_postgres.py -q -rs --junitxml=chat-run-fence-junit.xml
+          python - <<'PY'
+          from xml.etree import ElementTree as ET
+
+          cases = ET.parse("chat-run-fence-junit.xml").findall(".//testcase")
+          assert len(cases) == 1, "Expected exactly one real database proof"
+          assert cases[0].get("name") == "test_real_postgres_exact_run_stop_and_terminal_race"
+          assert not any(cases[0].find(tag) is not None for tag in ("failure", "error", "skipped"))
+          PY
+      - name: Preserve run-ledger PostgreSQL result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chat-run-fence-exact-head-proof
+          path: chat-run-fence-junit.xml
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Record dedicated database proof
+        if: always()
+        shell: bash
+        run: |
+          echo "Run-ledger and event-journal PostgreSQL proof uses a disposable karen_chat_run_test database, separate from profile-memory state." >> "$GITHUB_STEP_SUMMARY"
+
+  profile-memory-postgres:
+    name: profile-memory-postgres
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      PYTHONPATH: src
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/ai_karen
+      REDIS_URL: redis://127.0.0.1:6379/0
+      KAREN_TEST_POSTGRES_MEMORY: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Inventory legacy persona memory source references
+        run: |
+          python scripts/audit/persona_memory_references.py --root . --output persona-memory-references.json
+          python - <<'PY'
+          import collections
+          import json
+          import os
+          from pathlib import Path
+
+          report = json.loads(Path("persona-memory-references.json").read_text())
+          counts = collections.Counter(item["classification"] for item in report["matches"])
+          summary = [
+              "### Legacy persona memory reference inventory",
+              "",
+              f"Total references: {len(report['matches'])}",
+          ]
+          summary.extend(f"- {key}: {value}" for key, value in sorted(counts.items()))
+          summary.append("Review required references manually before legacy retirement.")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
+              out.write("\\n".join(summary) + "\\n")
+          PY
+      - name: Preserve legacy persona reference inventory
+        uses: actions/upload-artifact@v4
+        with:
+          name: persona-memory-reference-inventory
+          path: persona-memory-references.json
+          retention-days: 14
+      - name: Start authenticated canonical PostgreSQL service
+        env:
+          KAREN_CI_DOCKERHUB_USERNAME: ${{ secrets.KAREN_CI_DOCKERHUB_USERNAME }}
+          KAREN_CI_DOCKERHUB_TOKEN: ${{ secrets.KAREN_CI_DOCKERHUB_TOKEN }}
+          KAREN_CI_POSTGRES_IMAGE: ${{ vars.KAREN_CI_POSTGRES_IMAGE || 'pgvector/pgvector:pg16' }}
+        run: bash scripts/ci/start-postgres-container.sh
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements/ci/*.txt
+      - name: Install canonical memory runtime dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements/ci/chat.txt
+      - name: Prove atomic ordered episode writes on live Redis
+        env:
+          KAREN_TEST_REAL_REDIS_GRAPH: "1"
+        run: pytest tests/memory/test_redis_stm_adapter.py tests/memory/test_stm_closure_1b.py -q -rs
+
+      - name: Initialize isolated memory ledger tables
+        run: |
+          python - <<'PY'
+          import asyncio
+          from sqlalchemy import text
+          from ai_karen_engine.persistence.postgres import get_postgres_engine
+          from ai_karen_engine.platform.memory.postgres.ledger_models import (
+              Base, MemoryEvent, MemoryAssertion, MemoryEpisode, ProfileFact,
+              ContradictionEvent,
+              ProjectionStatus, ConsentScope, RetentionPolicy,
+              MemoryUserGoal, MemoryOpenLoop, MemoryProspectiveItem,
+              MemoryEntity, MemoryRelation,
+          )
+          from ai_karen_engine.platform.memory.postgres.entity_models import MemoryEntityAlias
+          from ai_karen_engine.platform.memory.postgres.procedural_models import MemoryProcedure
+
+          async def prepare():
+              engine = get_postgres_engine().async_engine
+              async with engine.begin() as conn:
+                  await conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
+                  await conn.run_sync(
+                      Base.metadata.create_all,
+                      tables=[model.__table__ for model in (
+                          MemoryEvent, MemoryAssertion, MemoryEpisode, ProfileFact,
+                          ContradictionEvent,
+                          ProjectionStatus, ConsentScope, RetentionPolicy,
+                          MemoryUserGoal, MemoryOpenLoop, MemoryProspectiveItem,
+                          MemoryEntity, MemoryRelation, MemoryEntityAlias,
+                          MemoryProcedure,
+                      )],
+                  )
+          asyncio.run(prepare())
+          PY
+      - name: Apply and verify profile fact tenant RLS on isolated database
+        run: |
+          python - <<'PY'
+          import asyncio
+          import os
+          from pathlib import Path
+          import asyncpg
+
+          async def prepare():
+              connection = await asyncpg.connect(os.environ["DATABASE_URL"])
+              try:
+                  sql = Path("supabase/migrations/20261015020000_25_profile_fact_tenant_rls.sql").read_text()
+                  await connection.execute(sql)
+                  migration_88 = Path("supabase/migrations/20261215010000_88_belief_conflict_lifecycle.sql").read_text()
+                  await connection.execute(migration_88)
+                  checks = await connection.fetchrow("""
+                      SELECT relrowsecurity, relforcerowsecurity
+                      FROM pg_class WHERE oid = 'public.profile_fact'::regclass
+                  """)
+                  assert checks["relrowsecurity"] and checks["relforcerowsecurity"]
+                  policy = await connection.fetchval("""
+                      SELECT count(*) FROM pg_policies
+                      WHERE schemaname = 'public' AND tablename = 'profile_fact'
+                        AND policyname = 'profile_fact_tenant_isolation'
+                  """)
+                  assert policy == 1
+                  # CI-only least-privilege role for actual cross-tenant read proof.
+                  await connection.execute("CREATE ROLE karen_ci_memory_reader NOLOGIN")
+                  await connection.execute(
+                      "GRANT USAGE ON SCHEMA public TO karen_ci_memory_reader"
+                  )
+                  await connection.execute(
+                      "GRANT SELECT ON public.profile_fact TO karen_ci_memory_reader"
+                  )
+              finally:
+                  await connection.close()
+
+          asyncio.run(prepare())
+          PY
+      - name: Prove live name recall, tenant isolation, and consent revocation
+        run: |
+          pytest tests/integration/test_live_belief_recovery_selection.py -q -rs
+          pytest tests/integration/test_live_belief_conflict_lifecycle.py -q -rs
+          pytest tests/integration/test_live_profile_memory_roundtrip.py -q -rs
+          pytest tests/integration/test_live_name_formation_path.py -q -rs
+          pytest tests/integration/test_live_profile_projection_identity.py -q -rs
+          pytest tests/integration/test_live_profile_belief_projection.py -q -rs
+          pytest tests/core/memory/test_profile_reconciliation_policy.py -q -rs
+          pytest tests/integration/test_live_profile_reconciliation.py -q -rs
+          pytest tests/integration/test_live_memory_consent_revocation.py -q -rs
+          pytest tests/integration/test_live_memory_publication_reauthorization.py -q -rs
+          pytest tests/integration/test_live_memory_cross_process_revocation.py -q -rs
+          pytest tests/core/runtime/test_chat_runtime_stream_contract.py -k live_postgres_revocation_between_stream_chunks_denies_publication -q -rs
+          pytest tests/integration/test_live_automation_task_claims.py -q -rs
+      - name: Use recovery clients from the running PostgreSQL service
+        run: |
+          container="ai-karen-postgres-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          clients="$RUNNER_TEMP/karen-postgres-recovery-clients"
+          mkdir -m 700 "$clients"
+          for tool in psql pg_dump pg_restore; do
+            printf '#!/usr/bin/env bash\nset -euo pipefail\nexec docker exec -i %q %q "$@"\n' \
+              "$container" "$tool" > "$clients/$tool"
+            chmod 700 "$clients/$tool"
+            "$clients/$tool" --version
+          done
+      - name: Prove isolated backup restore and expose consent rollback boundary
+        env:
+          KAREN_POSTGRES_BIN_DIR: ${{ runner.temp }}/karen-postgres-recovery-clients
+          KAREN_TEST_DISPOSABLE_DATABASE: "1"
+          KAREN_TEST_PHYSICAL_REPLAY: "1"
+        run: |
+          pytest tests/integration/test_live_memory_backup_recovery.py -q -rs --junitxml=memory-backup-recovery-junit.xml
+      - name: Preserve isolated recovery boundary proof
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: memory-backup-recovery-proof
+          path: memory-backup-recovery-junit.xml
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Measure canonical memory authorization against migrated PostgreSQL
+        env:
+          KAREN_MEMORY_AUTH_LOAD: "1"
+          KAREN_MEMORY_AUTH_LOAD_LEVELS: "1,8,32,64"
+          KAREN_MEMORY_AUTH_LOAD_SAMPLES: "128"
+          KAREN_MEMORY_AUTH_LOAD_REPORT: "memory-auth-load-report.json"
+        run: |
+          pytest tests/integration/test_live_memory_authorization_load.py -q -rs
+          pytest tests/integration/test_live_postgres_rollback_pool_quarantine.py -q -rs
+          pytest tests/persistence/test_postgres_rollback_cancellation.py -q -rs
+      - name: Preserve sanitized memory authorization load evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kis-graph-01c2r-d-postgres-auth-load
+          path: memory-auth-load-report.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: KIS-GRAPH-01C2R-F measure live PostgreSQL memory streaming
+        env:
+          KAREN_TEST_DISPOSABLE_DATABASE: "1"
+          KAREN_MEMORY_STREAM_SAMPLES: "24"
+          KAREN_MEMORY_STREAM_CONCURRENCY: "4,8"
+          KAREN_MEMORY_STREAM_REPORT: memory-stream-acceptance.json
+        run: |
+          pytest tests/core/runtime/test_chat_runtime_stream_contract.py \
+            -k kis_graph_01c2r_f_live_postgres_stream_acceptance -q -rs \
+            --junitxml=memory-stream-acceptance-junit.xml
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          report = json.loads(Path("memory-stream-acceptance.json").read_text())
+          assert report["status"] == "complete", "Streaming acceptance incomplete"
+          assert report["modes"]["memory_enabled"]["complete"] == 24
+          assert report["modes"]["memory_free"]["complete"] == 24
+          assert [level["clients"] for level in report["concurrency"]] == [4, 8]
+          assert all(level["completed"] == level["clients"] for level in report["concurrency"])
+          assert report["concurrent_cancellation"]["cancelled"] == 4
+          assert report["concurrent_cancellation"]["producers_finalized"] == 4
+          assert report["concurrent_cancellation"]["transcript_commits"] == 0
+          assert report["concurrent_cancellation"]["checked_out_after"] == 0
+          assert report["cancellation"]["status"] == "cancelled"
+          assert report["revocation"]["status"] == "publication_denied"
+          print("Real PostgreSQL streaming evidence validated.")
+          PY
+      - name: Preserve KIS-GRAPH-01C2R-F sanitized streaming evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kis-graph-01c2r-f-live-postgres-stream
+          path: |
+            memory-stream-acceptance.json
+            memory-stream-acceptance-junit.xml
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: KIS-GRAPH-01C2R-I prove live Redis graph and PostgreSQL composition
+        env:
+          KAREN_TEST_DISPOSABLE_DATABASE: "1"
+          KAREN_TEST_REAL_REDIS_GRAPH: "1"
+          KAREN_MEMORY_COMPOSITION_SAMPLES: "8"
+          KAREN_MEMORY_COMPOSITION_REPORT: memory-composition-acceptance.json
+        run: |
+          pytest tests/integration/test_live_canonical_memory_composition.py -q -rs \
+            --junitxml=memory-composition-acceptance-junit.xml
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          report = json.loads(Path("memory-composition-acceptance.json").read_text())
+          assert report["status"] == "complete"
+          assert all(report["real_services"].values())
+          assert report["composed_recall"]["completed"] == 8
+          assert {"stm", "postgres", "postgres_graph"}.issubset(
+              set(report["composed_recall"]["selected_stores"])
+          )
+          assert report["identity_isolation"] == "passed"
+          assert report["session_isolation"] == "passed"
+          assert report["revocation"] == "event_derived_redis_and_graph_denied"
+          assert report["delayed_stm_publication"] in (
+              "stale_cache_recall_denied", "publication_denied",
+          )
+          assert report["checked_out_after_cleanup"] == 0
+          print("Real Redis/graph/PostgreSQL composition evidence validated.")
+          PY
+      - name: Preserve KIS-GRAPH-01C2R-I sanitized composition evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kis-graph-01c2r-i-live-memory-composition
+          path: |
+            memory-composition-acceptance.json
+            memory-composition-acceptance-junit.xml
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: KCR-04A observe canonical durable SQL and NeuroRecall against PostgreSQL
+        env:
+          KCR04A_REPORT_PATH: kcr04a-live-retrieval-report.json
+        run: |
+          pytest tests/integration/test_live_canonical_memory_recall_baseline.py -q -rs --junitxml=kcr04a-live-retrieval-junit.xml
+      - name: KCR-04F prove real half-open recall and scoped consent boundaries
+        run: |
+          pytest tests/integration/test_live_memory_recall_boundary_contract.py -q -rs
+
+      - name: Preserve KCR-04A sanitized real PostgreSQL evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kcr04a-live-postgres-recall
+          path: |
+            kcr04a-live-retrieval-report.json
+            kcr04a-live-retrieval-junit.xml
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Prove persona activation/delete race against disposable PostgreSQL
+        env:
+          KAREN_TEST_DISPOSABLE_DATABASE: "1"
+          KAREN_TEST_PERSONA_POSTGRES: "1"
+          KAREN_TEST_PERSONA_USER_ID: "persona-ci-user"
+          KAREN_TEST_PERSONA_TENANT_ID: "persona-ci-tenant"
+        run: |
+          python - <<'PY'
+          import asyncio
+          from pathlib import Path
+          from sqlalchemy import text
+          from ai_karen_engine.persistence.postgres import get_postgres_engine
+
+          source = Path("supabase/migrations/20260827010000_01_core_persona_runtime.sql").read_text()
+          start = source.index("CREATE TABLE IF NOT EXISTS custom_personas (")
+          finish = source.index("-- BASELINE SOURCE: 20260823030000_chat_runtime_control_plane.sql")
+          chunk = source[start:finish]
+          # Execute the actual canonical baseline persona DDL segment.
+          async def prepare():
+              engine = get_postgres_engine().async_engine
+              async with engine.begin() as conn:
+                  for statement in chunk.split("DO $$"):
+                      if statement == chunk.split("DO $$")[0]:
+                          # Split normal SQL at statement delimiters.
+                          for sql in statement.split(";"):
+                              if sql.strip():
+                                  await conn.execute(text(sql))
+                          continue
+                      # The remaining block is a PostgreSQL DO body followed
+                      # by a baseline section header; run it as a single block.
+                      body = "DO $$" + statement
+                      body = body[:body.index("$$;") + 3]
+                      await conn.execute(text(body))
+          asyncio.run(prepare())
+          PY
+          python - <<'PY'
+          import asyncio
+          import os
+          from pathlib import Path
+          import asyncpg
+
+          async def apply_selection_integrity():
+              sql = Path("supabase/migrations/20261021010000_39_persona_selection_integrity.sql").read_text()
+              connection = await asyncpg.connect(os.environ["DATABASE_URL"])
+              try:
+                  async with connection.transaction():
+                      await connection.execute(sql)
+              finally:
+                  await connection.close()
+
+          asyncio.run(apply_selection_integrity())
+          PY
+          python - <<'PY'
+          import asyncio
+          import os
+          from pathlib import Path
+          import asyncpg
+
+          async def check():
+              conn = await asyncpg.connect(os.environ["DATABASE_URL"])
+              try:
+                  await conn.execute(Path("supabase/migrations/20261021020000_40_persona_tenant_rls.sql").read_text())
+                  await conn.execute(Path("supabase/migrations/20261021030000_41_persona_preference_revision.sql").read_text())
+                  for table in ("custom_personas", "user_persona_preferences", "persona_memory_entries"):
+                      enabled = await conn.fetchrow(
+                          "SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE oid=$1::regclass",
+                          "public." + table,
+                      )
+                      assert enabled["relrowsecurity"] and enabled["relforcerowsecurity"]
+                      assert await conn.fetchval(
+                          "SELECT count(*) FROM pg_policies WHERE schemaname='public' "
+                          "AND tablename=$1 AND policyname='persona_tenant_isolation'", table
+                      ) == 1
+                  await conn.execute("CREATE ROLE karen_ci_persona_reader NOLOGIN")
+                  await conn.execute("GRANT USAGE ON SCHEMA public TO karen_ci_persona_reader")
+                  await conn.execute(
+                      "GRANT SELECT, INSERT, UPDATE ON public.custom_personas TO karen_ci_persona_reader"
+                  )
+                  await conn.execute(
+                      "GRANT SELECT ON public.user_persona_preferences, "
+                      "public.persona_memory_entries TO karen_ci_persona_reader"
+                  )
+                  await conn.execute(
+                      "INSERT INTO public.custom_personas "
+                      "(id, tenant_id, user_id, name, system_prompt, default_tone, default_verbosity, default_language) "
+                      "VALUES ('rls-proof-persona', 'rls-tenant-a', 'rls-user-a', 'RLS proof', 'RLS proof prompt', "
+                      "'friendly', 'balanced', 'en_US')"
+                  )
+                  async with conn.transaction():
+                      await conn.execute("SET LOCAL ROLE karen_ci_persona_reader")
+                      await conn.execute("SELECT set_config('app.current_tenant_id', 'rls-tenant-b', true)")
+                      assert await conn.fetchval(
+                          "SELECT count(*) FROM public.custom_personas WHERE id='rls-proof-persona'"
+                      ) == 0
+                      # RLS is a write boundary too: tenant B cannot modify
+                      # tenant A's row, or insert a tenant A row.
+                      assert await conn.execute(
+                          "UPDATE public.custom_personas SET name='Denied' "
+                          "WHERE id='rls-proof-persona'"
+                      ) == "UPDATE 0"
+                      try:
+                          async with conn.transaction():
+                              await conn.execute(
+                                  "INSERT INTO public.custom_personas "
+                                  "(id, tenant_id, user_id, name, system_prompt, default_tone, "
+                                  "default_verbosity, default_language) VALUES "
+                                  "('rls-cross-tenant-insert', 'rls-tenant-a', 'rls-user-a', "
+                                  "'Denied', 'Denied', 'friendly', 'balanced', 'en_US')"
+                              )
+                      except asyncpg.InsufficientPrivilegeError:
+                          pass
+                      else:
+                          raise AssertionError("Cross-tenant insert bypassed persona RLS")
+                      await conn.execute("SELECT set_config('app.current_tenant_id', 'rls-tenant-a', true)")
+                      assert await conn.fetchval(
+                          "SELECT count(*) FROM public.custom_personas WHERE id='rls-proof-persona'"
+                      ) == 1
+              finally:
+                  await conn.close()
+
+          asyncio.run(check())
+          PY
+          pytest tests/integration/test_persona_activation_postgres.py -q -rs
+          pytest tests/integration/test_live_persona_memory_provenance.py -q -rs
+          pytest tests/integration/test_live_persona_vault_neurorecall.py -vv -s -rs --timeout=120 -o faulthandler_timeout=60

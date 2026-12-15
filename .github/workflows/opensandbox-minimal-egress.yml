@@ -1,0 +1,203 @@
+name: OpenSandbox minimal egress lab candidate
+on:
+  pull_request:
+    paths:
+      - .github/workflows/opensandbox-minimal-egress.yml
+      - scripts/ci/opensandbox-minimal-egress/**
+      - scripts/ci/opensandbox_debian_base.txt
+      - scripts/ci/install_opensandbox_scan_tool.sh
+      - scripts/ci/summarize_opensandbox_image_scan.py
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      reviewed_backport:
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  actions: read
+jobs:
+  lab:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            machine: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            machine: aarch64
+            runner: ubuntu-24.04-arm
+    env:
+      LAB_ARCH: ${{ matrix.arch }}
+      LAB_MACHINE: ${{ matrix.machine }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: opensandbox-group/OpenSandbox
+          ref: 380db891f9aa135b237a4dcc77fb95cd75394e71
+          path: upstream-opensandbox
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Verify native cleanup source transformation
+        run: python scripts/ci/opensandbox-minimal-egress/test_build.py upstream-opensandbox
+      - name: Build remediated candidate from pinned lab bases
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/kws-evidence"
+          test "$(uname -m)" = "$LAB_MACHINE"
+          builder="golang@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52"
+          runtime="$(cat scripts/ci/opensandbox_debian_base.txt)"
+          [[ "$runtime" =~ ^debian@sha256:[a-f0-9]{64}$ ]]
+          docker pull --platform "linux/$LAB_ARCH" "$builder"
+          docker pull --platform "linux/$LAB_ARCH" "$runtime"
+          test "$(docker image inspect --format '{{.Architecture}}' "$builder")" = "$LAB_ARCH"
+          test "$(docker image inspect --format '{{.Architecture}}' "$runtime")" = "$LAB_ARCH"
+          uname -m > "$RUNNER_TEMP/kws-evidence/host-architecture.txt"
+          printf 'builder=%s\nruntime=%s\n' "$builder" "$runtime" > "$RUNNER_TEMP/kws-evidence/base-identities.txt"
+          python scripts/ci/opensandbox-minimal-egress/build.py --source upstream-opensandbox --builder "$builder" --runtime "$runtime"
+          docker build --platform "linux/$LAB_ARCH" --build-arg GOFLAGS=-mod=readonly --build-arg GIT_COMMIT=380db891f9aa135b237a4dcc77fb95cd75394e71 --file upstream-opensandbox/components/egress/Dockerfile.karen-basic --tag karen-egress-lab:qualification upstream-opensandbox
+          docker image inspect --format '{{.Id}}' karen-egress-lab:qualification > "$RUNNER_TEMP/kws-evidence/image-id.txt"
+      - name: Test guarded APT plan validation
+        if: inputs.reviewed_backport == true
+        run: |
+          sh -n scripts/ci/opensandbox-minimal-egress/admit_runtime.sh
+          sh -n scripts/ci/opensandbox-minimal-egress/local_apt.sh
+          sh -n scripts/ci/opensandbox-minimal-egress/test_local_apt.sh
+          python scripts/ci/opensandbox-minimal-egress/test_runtime_admission.py -v
+      - name: Verify and stage exact reviewed binary artifact
+        if: inputs.reviewed_backport == true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          plan=scripts/ci/opensandbox-minimal-egress/runtime_admission.json
+          run="$(jq -er '.run_id' "$plan")"
+          head="$(jq -er '.build_head' "$plan")"
+          id="$(jq -er --arg arch "$LAB_ARCH" '.architectures[$arch].artifact_id' "$plan")"
+          digest="$(jq -er --arg arch "$LAB_ARCH" '.architectures[$arch].sha256' "$plan")"
+          [[ "$run" =~ ^[0-9]+$ && "$id" =~ ^[0-9]+$ && "$head" =~ ^[a-f0-9]{40}$ && "$digest" =~ ^[a-f0-9]{64}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e --arg head "$head" \
+            '.head_sha == $head and .conclusion == "success"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" | jq -e --arg digest "sha256:$digest" \
+            --argjson run "$run" '.expired == false and .digest == $digest and .workflow_run.id == $run' >/dev/null
+          zip="$RUNNER_TEMP/kws-reviewed-binary.zip"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$zip"
+          unset GH_TOKEN
+          python scripts/ci/opensandbox-minimal-egress/stage_runtime.py "$LAB_ARCH" "$zip" "$RUNNER_TEMP/kws-runtime-input"
+          rm "$zip"
+      - name: Guarded offline upgrade of the mount-free candidate
+        if: inputs.reviewed_backport == true
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/kws-evidence"
+          context="$RUNNER_TEMP/kws-runtime-input"
+          cp "$out/image-id.txt" "$out/mount-free-baseline-image-id.txt"
+          test "$(docker image inspect --format '{{.Id}}' karen-egress-lab:qualification)" = "$(cat "$out/image-id.txt")"
+          docker tag "$(cat "$out/image-id.txt")" karen-egress-lab:mount-free-baseline
+          cp "$context/admission.json" "$out/reviewed-binary-admission.json"
+          cp "$context/versions.tsv" "$context/SHA256SUMS" "$context/payload.tsv" "$out/"
+          cp scripts/ci/opensandbox-minimal-egress/{admit_runtime,local_apt,test_local_apt}.sh "$context/"
+          cat > "$context/Dockerfile" <<'DOCKER'
+          FROM karen-egress-lab:mount-free-baseline
+          RUN --mount=type=bind,source=.,target=/kws-reviewed,ro sh /kws-reviewed/test_local_apt.sh && sh /kws-reviewed/admit_runtime.sh /kws-reviewed
+          DOCKER
+          docker build --network none --pull=false --progress=plain --platform "linux/$LAB_ARCH" \
+            --tag karen-egress-lab:qualification "$context" 2>&1 | tee "$out/reviewed-upgrade.log"
+          grep -F offline_local_apt_dependency_checks_verified "$out/reviewed-upgrade.log"
+          grep -F offline_local_apt_fixture_upgrade_verified "$out/reviewed-upgrade.log"
+          grep -F reviewed_runtime_eight_package_upgrade_verified "$out/reviewed-upgrade.log"
+          docker image inspect --format '{{.Id}}' karen-egress-lab:qualification > "$out/image-id.txt"
+          test "$(cat "$out/image-id.txt")" != "$(cat "$out/mount-free-baseline-image-id.txt")"
+      - name: Verify forbidden startup configurations with no network or capabilities
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Public dummy token only for negative startup tests; never a deployment credential.
+          token=abcdefghijklmnopqrstuvwxyz123456
+          for mode in dns forward typo; do
+            set +e
+            output="$(timeout 20s docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges -e "OPENSANDBOX_EGRESS_TOKEN=$token" -e "OPENSANDBOX_EGRESS_MODE=$mode" karen-egress-lab:qualification 2>&1)"
+            code=$?
+            set -e
+            test "$code" -eq 78
+            grep -F 'karen-basic-profile rejected:' <<< "$output"
+          done
+          set +e
+          output="$(timeout 20s docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges -e OPENSANDBOX_EGRESS_MODE=dns+nft -e "OPENSANDBOX_EGRESS_TOKEN=$token" -e OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT=true karen-egress-lab:qualification 2>&1)"
+          code=$?
+          set -e
+          test "$code" -eq 78
+          grep -F 'karen-basic-profile rejected: unsupported setting: OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT' <<< "$output"
+          set +e
+          output="$(timeout 20s docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges -e OPENSANDBOX_EGRESS_MODE=dns+nft karen-egress-lab:qualification 2>&1)"
+          code=$?
+          set -e
+          test "$code" -eq 78
+          grep -F 'karen-basic-profile rejected: explicit policy token' <<< "$output"
+          for backend in '' auto iptables NFT ' nft '; do
+            set +e
+            output="$(timeout 20s docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges -e OPENSANDBOX_EGRESS_MODE=dns+nft -e "OPENSANDBOX_EGRESS_TOKEN=$token" -e "OPENSANDBOX_EGRESS_REDIRECT_BACKEND=$backend" karen-egress-lab:qualification 2>&1)"
+            code=$?
+            set -e
+            test "$code" -eq 78
+            grep -F 'karen-basic-profile rejected: explicit native nft redirect required' <<< "$output"
+          done
+      - name: Obtain checksum-pinned scanner
+        run: bash scripts/ci/install_opensandbox_scan_tool.sh
+      - name: Scan local candidate without running its network service
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/kws-scan"
+          ./trivy --cache-dir "$PWD/cache" image --image-src docker --platform "linux/$LAB_ARCH" --scanners vuln,license --license-full --list-all-pkgs --ignorefile /dev/null --format json --output "$RUNNER_TEMP/kws-evidence/scan.json" --exit-code 0 --timeout 8m karen-egress-lab:qualification
+          cp "$PWD/cache/db/metadata.json" "$RUNNER_TEMP/kws-evidence/database.json"
+          sha256sum "$PWD/cache/db/trivy.db" | cut -d' ' -f1 > "$RUNNER_TEMP/kws-evidence/database-sha256.txt"
+          ./trivy convert --format cyclonedx --output "$RUNNER_TEMP/kws-evidence/sbom.json" "$RUNNER_TEMP/kws-evidence/scan.json"
+          python "$GITHUB_WORKSPACE/scripts/ci/summarize_opensandbox_image_scan.py" --ref karen-egress-lab:qualification --arch "$LAB_ARCH" --local-image-id "$(cat "$RUNNER_TEMP/kws-evidence/image-id.txt")" --report-dir "$RUNNER_TEMP/kws-evidence"
+      - name: Inventory candidate runtime dependencies without network or capabilities
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture="$(mktemp -d)"
+          trap 'rm -rf "$fixture"' EXIT
+          chmod 755 "$fixture"
+          cp scripts/ci/opensandbox-minimal-egress/file_metadata{,_test}.go "$fixture/"
+          builder="$(sed -n 's/^builder=//p' "$RUNNER_TEMP/kws-evidence/base-identities.txt")"
+          [[ "$builder" =~ ^golang@sha256:[a-f0-9]{64}$ ]]
+          timeout 180s docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            --user "$(id -u):$(id -g)" -e CGO_ENABLED=0 -e GOCACHE=/tmp/go-cache -e GO111MODULE=off \
+            -v "$fixture:/fixture" -w /fixture "$builder" sh -eu -c \
+            'go test file_metadata.go file_metadata_test.go && go build -o file-metadata file_metadata.go'
+          chmod 755 "$fixture/file-metadata"
+          bash scripts/ci/opensandbox-minimal-egress/runtime_inventory.sh \
+            "$(cat "$RUNNER_TEMP/kws-evidence/image-id.txt")" \
+            "$RUNNER_TEMP/kws-evidence/runtime-inventory.txt" "$fixture/file-metadata"
+      - name: Test credential evidence publication gate
+        run: python scripts/ci/opensandbox-minimal-egress/test_credential_evidence.py
+      - name: Qualify authenticated dual-stack policy and kernel enforcement in internal Docker network
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/ci/opensandbox-minimal-egress/network_lab.sh \
+            "$(cat "$RUNNER_TEMP/kws-evidence/image-id.txt")" \
+            "golang@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52" \
+            "$RUNNER_TEMP/kws-evidence"
+      - name: Preserve lab evidence (no published image)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: opensandbox-${{ inputs.reviewed_backport && 'reviewed-backport' || 'minimal-egress' }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/kws-evidence/
+          if-no-files-found: error
+          retention-days: 14

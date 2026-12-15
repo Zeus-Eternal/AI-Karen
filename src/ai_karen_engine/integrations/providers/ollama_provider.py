@@ -1,11 +1,14 @@
-"""
-Ollama LLM Provider Implementation.
+"""Ollama provider adapter for AI KAREN.
 
-Keeps Karen's Ollama runtime on the same provider registry path used by the
-rest of chat execution so settings/model discovery and generation stay aligned.
+Ollama is a third-party provider integration. It owns only translation between
+KAREN's provider contract and Ollama's HTTP API. Provider enablement, routing,
+fallback policy, prompt assembly, memory, startup, and deployment remain owned
+by their canonical systems exactly as they are for every other provider.
 """
 
 from __future__ import annotations
+
+import asyncio
 
 import logging
 import os
@@ -13,6 +16,11 @@ import time
 from typing import Any, Dict, List, Optional, Sequence, Union
 from urllib.parse import urlparse
 
+from ai_karen_engine.core.model_runtime.ollama_model_inventory import (
+    OllamaModelRevisionObservation,
+    normalize_ollama_native_base_url,
+    parse_ollama_revision_inventory,
+)
 from ai_karen_engine.integrations.llm_utils import (
     GenerationFailed,
     LLMProviderBase,
@@ -23,7 +31,7 @@ logger = logging.getLogger("kari.ollama_provider")
 
 
 class OllamaProvider(LLMProviderBase):
-    """Ollama HTTP provider for host or container runtimes."""
+    """Thin HTTP adapter for an explicitly configured Ollama endpoint."""
 
     def __init__(
         self,
@@ -34,15 +42,18 @@ class OllamaProvider(LLMProviderBase):
     ):
         self.provider_name = "ollama"
         self.model = str(model or "").strip()
-        from ai_karen_engine.config.llm_provider_config import DEFAULT_OLLAMA_BASE_URL
-
         self.base_url = self._normalize_base_url(
-            base_url or os.getenv("OLLAMA_BASE_URL", DEFAULT_OLLAMA_BASE_URL)
+            str(base_url or os.getenv("OLLAMA_BASE_URL") or "")
         )
         self.timeout = int(timeout)
         self.max_retries = int(max_retries)
         self.initialization_error: Optional[str] = None
         self.last_usage: Dict[str, Any] = {}
+
+        if not self.base_url:
+            self.initialization_error = "Ollama provider has no configured base URL"
+            self._requests = None
+            return
 
         try:
             import requests  # type: ignore
@@ -52,17 +63,23 @@ class OllamaProvider(LLMProviderBase):
             self._requests = None
             self.initialization_error = "requests library required for Ollama provider"
 
-    def _normalize_base_url(self, base_url: str) -> str:
-        from ai_karen_engine.config.llm_provider_config import DEFAULT_OLLAMA_BASE_URL
+    @staticmethod
+    def _normalize_base_url(base_url: str) -> str:
+        """Resolve a configured Ollama root, /v1, or /api URL to its native API.
 
-        normalized = str(base_url or "").strip().rstrip("/")
-        if not normalized:
-            normalized = DEFAULT_OLLAMA_BASE_URL
-        if not normalized.endswith("/api"):
-            normalized = f"{normalized}/api"
-        return normalized
+        Inference can use Ollama's OpenAI-compatible /v1 endpoint, but
+        installed-model discovery is served from the native /api/tags path.
+        """
+        return normalize_ollama_native_base_url(str(base_url or ""))
+
+    def _require_configured(self) -> None:
+        if self.initialization_error:
+            raise GenerationFailed(self.initialization_error)
+        if not self.base_url:
+            raise GenerationFailed("Ollama provider has no configured base URL")
 
     def _endpoint(self, path: str) -> str:
+        self._require_configured()
         return f"{self.base_url}{path}"
 
     def _build_messages(
@@ -90,6 +107,7 @@ class OllamaProvider(LLMProviderBase):
         return messages or None
 
     def _request(self, path: str, payload: Optional[Dict[str, Any]] = None) -> Any:
+        self._require_configured()
         if self._requests is None:
             raise GenerationFailed(self.initialization_error or "requests unavailable")
 
@@ -135,13 +153,14 @@ class OllamaProvider(LLMProviderBase):
             "total_tokens": prompt_tokens + completion_tokens,
             "latency_seconds": total_duration_s,
             "tokens_per_second": tokens_per_second,
+            "finish_reason": str(result.get("done_reason") or "").strip() or None,
+            "output_truncated": result.get("done_reason") == "length",
         }
 
     def generate_text(
         self, prompt: Union[str, Sequence[Dict[str, Any]]], **kwargs
     ) -> str:
-        if self.initialization_error:
-            raise GenerationFailed(self.initialization_error)
+        self._require_configured()
         if not self.model:
             raise GenerationFailed("No Ollama model selected")
 
@@ -176,6 +195,8 @@ class OllamaProvider(LLMProviderBase):
                 self._record_usage(result)
                 message = result.get("message") or {}
                 content = str(message.get("content") or "").strip()
+                if not content and message.get("thinking"):
+                    content = str(message.get("thinking")).strip()
             else:
                 payload = {
                     "model": self.model,
@@ -187,6 +208,8 @@ class OllamaProvider(LLMProviderBase):
                 result = self._request("/generate", payload)
                 self._record_usage(result)
                 content = str(result.get("response") or "").strip()
+                if not content and result.get("thinking"):
+                    content = str(result.get("thinking")).strip()
 
             record_llm_metric("generate_text", time.time() - t0, True, "ollama")
             if not content:
@@ -203,8 +226,24 @@ class OllamaProvider(LLMProviderBase):
     def embed(self, text: Union[str, List[str]], **kwargs) -> List[float]:
         raise NotImplementedError("Ollama embeddings are not implemented in Karen")
 
+    def _read_native_inventory(self) -> Any:
+        self._require_configured()
+        from ai_karen_engine.core.model_runtime.provider_execution import (
+            read_provider_inventory_json,
+        )
+
+        return read_provider_inventory_json(
+            self._endpoint("/tags"), timeout_seconds=self.timeout,
+        )
+
+    def get_model_revision_observations(
+        self,
+    ) -> tuple[OllamaModelRevisionObservation, ...]:
+        """Return observations only; caller owns destination and admission checks."""
+        return parse_ollama_revision_inventory(self._read_native_inventory())
+
     def get_models(self) -> List[str]:
-        result = self._request("/tags")
+        result = self._read_native_inventory()
         models = result.get("models") or []
         resolved: List[str] = []
         for item in models:
@@ -217,10 +256,12 @@ class OllamaProvider(LLMProviderBase):
         return resolved
 
     def get_provider_info(self) -> Dict[str, Any]:
-        try:
-            models = self.get_models()
-        except Exception:
-            models = []
+        models: List[str] = []
+        if not self.initialization_error:
+            try:
+                models = self.get_models()
+            except Exception:
+                models = []
         return {
             "name": "ollama",
             "model": self.model,
@@ -252,3 +293,19 @@ class OllamaProvider(LLMProviderBase):
             }
         except Exception as exc:
             return {"status": "unhealthy", "provider": "ollama", "error": str(exc)}
+
+
+async def discover_installed_ollama_models(base_url: str) -> List[str]:
+    """Read real installed model IDs through the sole Ollama adapter.
+
+    Model routing and endpoint selection remain owned by the canonical
+    runtime; this adapter handles network I/O and never fabricates inventory.
+    """
+    if not base_url or not base_url.strip():
+        raise ValueError("Ollama inventory endpoint is not configured")
+
+    def _read() -> List[str]:
+        client = OllamaProvider(base_url=base_url, timeout=3, max_retries=0)
+        return client.get_models()
+
+    return await asyncio.to_thread(_read)

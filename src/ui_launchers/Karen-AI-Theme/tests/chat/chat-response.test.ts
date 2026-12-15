@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 
-import { deriveDegradedPresentation, deriveResponseDetailsPresentation } from '@/lib/chat-response';
+import {
+  deriveDegradedPresentation,
+  deriveResponseDetailsPresentation,
+  normalizeBackendChatResponse,
+} from '@/lib/chat-response';
 
 describe('chat response fallback presentation', () => {
   it('renders a human-readable fallback switch banner', () => {
@@ -18,8 +22,8 @@ describe('chat response fallback presentation', () => {
     });
 
     expect(degraded.providerDisplayName).toBe('Local Emergency Fallback');
-    expect(degraded.modelDisplayName).toBe('Karen Local Fallback');
-    expect(degraded.degradedBannerText).toContain('zai failed, switched to Local Emergency Fallback (Karen Local Fallback).');
+    expect(degraded.modelDisplayName).toBe('kari-fallback-v1');
+    expect(degraded.degradedBannerText).toContain('zai failed, switched to Local Emergency Fallback (kari-fallback-v1).');
   });
 
   it('does not claim failover when local runtime naming variants are equivalent', () => {
@@ -59,9 +63,56 @@ describe('chat response fallback presentation', () => {
       },
     });
 
-    expect(details.statusLabel).toBe('Emergency Unavailable');
+    expect(details.statusLabel).toBe('degraded mode');
     expect(details.providerLabel).toBe('none');
     expect(details.modelLabel).toBe('none');
     expect(details.providerAttempts).toHaveLength(1);
   });
+
+  it('validates rich result collections instead of casting malformed records', () => {
+    const normalized = normalizeBackendChatResponse({
+      content: 'Done',
+      citations: [
+        {
+          id: 'c1',
+          url: 'https://example.com',
+          title: 'Example',
+          snippet: 'Evidence',
+          index: 1,
+        },
+        {
+          id: 'broken',
+          url: 'https://example.com/broken',
+        },
+      ],
+      sources: ['not-an-object'],
+      attachments: [
+        { id: 'a1', name: 'report.csv', mime_type: 'text/csv' },
+        'invalid',
+      ],
+      artifacts: [
+        { id: 'r1', title: 'Report', type: 'document' },
+        null,
+      ],
+    });
+
+    expect(normalized.citations).toEqual([
+      {
+        id: 'c1',
+        url: 'https://example.com',
+        title: 'Example',
+        snippet: 'Evidence',
+        index: 1,
+        metadata: undefined,
+      },
+    ]);
+    expect(normalized.sources).toEqual([]);
+    expect(normalized.attachments).toEqual([
+      { id: 'a1', name: 'report.csv', mime_type: 'text/csv' },
+    ]);
+    expect(normalized.artifacts).toEqual([
+      { id: 'r1', title: 'Report', type: 'document' },
+    ]);
+  });
+
 });

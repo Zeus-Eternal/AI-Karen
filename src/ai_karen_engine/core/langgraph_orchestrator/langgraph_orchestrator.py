@@ -6,7 +6,7 @@ human-in-the-loop workflows with typed state management and checkpointing.
 
 Graph Structure:
 auth_gate → safety_gate → memory_fetch → intent_detect → planner →
-router_select → tool_exec → response_synth → approval_gate → memory_write
+runtime_policy → router_select → tool_exec → response_synth → memory_write
 """
 
 from typing import (
@@ -43,12 +43,8 @@ from ai_karen_engine.core.memory.profile_synthesis.profile_manager import (
     ProfileManager,
 )
 from ai_karen_engine.services.tooling.tool_service import ToolInput, ToolOutput, ToolService
-from ai_karen_engine.models.shared_types import ToolType
-from ai_karen_engine.core.memory.memory_service import (
-    MemoryType,
-    UISource,
-    WebUIMemoryService,
-)
+from ai_karen_engine.core.model_runtime.provider_contracts import NativeRetirementUnverified
+from ai_karen_engine.core.runtime.chat_runtime_contract import ToolType
 
 from ai_karen_engine.services.formatting.response_formatting_engine import (
     ResponseFormattingEngine,
@@ -63,10 +59,9 @@ from ai_karen_engine.services.formatting.response_policy_enforcer import Respons
 from ai_karen_engine.services.formatting.pretty_output_layer import (
     PrettyOutputLayer,
 )
-from ai_karen_engine.copilotkit.session_state_manager import SessionStateManager
+from ai_karen_engine.core.runtime.session_state_manager_compat import SessionStateManager
 from ai_karen_engine.utils.chat_helpers import (
     build_user_identity_line,
-    build_structured_context_sections,
     wants_long_form_markdown_article,
     strip_internal_analysis_leakage,
     is_low_information_content,
@@ -75,11 +70,25 @@ from ai_karen_engine.core.langgraph_orchestrator.utils.message_serialization imp
     history_entry_to_message,
 )
 
-from langgraph.graph import StateGraph, END, START
-from langgraph.checkpoint.memory import MemorySaver
-from langgraph.prebuilt import ToolNode
-from langchain_core.messages import BaseMessage, HumanMessage, AIMessage, SystemMessage
-from langchain_core.tools import BaseTool
+try:
+    from langgraph.graph import StateGraph, END, START
+    from langgraph.checkpoint.memory import MemorySaver
+    from langgraph.prebuilt import ToolNode
+    from langchain_core.messages import BaseMessage, HumanMessage, AIMessage, SystemMessage
+    from langchain_core.tools import BaseTool
+    HAS_LANGGRAPH = True
+except ImportError:
+    HAS_LANGGRAPH = False
+    StateGraph = object
+    END = "END"
+    START = "START"
+    MemorySaver = object
+    ToolNode = object
+    BaseMessage = object
+    HumanMessage = object
+    AIMessage = object
+    SystemMessage = object
+    BaseTool = object
 
 from ai_karen_engine.agent_medusa.agent_medusa_node import medusa_node
 
@@ -95,7 +104,6 @@ from .nodes import (
     select_reasoning_branch,
     tool_exec_node,
     response_synth_node,
-    approval_gate_node,
     memory_write_node,
     stream_process_node,
 )
@@ -103,9 +111,6 @@ from .runtime_policy import runtime_policy_enforcer_node, select_execution_branc
 from .formatting.response_formatter_pipeline import response_formatter_node
 from .diagnostics import DiagnosticsEngine
 
-# Import consolidated classes from separate modules
-from .context.context_manager import ContextManager
-from .decision_engine import DecisionEngine
 
 from .contracts.orchestration_state import (
     LangGraphOrchestrationState,
@@ -127,11 +132,10 @@ class LangGraphOrchestrator:
         auth_service: Optional[Any] = None,
         safety_service: Optional[DistilBertService] = None,
         memory_service: Optional[Any] = None,
-        decision_engine: Optional[DecisionEngine] = None,
+        memory_recall: Optional[Any] = None,
         tool_service: Optional[ToolService] = None,
-        llm_router: Optional[Any] = None,
         profile_manager: Optional[ProfileManager] = None,
-        context_manager: Optional[ContextManager] = None,
+        profile_service: Optional[Any] = None,
         session_state_manager: Optional[SessionStateManager] = None,
     ):
         self.config = config or LangGraphOrchestrationConfig()
@@ -154,22 +158,19 @@ class LangGraphOrchestrator:
         self._auth_service_lock = asyncio.Lock()
         self._auth_service_failed = False
         self._safety_service: Optional[DistilBertService] = safety_service
-        self._memory_service: Optional[Any] = memory_service
-        self._context_manager: Optional[ContextManager] = context_manager
+        self._legacy_memory_service: Optional[Any] = memory_service
+        self._memory_recall: Optional[Any] = memory_recall or getattr(
+            memory_service, "recall_context", None
+        )
         self._session_state_manager: Optional[SessionStateManager] = (
             session_state_manager
         )
-        self._decision_engine: DecisionEngine = decision_engine or DecisionEngine()
         self._tool_service: Optional[ToolService] = tool_service
 
-        # Local import to avoid circular dependency
-        from ai_karen_engine.services.models.routing.llm_router_service import LLMRouter
-
-        self._llm_router: LLMRouter = llm_router or LLMRouter()
         self._profile_manager: ProfileManager = profile_manager or ProfileManager()
+        self._profile_service: Optional[Any] = profile_service
 
         # Track fallback resolutions so we only warn once per dependency.
-        self._memory_resolution_failed = False
         self._tool_resolution_failed = False
         self._session_state_resolution_failed = False
 
@@ -308,61 +309,23 @@ class LangGraphOrchestrator:
 
         return self._auth_service
 
-    async def _ensure_context_manager(self) -> ContextManager:
-        """Return a context manager bound to the configured memory service."""
+    async def _resolve_memory_recall(self) -> Any:
+        """Resolve the canonical Core memory recall callable.
 
-        if self._context_manager is not None:
-            return self._context_manager
+        ``memory_service`` remains a constructor compatibility input only. New
+        orchestration code consumes the Core recall contract directly.
+        """
 
-        memory_service = await self._resolve_memory_service()
-        self._context_manager = ContextManager(memory_service)
-        return self._context_manager
+        if callable(self._memory_recall):
+            return self._memory_recall
 
-    async def _resolve_memory_service(self) -> Optional[Any]:
-        """Resolve the shared memory service via the service registry if possible."""
+        from ai_karen_engine.core.memory.memory_runtime_manager import recall_context
 
-        if self._memory_service is not None or self._memory_resolution_failed:
-            return self._memory_service
-
-        try:
-            from ai_karen_engine.core.services.service_registry import (
-                get_memory_service,
-            )  # Lazy import
-
-            self._memory_service = await get_memory_service()
-        except Exception as exc:  # pragma: no cover - optional dependency
-            if not self._memory_resolution_failed:
-                logger.warning("Memory service unavailable: %s", exc)
-            try:
-                self._memory_service = WebUIMemoryService()
-                logger.info("Fell back to direct WebUIMemoryService initialization")
-            except Exception as fallback_exc:  # pragma: no cover - optional dependency
-                logger.warning(
-                    "Direct memory service fallback unavailable: %s", fallback_exc
-                )
-                self._memory_resolution_failed = True
-                self._memory_service = None
-
-        return self._memory_service
+        self._memory_recall = recall_context
+        return self._memory_recall
 
     async def _ensure_session_state_manager(self) -> Optional[SessionStateManager]:
-        """Resolve session state manager lazily."""
-        if (
-            self._session_state_manager is not None
-            or self._session_state_resolution_failed
-        ):
-            return self._session_state_manager
-
-        try:
-            # Try to resolve via service registry or direct instantiation if available
-            self._session_state_manager = SessionStateManager(
-                memory_service=await self._resolve_memory_service()
-            )
-        except Exception as exc:
-            if not self._session_state_resolution_failed:
-                logger.warning("Session state manager unavailable: %s", exc)
-            self._session_state_resolution_failed = True
-            self._session_state_manager = None
+        """Return only a composition-edge injected session-state implementation."""
 
         return self._session_state_manager
 
@@ -399,16 +362,22 @@ class LangGraphOrchestrator:
         def _safety_gate_node(state: LangGraphOrchestrationState) -> Any:
             return safety_gate_node(state, profile_manager=self._profile_manager)
 
-        def _memory_fetch_node(state: LangGraphOrchestrationState) -> Any:
-            return memory_fetch_node(state, context_manager=self._context_manager)
+        async def _memory_fetch_node(state: LangGraphOrchestrationState) -> Any:
+            memory_recall = await self._resolve_memory_recall()
+            return await memory_fetch_node(
+                state,
+                memory_recall=memory_recall,
+                memory_recall_top_k=self.config.memory_recall_top_k,
+                session_state_manager=self._session_state_manager,
+                profile_service=self._profile_service,
+            )
 
         def _intent_detect_node(state: LangGraphOrchestrationState) -> Any:
-            return intent_detect_node(state, decision_engine=self._decision_engine)
+            return intent_detect_node(state)
 
         def _router_select_node(state: LangGraphOrchestrationState) -> Any:
             return router_select_node(
                 state,
-                llm_router=self._llm_router,
                 profile_manager=self._profile_manager,
             )
 
@@ -419,7 +388,7 @@ class LangGraphOrchestrator:
             return tool_exec_node(state, tool_service=self._tool_service)
 
         def _response_synth_node(state: LangGraphOrchestrationState) -> Any:
-            return response_synth_node(state, llm_router=self._llm_router)
+            return response_synth_node(state)
 
         workflow.add_node("auth_gate", _auth_gate_node)
         workflow.add_node("safety_gate", _safety_gate_node)
@@ -432,7 +401,6 @@ class LangGraphOrchestrator:
         workflow.add_node("tool_exec", _tool_exec_node)
         workflow.add_node("reasoning", _reasoning_node)
         workflow.add_node("response_synth", _response_synth_node)
-        workflow.add_node("approval_gate", approval_gate_node)
         workflow.add_node("memory_write", memory_write_node)
         workflow.add_node("response_formatter", response_formatter_node)
 
@@ -466,7 +434,7 @@ class LangGraphOrchestrator:
                     if self.config.enable_memory_fetch
                     else "intent_detect",
                     "reject": END,
-                    "review": "approval_gate",
+                    "review": END,
                 },
             )
 
@@ -497,23 +465,7 @@ class LangGraphOrchestrator:
 
         workflow.add_edge("reasoning", "response_synth")
 
-        if self.config.enable_approval_gate:
-            workflow.add_conditional_edges(
-                "response_synth",
-                self._should_require_approval,
-                {"approve": "memory_write", "review": "approval_gate"},
-            )
-            workflow.add_conditional_edges(
-                "approval_gate",
-                self._check_approval_status,
-                {
-                    "approved": "memory_write",
-                    "rejected": END,
-                    "pending": "approval_gate",  # Wait for human input
-                },
-            )
-        else:
-            workflow.add_edge("response_synth", "memory_write")
+        workflow.add_edge("response_synth", "memory_write")
 
         workflow.add_edge("memory_write", "response_formatter")
         workflow.add_edge("response_formatter", END)
@@ -535,27 +487,20 @@ class LangGraphOrchestrator:
         if safety_status == "safe":
             return "continue"
         elif safety_status == "review_required":
+            state.setdefault("errors", []).append(
+                "runtime_authority_mismatch:safety_review_required"
+            )
+            logger.error(
+                "langgraph safety review reached execution after Runtime approval gate",
+                extra={
+                    "correlation_id": state.get("correlation_id"),
+                    "conversation_id": state.get("conversation_id"),
+                    "safety_flags": list(state.get("safety_flags") or []),
+                },
+            )
             return "review"
         else:
             return "reject"
-
-    def _should_require_approval(self, state: LangGraphOrchestrationState) -> str:
-        """Determine if human approval is required"""
-        # Check if approval is required based on various factors
-        safety_flags = state.get("safety_flags", [])
-        tool_results = state.get("tool_results", [])
-
-        # Require approval if there are safety flags or sensitive tools were used
-        if safety_flags or any("sensitive" in str(result) for result in tool_results):
-            state["requires_approval"] = True
-            return "review"
-        else:
-            return "approve"
-
-    def _check_approval_status(self, state: LangGraphOrchestrationState) -> str:
-        """Check the current approval status"""
-        approval_status = state.get("approval_status", "pending")
-        return approval_status
 
     async def initialize(self) -> None:
         """Compatibility initialization hook."""
@@ -703,90 +648,42 @@ class LangGraphOrchestrator:
     async def complex_reasoning_task(
         self, reasoning_type: str, data: Dict[str, Any]
     ) -> Dict[str, Any]:
-        """Compatibility reasoning helper."""
+        """Deprecated compatibility helper that cannot self-authorize reasoning.
 
-        reasoning_type = (reasoning_type or "").lower()
-        if reasoning_type not in {"logical", "causal", "probabilistic"}:
+        The former implementation synthesized a legacy CORTEX/KRO reasoning
+        envelope and executed it directly. That bypassed RuntimePolicy and the
+        canonical ReasoningExecutor. Callers must enter through ChatRuntime so
+        CORTEX can decide and RuntimePolicy can authorize the reasoning request.
+        """
+
+        normalized = (reasoning_type or "").lower()
+        if normalized not in {"logical", "causal", "probabilistic"}:
             return {
-                "reasoning": "error",
-                "message": f"Unknown reasoning type: {reasoning_type}",
+                "reasoning": "unavailable",
+                "message": f"Unknown reasoning type: {normalized}",
                 "confidence": 0.0,
+                "error_code": "unsupported_reasoning_type",
             }
 
-        try:
-            from ai_karen_engine.core.cortex.contracts import (
-                IntentSignal,
-                KireSignal,
-                PredictorSignal,
-                ReasoningDepth,
-                ReasoningRequest,
-                UserContext,
-            )
-            from ai_karen_engine.core.reasoning.kro_orchestrator import get_kro_orchestrator
-
-            user_ctx = UserContext(
-                user_id=str(data.get("user_id") or "anonymous"),
-                tenant_id=data.get("tenant_id"),
-                session_id=data.get("session_id"),
-            )
-            request = ReasoningRequest(
-                message=str(data.get("message") or data.get("query") or reasoning_type),
-                user=user_ctx,
-                memory_context=data.get("memory_context") or data,
-                tool_context=data.get("tool_context") or {},
-                intent=IntentSignal(
-                    primary_intent=reasoning_type,
-                    secondary_intents=[],
-                    entities=[],
-                    confidence=0.75,
-                    category="analytical",
-                    requested_modality="text",
-                ),
-                predictors=PredictorSignal(
-                    ambiguity_score=0.2 if reasoning_type == "logical" else 0.35,
-                    complexity_score=0.5,
-                    tool_likelihood=0.1,
-                    memory_relevance=0.4,
-                    multi_step_likelihood=0.3,
-                    degraded_risk=0.0,
-                ),
-                kire=KireSignal(
-                    requires_reasoning=True,
-                    reasoning_depth=ReasoningDepth.STANDARD,
-                    reasoning_modes=[reasoning_type],
-                    should_use_memory=True,
-                    should_use_tools=False,
-                    should_use_retrieval_reasoning=True,
-                    should_use_causal_reasoning=reasoning_type == "causal",
-                    should_use_graph_reasoning=reasoning_type == "logical",
-                    should_self_refine=reasoning_type != "probabilistic",
-                    should_verify=True,
-                ),
-                metadata={
-                    "conversation_history": data.get("conversation_history") or [],
-                    "ui_context": data.get("context") or {},
-                    "system_caps": data.get("system_caps") or {},
-                    "config_ui": data.get("config_ui") or {},
-                },
-            )
-            result = await get_kro_orchestrator().run(request)
-            return {
-                "reasoning": f"{reasoning_type.capitalize()} reasoning applied",
-                "summary": result.summary,
-                "confidence": result.confidence,
-                "evidence": result.evidence,
-                "hypotheses": result.hypotheses,
-                "verification_notes": result.verification_notes,
-                "refined_answer": result.refined_answer,
-                "diagnostics": result.diagnostics,
-            }
-        except Exception as e:
-            logger.error("Compatibility reasoning helper failed: %s", e)
-            return {
-                "reasoning": "error",
-                "message": f"Reasoning helper failed: {e}",
-                "confidence": 0.0,
-            }
+        logger.warning(
+            "Deprecated complex_reasoning_task blocked: reasoning must execute through RuntimePolicy",
+            extra={
+                "reasoning_type": normalized,
+                "session_id": data.get("session_id"),
+                "tenant_id": data.get("tenant_id"),
+            },
+        )
+        return {
+            "reasoning": "unavailable",
+            "message": (
+                "Direct LangGraph reasoning compatibility execution is retired; "
+                "submit the request through ChatRuntime for CORTEX and RuntimePolicy authorization."
+            ),
+            "confidence": 0.0,
+            "error_code": "runtime_authorization_required",
+            "response_source": "unavailable",
+            "degraded_mode": True,
+        }
 
     async def consensus_negotiation(self, flow_input: Any) -> Dict[str, Any]:
         """Compatibility wrapper for consensus negotiation."""
@@ -865,12 +762,7 @@ class LangGraphOrchestrator:
     ) -> Dict[str, Any]:
         """Simulate orchestration without side effects for diagnostics."""
 
-        diagnostics_engine = DiagnosticsEngine(
-            decision_engine=self._decision_engine,
-            context_manager=await self._ensure_context_manager(),
-            llm_router=self._llm_router,
-            profile_manager=self._profile_manager,
-        )
+        diagnostics_engine = DiagnosticsEngine()
 
         return await diagnostics_engine.run_dry_run_analysis(
             message=message,
@@ -920,6 +812,9 @@ class LangGraphOrchestrator:
 
             return final_state
 
+        except (NativeRetirementUnverified, PermissionError) as exc:
+            error_message = str(exc)
+            raise
         except Exception as e:
             error_message = str(e)
             logger.error(f"Orchestration processing error: {e}")
@@ -967,10 +862,18 @@ class LangGraphOrchestrator:
         try:
             thread_config = {"configurable": {"thread_id": session_id}}
 
-            # Stream through the graph
-            async for chunk in self.graph.astream(initial_state, config=thread_config):
-                yield chunk
+            # Stream through the graph. Closing the outer stream must
+            # propagate to LangGraph before finalizing this session.
+            graph_stream = self.graph.astream(initial_state, config=thread_config)
+            try:
+                async for chunk in graph_stream:
+                    yield chunk
+            finally:
+                await graph_stream.aclose()
 
+        except (NativeRetirementUnverified, PermissionError) as exc:
+            error_message = str(exc)
+            raise
         except Exception as e:
             error_message = str(e)
             logger.error(f"Orchestration streaming error: {e}")
@@ -1079,13 +982,6 @@ class LangGraphOrchestrator:
         logger.info("Shutting down LangGraph orchestrator")
         self._initialized = False
 
-        try:
-            await self._llm_router.shutdown()
-        except Exception as exc:  # pragma: no cover - defensive cleanup
-            logger.warning("LLM router shutdown encountered an error: %s", exc)
-
-        if self._context_manager:
-            self._context_manager.clear_context_cache()
 
         async with self._stats_lock:
             self._active_sessions.clear()
@@ -1095,9 +991,14 @@ class LangGraphOrchestrator:
 # Factory function for easy instantiation
 def create_orchestrator(
     config: LangGraphOrchestrationConfig = None,
+    *,
+    profile_service: Optional[Any] = None,
 ) -> LangGraphOrchestrator:
-    """Create a new LangGraph orchestrator instance"""
-    return LangGraphOrchestrator(config)
+    """Create a new LangGraph orchestrator instance."""
+    return LangGraphOrchestrator(
+        config,
+        profile_service=profile_service,
+    )
 
 
 # Default orchestrator instance
@@ -1105,8 +1006,19 @@ default_orchestrator = None
 
 
 def get_default_orchestrator() -> LangGraphOrchestrator:
-    """Get the default orchestrator instance (singleton)"""
+    """Get the default orchestrator instance (singleton)."""
     global default_orchestrator
     if default_orchestrator is None:
         default_orchestrator = create_orchestrator()
     return default_orchestrator
+
+
+def set_default_orchestrator(orchestrator: LangGraphOrchestrator) -> None:
+    """Install the application-composed default workflow orchestrator."""
+    global default_orchestrator
+    default_orchestrator = orchestrator
+
+
+# Alias for backward-compatibility
+ChatOrchestrator = LangGraphOrchestrator
+

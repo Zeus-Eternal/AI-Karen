@@ -1,239 +1,299 @@
-"""
-Memory Runtime Manager for AI Karen.
+"""Canonical memory runtime manager.
 
-This module is the adaptive-memory write authority and also preserves the
-legacy package-level API used by the rest of the application:
-- init_memory()
-- close()
-- recall_context()
-- update_memory()
-- export_promoted_artifacts()
-- get_metrics()
-
-The canonical write path is:
-extraction -> scoring -> ledger write -> projection dispatch -> offline synthesis.
+Runtime owns execution and dependency composition. NeuroRecall owns recall
+selection. MemoryFormationService turns canonical evaluations into durable
+candidates, NeuroVault is the only durable mutation boundary, and
+MemoryControlService owns operator/governance access. Core services receive
+backend-neutral contracts; platform implementations are wired here.
 """
 
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import uuid
-from contextlib import suppress
-from datetime import datetime
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
-
-from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 from ai_karen_engine.core.logging import get_logger
-from ..runtime.resilience import get_feature_flags
-from .ledger_models import (
-    ContradictionEvent,
-    ConsentScope,
-    MemoryAssertion,
-    MemoryEpisode,
-    MemoryEvent,
-    ProfileFact,
-    ProjectionStatus,
-    ReinforcementEvent,
-    RetentionPolicy,
+from ai_karen_engine.core.runtime.resilience import get_feature_flags
+
+from .compat import export_promoted_artifacts, get_metrics, update_memory
+from .control import MemoryControlService
+from .episodic import EventSegmenter
+from .formation import MemoryFormationEvaluator, MemoryFormationService
+from .retrieval.neuro_recall import (
+    NeuroRecall,
+    RecallRequest,
+    RecallScopeError,
+    SourceLineageAuthorizer,
 )
-from .neuro.activation_gate import decide_activation_mode
-from .scoring import MemoryWorthinessScorer
-from .signals import MemorySignal, get_signal_pipeline
+from .shadow_evaluator import MemoryShadowEvaluator
+from .telemetry import memory_metrics
 
 logger = get_logger(__name__)
 
 
-_METRICS: Dict[str, int] = {
-    "interactions_processed": 0,
-    "signals_extracted": 0,
-    "signals_admitted": 0,
-    "ledger_writes": 0,
-    "ledger_duplicates": 0,
-    "projection_dispatches": 0,
-    "projection_failures": 0,
-    "profile_synthesis_requests": 0,
-    "echocore_candidates": 0,
-    "recall_requests": 0,
-    "recall_hits": 0,
-    "shadow_mode_runs": 0,
-    "inspector_requests": 0,
-    "consent_updates": 0,
-    "retention_updates": 0,
-}
-
-
-def _coerce_uuid(value: Any) -> uuid.UUID:
-    if isinstance(value, uuid.UUID):
-        return value
-    return uuid.UUID(str(value))
-
-
-def _coerce_datetime(value: Any) -> Optional[datetime]:
-    if value is None:
-        return None
-    if isinstance(value, datetime):
-        return value
-    if isinstance(value, str):
-        with suppress(ValueError):
-            return datetime.fromisoformat(value)
-    return None
-
-
-def _json_safe(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {str(key): _json_safe(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_json_safe(item) for item in value]
-    if isinstance(value, tuple):
-        return [_json_safe(item) for item in value]
-    if isinstance(value, (uuid.UUID, datetime)):
-        return str(value)
-    if hasattr(value, "value") and not isinstance(value, (str, bytes)):
-        try:
-            return value.value
-        except Exception:
-            return str(value)
-    return value
-
-
 class MemoryRuntimeManager:
-    """Single write authority for Karen's memory system."""
+    """Canonical memory execution and dependency-composition authority."""
 
-    def __init__(self):
-        self.signal_pipeline = get_signal_pipeline()
-        self.worthiness_scorer = MemoryWorthinessScorer()
-        self.flags = get_feature_flags()
-        self._db_session_factory = None
-        self._projection_workers: Optional[Dict[str, Any]] = None
-        self._background_tasks: set[asyncio.Task[Any]] = set()
-
-    def set_db_session_factory(self, factory):
-        """Set the SQLAlchemy async session factory."""
-        self._db_session_factory = factory
-
-    def _ensure_db_session_factory(self) -> None:
-        """Try to bind the runtime manager to the application's async DB session."""
-        if self._db_session_factory is not None:
-            return
-
-        try:
-            from ai_karen_engine.database.client import db_client
-
-            if db_client and hasattr(db_client, "get_async_session"):
-                self._db_session_factory = db_client.get_async_session
-                logger.info("Bound memory runtime manager to the database async session factory")
-        except Exception as exc:
-            logger.debug("Database session factory could not be auto-bound: %s", exc)
-
-    async def recall_context(
+    def __init__(
         self,
-        user_id: Any,
-        query: str,
-        top_k: int = 10,
-        tiers: Optional[Sequence[str]] = None,
-        tenant_id: Optional[str] = None,
-        include_embeddings: bool = False,
-        **kwargs,
-    ) -> Dict[str, Any]:
-        """
-        Synthesize context recall by querying the PostgreSQL ledger.
-        Legacy-compatible wrapper for cognitive routes and context assembly.
-        """
-        _METRICS["recall_requests"] += 1
-        self._ensure_db_session_factory()
-        
-        if not self._db_session_factory:
-            return {"results": [], "status": "degraded", "reason": "database unavailable"}
+        retrieval_adapter: Any | None = None,
+        consolidation_adapter: Any | None = None,
+        recall_service: Any | None = None,
+        formation_service: MemoryFormationService | None = None,
+        control_service: MemoryControlService | None = None,
+        stm: Any | None = None,
+        formation_evaluator: MemoryFormationEvaluator | None = None,
+        shadow_evaluator: MemoryShadowEvaluator | None = None,
+        source_authorizer: SourceLineageAuthorizer | None = None,
+    ) -> None:
+        if retrieval_adapter is not None:
+            logger.warning(
+                "memory.retrieval_adapter_ignored",
+                extra={"replacement": "NeuroRecall"},
+            )
 
-        user_uuid = _coerce_uuid(user_id) if not isinstance(user_id, dict) else _coerce_uuid(user_id.get("user_id") or user_id.get("id"))
-        tenant_uuid = _coerce_uuid(tenant_id) if tenant_id else None
-        activation = decide_activation_mode(
-            query=query or "",
-            latency_budget_ms=int(kwargs.get("latency_budget_ms", 250) or 250),
-            has_profile=bool(kwargs.get("has_profile", False)),
+        if source_authorizer is not None:
+            if not callable(getattr(source_authorizer, "authorize", None)):
+                raise TypeError("source_authorizer must provide authorize(memory, request)")
+            if recall_service is not None:
+                raise ValueError(
+                    "source_authorizer cannot be combined with an externally composed "
+                    "recall_service; configure its NeuroRecall authority directly"
+                )
+
+        self.flags = get_feature_flags()
+        self._consolidation_adapter = consolidation_adapter
+        needs_default_stm = recall_service is None or formation_service is None
+        self._stm = stm or (self._build_stm() if needs_default_stm else None)
+        self._formation_evaluator = formation_evaluator or MemoryFormationEvaluator()
+        self._neuro_recall = recall_service or self._build_neuro_recall(
+            self._stm, **({"source_authorizer": source_authorizer} if source_authorizer is not None else {})
         )
-        effective_top_k = min(max(int(top_k or 10), 1), max(int(activation.top_k), 1))
-        
-        async with self._db_session_factory() as session:
-            # Simple lexical-ish fallback query on the ledger for now
-            # Phase 8 will implement the full Hybrid Retrieval Router
-            stmt = select(MemoryAssertion).where(MemoryAssertion.user_id == user_uuid)
-            if tenant_uuid:
-                stmt = stmt.where(MemoryAssertion.tenant_id == tenant_uuid)
-            
-            # Simple content filter if query provided
-            if query and len(query) > 2:
-                stmt = stmt.where(MemoryAssertion.content.ilike(f"%{query}%"))
-                
-            if activation.mode.value == "none":
-                return {"results": [], "status": "success", "count": 0, "activation_mode": activation.mode.value}
+        self._formation_service = formation_service or self._build_formation_service(
+            self._stm,
+            self._formation_evaluator,
+        )
+        self._control_service = control_service or self._build_control_service()
+        self._shadow_evaluator = shadow_evaluator or MemoryShadowEvaluator(
+            self._formation_evaluator
+        )
+        # Readiness evidence must describe the actual composed adapters. A
+        # replaced or injected service cannot borrow the default PG proof.
+        self._readiness_components = (
+            (self._neuro_recall, self._formation_service, self._control_service)
+            if recall_service is None and formation_service is None and control_service is None
+            else None
+        )
 
-            if activation.mode.value == "profile":
-                stmt = stmt.where(MemoryAssertion.memory_class.in_(["profile", "semantic", "fact"]))
-            elif activation.mode.value == "procedural":
-                stmt = stmt.where(MemoryAssertion.memory_class.in_(["procedure", "tool_use", "workflow"]))
+    @property
+    def control_service(self) -> MemoryControlService:
+        return self._control_service
 
-            stmt = stmt.order_by(MemoryAssertion.created_at.desc()).limit(effective_top_k)
-            result = await session.execute(stmt)
-            items = result.scalars().all()
-            
-            formatted = []
-            for item in items:
-                formatted.append({
-                    "id": str(item.assertion_id),
-                    "content": item.content,
-                    "confidence": item.confidence,
-                    "timestamp": item.created_at.timestamp(),
-                    "memory_type": "assertion"
-                })
-                
-            _METRICS["recall_hits"] += len(formatted)
+    def readiness_status(self) -> dict[str, Any]:
+        """Component construction status only, not operational health."""
+        components = {
+            "control_service": self._control_service is not None,
+            "recall_service": self._neuro_recall is not None,
+            "formation_service": self._formation_service is not None,
+        }
+        ready = all(components.values())
+        missing = [name for name, ok in components.items() if not ok]
+        return {
+            "ready": ready,
+            "components": components,
+            "scope": "component_initialization_only",
+            "reason": None if ready else f"missing_memory_components:{','.join(missing)}",
+        }
+
+    async def operational_readiness(self) -> dict[str, Any]:
+        """Observe backing infrastructure without user data or memory mutations.
+
+        This is a necessary readiness gate, not a proof of scoped recall,
+        formation, writeback, consent, projection recovery or deletion.
+        Those operations require their own authorized executable journeys.
+        """
+        from ai_karen_engine.platform.memory.postgres.readiness import (
+            probe_memory_ledger_schema,
+        )
+
+        initialization = self.readiness_status()
+        checks = {"components": initialization["ready"], "ledger_schema": False,
+                  "stm_connection": False}
+        def report(reason: str | None) -> dict[str, Any]:
             return {
-                "results": formatted, 
-                "status": "success", 
-                "count": len(formatted),
-                "activation_mode": activation.mode.value,
+                "ready": reason is None and all(checks.values()),
+                "scope": "memory_infrastructure_only",
+                "checks": dict(checks),
+                "reason": reason,
+                "unverified_operations": [
+                    "authorized_recall", "durable_formation", "writeback",
+                    "projection_recovery", "consent_enforcement", "deletion",
+                ],
             }
 
-    def _schedule_background(self, coro: Any) -> None:
-        """Schedule a background task if an event loop is running."""
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            logger.debug("No running event loop; skipping background task scheduling.")
-            return
+        if not initialization["ready"]:
+            return report(initialization["reason"])
+        composed = self._readiness_components
+        if composed is None or any(
+            actual is not expected
+            for actual, expected in zip(
+                (self._neuro_recall, self._formation_service, self._control_service), composed,
+            )
+        ):
+            return report("memory_adapter_readiness_unverified")
+        stm = self._stm
+        probe_stm = getattr(stm, "probe_connection_readiness", None)
+        if not callable(probe_stm):
+            return report("memory_stm_readiness_unavailable")
 
-        task = loop.create_task(coro)
-        self._background_tasks.add(task)
-        task.add_done_callback(self._background_tasks.discard)
+        async def observe(probe: Any) -> bool:
+            try:
+                # Same short dependency-observation budget as Redis durability.
+                async with asyncio.timeout(3.0):
+                    return await probe() is True
+            except Exception as exc:
+                logger.debug("memory_infrastructure_probe_failed", extra={
+                    "error_type": type(exc).__name__,
+                })
+                return False
 
-    def _hash_payload(self, text: str) -> str:
-        return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-    def _hash_idempotency_key(
-        self,
-        tenant_id: str,
-        user_id: str,
-        source_type: str,
-        source_ref: Optional[str],
-        signal: MemorySignal,
-    ) -> str:
-        raw = "|".join(
-            [
-                tenant_id,
-                user_id,
-                source_type,
-                source_ref or "",
-                signal.signal_type,
-                signal.text,
-                signal.metadata.get("origin", ""),
-            ]
+        checks["ledger_schema"], checks["stm_connection"] = await asyncio.gather(
+            observe(probe_memory_ledger_schema), observe(probe_stm),
         )
-        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        # A compatibility setter or backing replacement during observation
+        # invalidates the result rather than publishing stale readiness.
+        if self._stm is not stm or any(
+            actual is not expected
+            for actual, expected in zip(
+                (self._neuro_recall, self._formation_service, self._control_service), composed,
+            )
+        ):
+            return report("memory_adapter_readiness_unverified")
+        if not checks["ledger_schema"]:
+            return report("memory_ledger_schema_unavailable")
+        if not checks["stm_connection"]:
+            return report("memory_stm_connection_unavailable")
+        return report(None)
+
+    @staticmethod
+    def _build_stm() -> Any:
+        """Build the one bounded-memory adapter shared by recall and formation."""
+        from ai_karen_engine.platform.memory.redis import RedisSTMAdapter
+
+        return RedisSTMAdapter()
+
+    @staticmethod
+    def _build_neuro_recall(
+        stm: Any, *, source_authorizer: SourceLineageAuthorizer | None = None
+    ) -> NeuroRecall:
+        """Compose canonical retrievers with an optional trusted live ACL authority.
+
+        Absent an issuer-composed authorizer, NeuroRecall rejects all explicitly
+        source-derived and non-conversation graph evidence. Do not create or
+        infer grants from persisted lineage metadata.
+        """
+        if stm is None:
+            raise RuntimeError("STM adapter is required to compose NeuroRecall")
+
+        from ai_karen_engine.platform.memory.postgres import (
+            PostgresProfileRecallRetriever,
+            PostgresProceduralRecallRetriever,
+            PostgresRecallRetriever,
+            PostgresUserStateRecallRetriever,
+        )
+        from ai_karen_engine.platform.memory.postgres.entity_resolver import (
+            PostgresEntityResolver,
+        )
+        from ai_karen_engine.platform.memory.postgres.event_source import PostgresEventSource
+
+        from .graph.service import get_leangraph_service
+        from .retrieval.retrieval_router import HybridRetrievalRouter
+
+        source_router = HybridRetrievalRouter(
+            stm=stm,
+            graph=get_leangraph_service(),
+            event_source=PostgresEventSource(),
+            entity_resolver=PostgresEntityResolver(),
+        )
+        return NeuroRecall(
+            retrievers=(
+                PostgresRecallRetriever(),
+                PostgresProfileRecallRetriever(),
+                PostgresUserStateRecallRetriever(),
+                PostgresProceduralRecallRetriever(),
+                source_router,
+            ),
+            source_authorizer=source_authorizer,
+        )
+
+    @staticmethod
+    def _build_formation_service(
+        stm: Any,
+        evaluator: MemoryFormationEvaluator,
+    ) -> MemoryFormationService:
+        """Compose governed writes around the one formation evaluator."""
+        if stm is None:
+            raise RuntimeError("STM adapter is required to compose memory formation")
+
+        from ai_karen_engine.persistence.postgres.transactions import async_transaction_scope
+        from ai_karen_engine.platform.memory.postgres.derived_projector import (
+            PostgresDerivedMemoryProjector,
+        )
+        from ai_karen_engine.platform.memory.postgres.vault import PostgresNeuroVault
+
+        from .projections import HotStateWorker, MemoryGraphWorker, ProjectionManager
+
+        projection_manager = ProjectionManager(
+            {
+                "stm": HotStateWorker(stm),
+                "memory_graph": MemoryGraphWorker(),
+            }
+        )
+
+        def vault_factory(tenant_id: str) -> PostgresNeuroVault:
+            return PostgresNeuroVault(
+                session_factory=lambda: async_transaction_scope(tenant_id=tenant_id)
+            )
+
+        return MemoryFormationService(
+            vault_factory=vault_factory,
+            derived_projector=PostgresDerivedMemoryProjector(projection_manager),
+            evaluator=evaluator,
+            episode_state_store=stm,
+            event_segmenter=EventSegmenter(),
+        )
+
+    @staticmethod
+    def _build_control_service() -> MemoryControlService:
+        """Compose governed operator/control access over canonical PostgreSQL."""
+        from ai_karen_engine.platform.memory.postgres import (
+            PostgresMemoryControlRepository,
+        )
+
+        return MemoryControlService(PostgresMemoryControlRepository())
+
+    def set_recall_service(self, service: Any) -> None:
+        if service is None or not hasattr(service, "recall"):
+            raise TypeError("recall service must provide async recall(request)")
+        self._neuro_recall = service
+
+    def set_formation_service(self, service: MemoryFormationService) -> None:
+        if service is None or not hasattr(service, "process_interaction"):
+            raise TypeError("formation service must provide async process_interaction(...)")
+        self._formation_service = service
+
+    def set_control_service(self, service: MemoryControlService) -> None:
+        if service is None or not hasattr(service, "inspect_memory_state"):
+            raise TypeError("control service must provide memory control operations")
+        self._control_service = service
+
+    async def _commit_to_ledger(self, *args: Any, **kwargs: Any) -> None:
+        """Reject the retired direct-ledger mutation path."""
+        del args, kwargs
+        raise RuntimeError(
+            "direct memory ledger writes are retired; use MemoryFormationService/NeuroVault"
+        )
 
     async def process_interaction(
         self,
@@ -241,929 +301,558 @@ class MemoryRuntimeManager:
         tenant_id: str,
         user_id: str,
         source_type: str = "chat",
-        source_ref: Optional[str] = None,
-        metadata: Optional[Dict[str, Any]] = None,
-    ) -> Dict[str, Any]:
-        """
-        Process an interaction, extract signals, and manage memory.
-        """
-        _METRICS["interactions_processed"] += 1
-        self._ensure_db_session_factory()
-
-        extraction_result = await self.signal_pipeline.process_text(
-            text=text, tenant_id=tenant_id, user_id=user_id
-        )
-        _METRICS["signals_extracted"] += len(extraction_result.signals)
-
-        admitted_signals: List[Dict[str, Any]] = []
-        for signal in extraction_result.signals:
-            worthiness = await self.worthiness_scorer.evaluate(
-                signal.text, signal.signal_type
-            )
-
-            if worthiness["is_worthy"]:
-                admitted_signals.append({"signal": signal, "score": worthiness["score"]})
-            else:
-                logger.debug(
-                    "Signal discarded (score %s < %s): %s",
-                    worthiness["score"],
-                    worthiness["threshold"],
-                    signal.text[:80],
-                )
-
+        source_ref: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        *,
+        request_id: str | None = None,
+        correlation_id: str | None = None,
+        actor_id: str | None = None,
+        session_id: str | None = None,
+        conversation_id: str | None = None,
+        policy_context: Mapping[str, Any] | None = None,
+        private_execution: Any = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Process observations through governed formation or shadow evaluation."""
         shadow_mode = self.flags.is_enabled(
             "memory_shadow_mode_enabled", tenant_id, user_id
         )
         learning_enabled = self.flags.is_enabled(
             "memory_learning_enabled", tenant_id, user_id
         )
-        persist_enabled = bool(admitted_signals) and learning_enabled and not shadow_mode
 
-        if persist_enabled:
-            await self._commit_to_ledger(
-                admitted_signals,
-                tenant_id,
-                user_id,
-                source_type,
-                source_ref,
-                metadata=metadata,
-            )
-        elif admitted_signals:
-            _METRICS["shadow_mode_runs"] += 1
+        merged_metadata = dict(metadata or {})
+        # Persona metadata is provenance, never a source of permission or
+        # memory-scope authority. ChatRuntime owns the authorized identity and
+        # RuntimePolicy decision supplied separately in policy_context.
+        if "persona_id" in merged_metadata:
+            persona_id = merged_metadata["persona_id"]
+            if not isinstance(persona_id, str) or not persona_id.strip() or len(persona_id) > 64:
+                raise ValueError("persona_id metadata must be a nonempty identifier")
+        for forbidden in ("persona_tenant_id", "persona_user_id", "persona_policy_context",
+                          "persona_memory_write", "persona_consent_granted"):
+            if forbidden in merged_metadata:
+                raise ValueError("Persona metadata cannot override memory authority")
+        if session_id:
+            merged_metadata.setdefault("session_id", session_id)
+        if conversation_id:
+            merged_metadata.setdefault("conversation_id", conversation_id)
 
-        status = "success"
+        memory_metrics.increment("interactions_processed")
         if shadow_mode or not learning_enabled:
-            status = "shadow"
-        if extraction_result.status != "success" or (
-            extraction_result.signals and not admitted_signals
-        ):
-            status = "degraded"
-        if extraction_result.status == "failed":
-            status = "failed"
-
-        return {
-            "extracted": len(extraction_result.signals),
-            "admitted": len(admitted_signals),
-            "persisted": len(admitted_signals) if persist_enabled else 0,
-            "shadow_mode": shadow_mode,
-            "learning_enabled": learning_enabled,
-            "status": status,
-            "errors": list(extraction_result.errors),
-            "processing_time_ms": extraction_result.processing_time_ms,
-        }
-
-    async def _commit_to_ledger(
-        self,
-        admitted_signals: Sequence[Dict[str, Any]],
-        tenant_id: str,
-        user_id: str,
-        source_type: str,
-        source_ref: Optional[str],
-        metadata: Optional[Dict[str, Any]] = None,
-    ) -> None:
-        """Write to Postgres ledger and enqueue projections."""
-        if not self._db_session_factory:
-            logger.warning("DB session factory not set. Cannot commit memory to ledger.")
-            return
-
-        tenant_uuid = _coerce_uuid(tenant_id)
-        user_uuid = _coerce_uuid(user_id)
-        committed_events: List[Dict[str, Any]] = []
-
-        async with self._db_session_factory() as session:
-            for item in admitted_signals:
-                signal: MemorySignal = item["signal"]
-                score: float = float(item["score"])
-                merged_metadata = dict(signal.metadata or {})
-                if metadata:
-                    merged_metadata.update(metadata)
-                event_id = uuid.uuid4()
-                payload_hash = self._hash_payload(signal.text)
-                idempotency_key = self._hash_idempotency_key(
-                    tenant_id, user_id, source_type, source_ref, signal
-                )
-                signal_payload = {
-                    "text": signal.text,
-                    "type": signal.signal_type,
-                    "entities": _json_safe(signal.entities),
-                    "keywords": _json_safe(signal.keywords),
-                    "metadata": _json_safe(merged_metadata),
-                }
-
-                try:
-                    event = MemoryEvent(
-                        event_id=event_id,
-                        tenant_id=tenant_uuid,
-                        user_id=user_uuid,
-                        source_type=source_type,
-                        source_ref=source_ref or merged_metadata.get("source_ref"),
-                        payload_hash=payload_hash,
-                        idempotency_key=idempotency_key,
-                        confidence=score,
-                        scope=signal.scope,
-                        sensitivity_class=str(merged_metadata.get("sensitivity_class", "normal")),
-                        consent_state=str(merged_metadata.get("consent_state", "granted")),
-                        event_type="signal_extracted",
-                        payload=signal_payload,
-                    )
-                    session.add(event)
-
-                    if signal.signal_type == "preference":
-                        fact = ProfileFact(
-                            event_id=event_id,
-                            tenant_id=tenant_uuid,
-                            user_id=user_uuid,
-                            category="preference",
-                            attribute=str(merged_metadata.get("attribute", "user_preference")),
-                            value={
-                                "text": signal.text,
-                                "keywords": signal.keywords,
-                                "entities": signal.entities,
-                            },
-                            confidence=score,
-                            source_type=source_type,
-                            source_ref=source_ref or merged_metadata.get("source_ref"),
-                        )
-                        session.add(fact)
-                        derived_record = {
-                            "kind": "profile_fact",
-                            "profile_fact_id": str(fact.fact_id),
-                        }
-                    else:
-                        assertion = MemoryAssertion(
-                            event_id=event_id,
-                            tenant_id=tenant_uuid,
-                            user_id=user_uuid,
-                            content=signal.text,
-                            confidence=score,
-                            scope=signal.scope,
-                            sensitivity_class=str(
-                                merged_metadata.get("sensitivity_class", "normal")
-                            ),
-                            consent_state=str(merged_metadata.get("consent_state", "granted")),
-                            valid_from=_coerce_datetime(merged_metadata.get("valid_from")),
-                            valid_to=_coerce_datetime(merged_metadata.get("valid_to")),
-                            supersedes=(
-                                _coerce_uuid(merged_metadata["supersedes"])
-                                if merged_metadata.get("supersedes")
-                                else None
-                            ),
-                        )
-                        session.add(assertion)
-                        derived_record = {
-                            "kind": "memory_assertion",
-                            "assertion_id": str(assertion.assertion_id),
-                        }
-
-                    if merged_metadata.get("reinforces"):
-                        session.add(
-                            ReinforcementEvent(
-                                event_id=event_id,
-                                target_assertion_id=_coerce_uuid(
-                                    merged_metadata["reinforces"]
-                                ),
-                                weight=float(merged_metadata.get("reinforcement_weight", 0.1)),
-                            )
-                        )
-
-                    if merged_metadata.get("contradicts"):
-                        target_id = _coerce_uuid(merged_metadata["contradicts"])
-                        session.add(
-                            ContradictionEvent(
-                                event_id=event_id,
-                                source_assertion_id=target_id,
-                                target_assertion_id=target_id,
-                                resolution_status="open",
-                            )
-                        )
-
-                    summary = merged_metadata.get("episode_summary") or signal.text[:160]
-                    session.add(
-                        MemoryEpisode(
-                            event_id=event_id,
-                            tenant_id=tenant_uuid,
-                            user_id=user_uuid,
-                            session_id=merged_metadata.get("session_id"),
-                            summary=summary,
-                            snapshot_data={
-                                "event_id": str(event_id),
-                                "signal_type": signal.signal_type,
-                                "confidence": score,
-                                "text": signal.text,
-                                "metadata": _json_safe(merged_metadata),
-                            },
-                        )
-                    )
-
-                    stores = ["redis", "milvus", "elasticsearch", "duckdb"]
-                    if self.flags.is_enabled(
-                        "graph_relationships_enabled", tenant_id, user_id
-                    ):
-                        stores.append("leangraph")
-
-                    for store in stores:
-                        session.add(
-                            ProjectionStatus(
-                                event_id=event_id,
-                                target_store=store,
-                                status="pending",
-                            )
-                        )
-
-                    await session.commit()
-                    _METRICS["ledger_writes"] += 1
-                    _METRICS["signals_admitted"] += 1
-                    committed_events.append(
-                        {
-                            "event": {
-                                "event_id": str(event_id),
-                                "tenant_id": str(tenant_uuid),
-                                "user_id": str(user_uuid),
-                                "source_type": source_type,
-                                "source_ref": source_ref or merged_metadata.get("source_ref"),
-                                "payload_hash": payload_hash,
-                                "confidence": score,
-                                "scope": signal.scope,
-                                "sensitivity_class": merged_metadata.get(
-                                    "sensitivity_class", "normal"
-                                ),
-                                "consent_state": merged_metadata.get(
-                                    "consent_state", "granted"
-                                ),
-                                "session_id": merged_metadata.get("session_id"),
-                                "created_at": event.created_at.isoformat()
-                                if getattr(event, "created_at", None)
-                                else None,
-                                "payload": _json_safe(signal_payload),
-                            },
-                            "assertion": derived_record
-                            if signal.signal_type != "preference"
-                            else {
-                                "event_id": str(event_id),
-                                "profile_fact_id": derived_record["profile_fact_id"],
-                                "content": signal.text,
-                                "confidence": score,
-                                "scope": signal.scope,
-                            },
-                        }
-                    )
-                except IntegrityError:
-                    await session.rollback()
-                    _METRICS["ledger_duplicates"] += 1
-                    logger.info(
-                        "Duplicate memory event skipped for tenant=%s user=%s source=%s",
-                        tenant_id,
-                        user_id,
-                        source_type,
-                    )
-                except Exception as exc:
-                    await session.rollback()
-                    logger.exception("Failed to commit memory event: %s", exc)
-
-        if committed_events:
-            self._schedule_background(
-                self._trigger_projections(committed_events, tenant_id, user_id)
+            result = await self._shadow_evaluator.evaluate(
+                text=text,
+                tenant_id=tenant_id,
+                user_id=user_id,
             )
-
-        if committed_events and self.flags.is_enabled(
-            "profile_synthesis_enabled", tenant_id, user_id
-        ):
-            _METRICS["profile_synthesis_requests"] += 1
-            self._schedule_background(
-                self._trigger_profile_synthesis(committed_events, tenant_id, user_id)
+            memory_metrics.increment(
+                "signals_extracted", int(result.get("extracted") or 0)
             )
-
-        if committed_events and self.flags.is_enabled("echocore_enabled", tenant_id, user_id):
-            self._emit_echocore_candidates(committed_events)
-
-    async def _update_projection_status(
-        self,
-        event_id: str,
-        target_store: str,
-        status: str,
-        last_error: Optional[str] = None,
-    ) -> None:
-        if not self._db_session_factory:
-            return
-
-        async with self._db_session_factory() as session:
-            stmt = (
-                select(ProjectionStatus)
-                .where(ProjectionStatus.event_id == _coerce_uuid(event_id))
-                .where(ProjectionStatus.target_store == target_store)
+            memory_metrics.increment(
+                "signals_admitted", int(result.get("admitted") or 0)
             )
-            result = await session.execute(stmt)
-            projection = result.scalar_one_or_none()
-            if projection is None:
-                return
+            memory_metrics.increment("shadow_mode_runs")
+            result["learning_enabled"] = bool(learning_enabled)
+            result["write_authority"] = "disabled_or_shadow"
+            return result
 
-            projection.status = status
-            projection.last_error = last_error
-            await session.commit()
-
-    async def _trigger_projections(
-        self,
-        committed_events: Sequence[Dict[str, Any]],
-        tenant_id: str,
-        user_id: str,
-    ) -> None:
-        """Fan out committed events to the specialized projection workers."""
-        from .projections import get_projection_manager
-        
-        manager = get_projection_manager()
-        for committed in committed_events:
-            event_data = committed["event"]
-            assertion_data = committed.get("assertion")
-            event_id = event_data["event_id"]
-
-            try:
-                # Use the new projection manager for all configured stores
-                await manager.project_event(event_data, assertion_data)
-                _METRICS["projection_dispatches"] += 1
-                
-                # Update status for all stores handled by the manager
-                # In a more advanced version, manager would return per-store success
-                for store_name in ("redis", "milvus", "elasticsearch", "leangraph", "duckdb"):
-                    await self._update_projection_status(
-                        event_id, store_name, "completed"
-                    )
-                    
-            except Exception as exc:
-                _METRICS["projection_failures"] += 1
-                logger.warning(
-                    "Projection orchestration failed for event %s: %s",
-                    event_id,
-                    exc,
-                )
-
-        logger.info(
-            "Triggered asynchronous projections for %s committed memory events.",
-            len(committed_events),
+        result = await self._formation_service.process_interaction(
+            text=text,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            source_type=source_type,
+            source_ref=source_ref,
+            metadata=merged_metadata,
+            request_id=request_id or kwargs.get("request_id"),
+            correlation_id=correlation_id or kwargs.get("correlation_id"),
+            actor_id=actor_id or kwargs.get("actor_id"),
+            session_id=session_id or kwargs.get("session_id"),
+            conversation_id=conversation_id or kwargs.get("conversation_id"),
+            policy_context=policy_context or kwargs.get("policy_context"),
+            **({"private_execution": private_execution} if private_execution is not None else {}),
         )
-
-    async def _trigger_profile_synthesis(
-        self,
-        committed_events: Sequence[Dict[str, Any]],
-        tenant_id: str,
-        user_id: str,
-    ) -> None:
-        """Trigger synthesis of profile summary from durable facts."""
-        logger.info(
-            "Triggered profile synthesis update for tenant=%s user=%s (%s events).",
-            tenant_id,
-            user_id,
-            len(committed_events),
+        memory_metrics.increment("signals_extracted", int(result.get("extracted") or 0))
+        memory_metrics.increment("signals_admitted", int(result.get("admitted") or 0))
+        memory_metrics.increment("ledger_writes", int(result.get("persisted") or 0))
+        memory_metrics.increment(
+            "projection_failures", int(result.get("projection_failures") or 0)
         )
+        result["write_authority"] = "neurovault"
+        return result
 
-    def _emit_echocore_candidates(self, committed_events: Sequence[Dict[str, Any]]) -> None:
-        """Emit candidates for EchoCore offline consolidation."""
-        _METRICS["echocore_candidates"] += len(committed_events)
-        logger.info(
-            "Emitted EchoCore archival candidates for %s events.",
-            len(committed_events),
-        )
-
-    async def inspect_memory_state(
+    async def recall_context(
         self,
-        *,
-        tenant_id: Optional[str] = None,
-        user_id: Optional[str] = None,
-        limit: int = 20,
-    ) -> Dict[str, Any]:
-        """Return a structured memory inspection snapshot for operators and users."""
-        _METRICS["inspector_requests"] += 1
-        self._ensure_db_session_factory()
+        user_id: Any,
+        query: str,
+        top_k: int = 10,
+        tiers: Sequence[str] | None = None,
+        tenant_id: str | None = None,
+        include_embeddings: bool = False,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        memory_metrics.increment("recall_requests")
 
-        snapshot: Dict[str, Any] = {
-            "status": "degraded" if not self._db_session_factory else "success",
-            "tenant_id": tenant_id,
-            "user_id": user_id,
-            "limit": limit,
-            "feature_flags": {
-                "memory_learning_enabled": self.flags.is_enabled(
-                    "memory_learning_enabled", tenant_id, user_id
-                ),
-                "memory_shadow_mode_enabled": self.flags.is_enabled(
-                    "memory_shadow_mode_enabled", tenant_id, user_id
-                ),
-                "memory_inspector_enabled": self.flags.is_enabled(
-                    "memory_inspector_enabled", tenant_id, user_id
-                ),
-                "memory_consent_controls_enabled": self.flags.is_enabled(
-                    "memory_consent_controls_enabled", tenant_id, user_id
-                ),
-                "memory_retention_controls_enabled": self.flags.is_enabled(
-                    "memory_retention_controls_enabled", tenant_id, user_id
-                ),
-                "memory_profile_corrections_enabled": self.flags.is_enabled(
-                    "memory_profile_corrections_enabled", tenant_id, user_id
-                ),
+        resolved_user_id = user_id
+        if isinstance(user_id, dict):
+            resolved_user_id = user_id.get("user_id") or user_id.get("id")
+
+        resolved_tenant = str(tenant_id or "").strip()
+        if not resolved_tenant or resolved_tenant == "default":
+            raise RecallScopeError("explicit non-default tenant_id is required for memory recall")
+        if not str(resolved_user_id or "").strip():
+            raise RecallScopeError("user_id is required for memory recall")
+
+        request = RecallRequest(
+            query=str(query or ""),
+            tenant_id=resolved_tenant,
+            user_id=str(resolved_user_id),
+            top_k=int(top_k or 10),
+            conversation_id=kwargs.get("conversation_id"),
+            session_id=kwargs.get("session_id"),
+            correlation_id=kwargs.get("correlation_id"),
+            request_id=kwargs.get("request_id"),
+            namespaces=tuple(str(tier) for tier in (tiers or ())),
+            metadata={
+                "include_embeddings": bool(include_embeddings),
+                "latency_budget_ms": kwargs.get("latency_budget_ms"),
+                "persona_filter": kwargs.get("persona_filter"),
             },
-            "metrics": get_metrics()["memory_runtime"],
-            "recent_events": [],
-            "recent_assertions": [],
-            "recent_profile_facts": [],
-            "recent_episodes": [],
-            "open_contradictions": [],
-            "consent_scopes": [],
-            "retention_policies": [],
-            "projection_status": [],
+        )
+        result = await self._neuro_recall.recall(request)
+
+        formatted: list[dict[str, Any]] = []
+        for item in result.memories:
+            payload = item.to_dict()
+            formatted.append(
+                {
+                    "id": item.id,
+                    "content": item.content,
+                    "metadata": payload.get("metadata", {}),
+                    "timestamp": item.timestamp.timestamp(),
+                    "expires_at": payload.get("expires_at"),
+                    "updated_at": payload.get("updated_at"),
+                    "similarity_score": item.relevance,
+                    "memory_type": item.memory_type.value,
+                    "result": item.content,
+                }
+            )
+
+        memory_metrics.increment("recall_hits", len(formatted))
+        source_health = [dict(item) for item in result.source_health]
+        return {
+            "results": formatted,
+            "status": "degraded" if result.degraded else "success",
+            "count": len(formatted),
+            "source": "neuro_recall",
+            "degraded": result.degraded,
+            "degradation_reason": result.degradation_reason,
+            "provenance": list(result.provenance),
+            "latency_ms": result.latency_ms,
+            "retrieval_health": {
+                "available": True,
+                "authority": "neuro_recall",
+                "storage": "postgres_pgvector_fts",
+                "status": "degraded" if result.degraded else "healthy",
+                "latency_ms": result.latency_ms,
+                "result_count": len(formatted),
+                "retriever_count": len(source_health),
+                "failed_retriever_count": sum(
+                    item["status"] == "failed" for item in source_health
+                ),
+                "timed_out_retriever_count": sum(
+                    item["status"] == "timeout" for item in source_health
+                ),
+                "source_health": source_health,
+                "retrieval_strategy": result.retrieval_strategy,
+                "provenance": list(result.provenance),
+                "hnsw_reported": False,
+                "vector_drift_reported": False,
+            },
         }
 
-        if not self._db_session_factory:
-            return snapshot
+    async def inspect_memory_state(self, **kwargs: Any) -> dict[str, Any]:
+        return await self._control_service.inspect_memory_state(**kwargs)
 
-        limit = max(1, min(int(limit), 100))
+    @staticmethod
+    def _validate_explicit_scope(tenant_id: str | None, user_id: str | None) -> tuple[str, str]:
+        resolved_tenant = str(tenant_id or "").strip()
+        resolved_user = str(user_id or "").strip()
+        if not resolved_tenant or resolved_tenant == "default":
+            raise RecallScopeError("explicit non-default tenant_id is required for memory operation")
+        if not resolved_user:
+            raise RecallScopeError("user_id is required for memory operation")
+        return resolved_tenant, resolved_user
 
-        tenant_uuid = _coerce_uuid(tenant_id) if tenant_id else None
-        user_uuid = _coerce_uuid(user_id) if user_id else None
+    def _vault_for_tenant(self, tenant_id: str) -> Any:
+        factory = getattr(self._formation_service, "_vault_factory", None)
+        if not callable(factory):
+            raise RuntimeError("canonical NeuroVault factory unavailable")
+        return factory(tenant_id)
 
-        async with self._db_session_factory() as session:
-            event_filters: List[Any] = []
-            assertion_filters: List[Any] = []
-            fact_filters: List[Any] = []
-            episode_filters: List[Any] = []
-            consent_filters: List[Any] = []
-            retention_filters: List[Any] = []
-            if tenant_uuid is not None:
-                event_filters.append(MemoryEvent.tenant_id == tenant_uuid)
-                assertion_filters.append(MemoryAssertion.tenant_id == tenant_uuid)
-                fact_filters.append(ProfileFact.tenant_id == tenant_uuid)
-                episode_filters.append(MemoryEpisode.tenant_id == tenant_uuid)
-                consent_filters.append(ConsentScope.tenant_id == tenant_uuid)
-                retention_filters.append(RetentionPolicy.tenant_id == tenant_uuid)
-            if user_uuid is not None:
-                event_filters.append(MemoryEvent.user_id == user_uuid)
-                assertion_filters.append(MemoryAssertion.user_id == user_uuid)
-                fact_filters.append(ProfileFact.user_id == user_uuid)
-                episode_filters.append(MemoryEpisode.user_id == user_uuid)
-                consent_filters.append(ConsentScope.user_id == user_uuid)
-
-            base_event_query = select(MemoryEvent)
-            if event_filters:
-                base_event_query = base_event_query.where(*event_filters)
-
-            event_result = await session.execute(
-                base_event_query.order_by(MemoryEvent.created_at.desc()).limit(limit)
-            )
-            events = event_result.scalars().all()
-
-            assertion_query = select(MemoryAssertion)
-            if assertion_filters:
-                assertion_query = assertion_query.where(*assertion_filters)
-            assertion_result = await session.execute(
-                assertion_query.order_by(MemoryAssertion.created_at.desc()).limit(limit)
-            )
-            assertions = assertion_result.scalars().all()
-
-            fact_query = select(ProfileFact)
-            if fact_filters:
-                fact_query = fact_query.where(*fact_filters)
-            fact_result = await session.execute(
-                fact_query.order_by(ProfileFact.created_at.desc()).limit(limit)
-            )
-            facts = fact_result.scalars().all()
-
-            episode_query = select(MemoryEpisode)
-            if episode_filters:
-                episode_query = episode_query.where(*episode_filters)
-            episode_result = await session.execute(
-                episode_query.order_by(MemoryEpisode.created_at.desc()).limit(limit)
-            )
-            episodes = episode_result.scalars().all()
-
-            contradiction_query = select(ContradictionEvent)
-            if event_filters:
-                contradiction_query = contradiction_query.join(
-                    MemoryEvent,
-                    MemoryEvent.event_id == ContradictionEvent.event_id,
-                )
-                if tenant_uuid is not None:
-                    contradiction_query = contradiction_query.where(
-                        MemoryEvent.tenant_id == tenant_uuid
-                    )
-                if user_uuid is not None:
-                    contradiction_query = contradiction_query.where(
-                        MemoryEvent.user_id == user_uuid
-                    )
-            contradiction_result = await session.execute(
-                contradiction_query.order_by(ContradictionEvent.created_at.desc()).limit(limit)
-            )
-            contradictions = contradiction_result.scalars().all()
-
-            consent_query = select(ConsentScope)
-            if consent_filters:
-                consent_query = consent_query.where(*consent_filters)
-            consent_result = await session.execute(
-                consent_query.order_by(ConsentScope.granted_at.desc()).limit(limit)
-            )
-            consents = consent_result.scalars().all()
-
-            retention_query = select(RetentionPolicy)
-            if tenant_uuid is not None:
-                retention_query = retention_query.where(
-                    (RetentionPolicy.tenant_id == tenant_uuid)
-                    | (RetentionPolicy.tenant_id.is_(None))
-                )
-            elif retention_filters:
-                retention_query = retention_query.where(*retention_filters)
-            retention_result = await session.execute(
-                retention_query.order_by(RetentionPolicy.updated_at.desc()).limit(limit)
-            )
-            retentions = retention_result.scalars().all()
-
-            projection_query = select(ProjectionStatus)
-            if event_filters:
-                projection_query = projection_query.join(
-                    MemoryEvent,
-                    MemoryEvent.event_id == ProjectionStatus.event_id,
-                )
-                if tenant_uuid is not None:
-                    projection_query = projection_query.where(
-                        MemoryEvent.tenant_id == tenant_uuid
-                    )
-                if user_uuid is not None:
-                    projection_query = projection_query.where(
-                        MemoryEvent.user_id == user_uuid
-                    )
-            projection_result = await session.execute(
-                projection_query.order_by(ProjectionStatus.updated_at.desc()).limit(limit)
-            )
-            projections = projection_result.scalars().all()
-
-            def _serialize_datetime(value: Any) -> Optional[str]:
-                if value is None:
-                    return None
-                if isinstance(value, datetime):
-                    return value.isoformat()
-                return str(value)
-
-            def _serialize_event(row: MemoryEvent) -> Dict[str, Any]:
-                return {
-                    "event_id": str(row.event_id),
-                    "tenant_id": str(row.tenant_id),
-                    "user_id": str(row.user_id),
-                    "source_type": row.source_type,
-                    "source_ref": row.source_ref,
-                    "payload_hash": row.payload_hash,
-                    "confidence": row.confidence,
-                    "scope": row.scope,
-                    "sensitivity_class": row.sensitivity_class,
-                    "consent_state": row.consent_state,
-                    "valid_from": _serialize_datetime(row.valid_from),
-                    "valid_to": _serialize_datetime(row.valid_to),
-                    "supersedes": str(row.supersedes) if row.supersedes else None,
-                    "event_type": row.event_type,
-                    "created_at": _serialize_datetime(row.created_at),
-                    "updated_at": _serialize_datetime(row.updated_at),
-                    "payload": _json_safe(row.payload),
-                }
-
-            snapshot["recent_events"] = [_serialize_event(row) for row in events]
-            snapshot["recent_assertions"] = [
-                {
-                    "assertion_id": str(row.assertion_id),
-                    "event_id": str(row.event_id),
-                    "tenant_id": str(row.tenant_id),
-                    "user_id": str(row.user_id),
-                    "content": row.content,
-                    "confidence": row.confidence,
-                    "scope": row.scope,
-                    "sensitivity_class": row.sensitivity_class,
-                    "consent_state": row.consent_state,
-                    "valid_from": _serialize_datetime(row.valid_from),
-                    "valid_to": _serialize_datetime(row.valid_to),
-                    "supersedes": str(row.supersedes) if row.supersedes else None,
-                    "created_at": _serialize_datetime(row.created_at),
-                    "updated_at": _serialize_datetime(row.updated_at),
-                }
-                for row in assertions
-            ]
-            snapshot["recent_profile_facts"] = [
-                {
-                    "fact_id": str(row.fact_id),
-                    "event_id": str(row.event_id),
-                    "tenant_id": str(row.tenant_id),
-                    "user_id": str(row.user_id),
-                    "category": row.category,
-                    "attribute": row.attribute,
-                    "value": _json_safe(row.value),
-                    "confidence": row.confidence,
-                    "source_type": row.source_type,
-                    "source_ref": row.source_ref,
-                    "valid_from": _serialize_datetime(row.valid_from),
-                    "valid_to": _serialize_datetime(row.valid_to),
-                    "supersedes": str(row.supersedes) if row.supersedes else None,
-                    "created_at": _serialize_datetime(row.created_at),
-                    "updated_at": _serialize_datetime(row.updated_at),
-                }
-                for row in facts
-            ]
-            snapshot["recent_episodes"] = [
-                {
-                    "episode_id": str(row.episode_id),
-                    "event_id": str(row.event_id),
-                    "tenant_id": str(row.tenant_id),
-                    "user_id": str(row.user_id),
-                    "session_id": row.session_id,
-                    "summary": row.summary,
-                    "snapshot_data": _json_safe(row.snapshot_data),
-                    "created_at": _serialize_datetime(row.created_at),
-                }
-                for row in episodes
-            ]
-            snapshot["open_contradictions"] = [
-                {
-                    "contradiction_id": str(row.contradiction_id),
-                    "event_id": str(row.event_id),
-                    "source_assertion_id": str(row.source_assertion_id),
-                    "target_assertion_id": str(row.target_assertion_id),
-                    "resolution_status": row.resolution_status,
-                    "created_at": _serialize_datetime(row.created_at),
-                    "resolved_at": _serialize_datetime(row.resolved_at),
-                }
-                for row in contradictions
-            ]
-            snapshot["consent_scopes"] = [
-                {
-                    "scope_id": str(row.scope_id),
-                    "tenant_id": str(row.tenant_id),
-                    "user_id": str(row.user_id),
-                    "scope_name": row.scope_name,
-                    "is_granted": row.is_granted,
-                    "granted_at": _serialize_datetime(row.granted_at),
-                    "revoked_at": _serialize_datetime(row.revoked_at),
-                }
-                for row in consents
-            ]
-            snapshot["retention_policies"] = [
-                {
-                    "policy_id": str(row.policy_id),
-                    "tenant_id": str(row.tenant_id) if row.tenant_id else None,
-                    "memory_class": row.memory_class,
-                    "ttl_days": row.ttl_days,
-                    "created_at": _serialize_datetime(row.created_at),
-                    "updated_at": _serialize_datetime(row.updated_at),
-                }
-                for row in retentions
-            ]
-            snapshot["projection_status"] = [
-                {
-                    "projection_id": str(row.projection_id),
-                    "event_id": str(row.event_id),
-                    "target_store": row.target_store,
-                    "status": row.status,
-                    "retry_count": row.retry_count,
-                    "last_error": row.last_error,
-                    "created_at": _serialize_datetime(row.created_at),
-                    "updated_at": _serialize_datetime(row.updated_at),
-                }
-                for row in projections
-            ]
-
-            counts = {}
-            for name, model, filters in (
-                ("events", MemoryEvent, event_filters),
-                ("assertions", MemoryAssertion, assertion_filters),
-                ("profile_facts", ProfileFact, fact_filters),
-                ("episodes", MemoryEpisode, episode_filters),
-                ("contradictions", ContradictionEvent, []),
-                ("consent_scopes", ConsentScope, consent_filters),
-                ("retention_policies", RetentionPolicy, retention_filters),
-            ):
-                count_stmt = select(func.count()).select_from(model)
-                if model is ContradictionEvent:
-                    count_stmt = count_stmt.join(
-                        MemoryEvent,
-                        MemoryEvent.event_id == ContradictionEvent.event_id,
-                    )
-                    if tenant_uuid is not None:
-                        count_stmt = count_stmt.where(MemoryEvent.tenant_id == tenant_uuid)
-                    if user_uuid is not None:
-                        count_stmt = count_stmt.where(MemoryEvent.user_id == user_uuid)
-                else:
-                    if filters:
-                        count_stmt = count_stmt.where(*filters)
-                result = await session.execute(count_stmt)
-                counts[name] = int(result.scalar_one() or 0)
-
-            snapshot["counts"] = counts
-
-        return snapshot
-
-    async def list_consent_scopes(
-        self,
-        *,
-        tenant_id: str,
-        user_id: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        """Return consent scope rows for a tenant/user pair."""
-        self._ensure_db_session_factory()
-        if not self._db_session_factory:
-            return {"status": "degraded", "items": []}
-
-        tenant_uuid = _coerce_uuid(tenant_id)
-        user_uuid = _coerce_uuid(user_id) if user_id else None
-
-        async with self._db_session_factory() as session:
-            query = select(ConsentScope).where(ConsentScope.tenant_id == tenant_uuid)
-            if user_uuid is not None:
-                query = query.where(ConsentScope.user_id == user_uuid)
-            result = await session.execute(query.order_by(ConsentScope.granted_at.desc()))
-            items = result.scalars().all()
-            return {
-                "status": "success",
-                "items": [
-                    {
-                        "scope_id": str(row.scope_id),
-                        "tenant_id": str(row.tenant_id),
-                        "user_id": str(row.user_id),
-                        "scope_name": row.scope_name,
-                        "is_granted": row.is_granted,
-                        "granted_at": row.granted_at.isoformat()
-                        if row.granted_at
-                        else None,
-                        "revoked_at": row.revoked_at.isoformat()
-                        if row.revoked_at
-                        else None,
-                    }
-                    for row in items
-                ],
-            }
-
-    async def set_consent_scope(
+    async def _invalidate_stm_scope(
         self,
         *,
         tenant_id: str,
         user_id: str,
-        scope_name: str,
-        granted: bool,
-    ) -> Dict[str, Any]:
-        """Create or update a consent scope entry."""
-        _METRICS["consent_updates"] += 1
-        self._ensure_db_session_factory()
-        if not self._db_session_factory:
-            return {"status": "degraded", "granted": granted}
+        session_id: str | None = None,
+    ) -> None:
+        if self._stm is None:
+            return
+        clear_fn = getattr(self._stm, "clear_session", None)
+        if callable(clear_fn) and session_id:
+            try:
+                await clear_fn(tenant_id=tenant_id, user_id=user_id, session_id=session_id)
+            except Exception:
+                logger.debug("stm_session_invalidation_skipped", exc_info=True)
 
-        tenant_uuid = _coerce_uuid(tenant_id)
-        user_uuid = _coerce_uuid(user_id)
-        now = datetime.utcnow()
+    _EXPLICIT_PROHIBITED_PII_TYPES = frozenset({
+        "ssn",
+        "credit_card",
+        "phone",
+        "email",
+        "address",
+        "ip_address",
+    })
+    _EXPLICIT_SECRET_PATTERNS = (
+        r"\b(?:password|passphrase|secret\s+key|api\s*key|access\s+token|private\s+key|"
+        r"recovery\s+code|seed\s+phrase|social\s+security\s+number|pin\s+code)\b",
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+        r"\b(?:sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b",
+    )
 
-        async with self._db_session_factory() as session:
-            query = select(ConsentScope).where(
-                ConsentScope.tenant_id == tenant_uuid,
-                ConsentScope.user_id == user_uuid,
-                ConsentScope.scope_name == scope_name,
+    def _enforce_explicit_memory_privacy(self, text: str) -> str:
+        """Enforce canonical privacy/secret rules on explicit memory writes.
+
+        Returns the sensitivity classification ('confidential' or 'normal'), or
+        raises PermissionError when prohibited credentials or high-risk PII are
+        present.
+        """
+        import re as _re
+
+        classifier = getattr(self._formation_evaluator, "_privacy_classifier", None)
+        pii_types: set[str] = set()
+        if classifier is not None and callable(getattr(classifier, "extract_safe_metadata", None)):
+            meta = classifier.extract_safe_metadata(text) or {}
+            pii_types = {
+                str(item).casefold()
+                for item in list(meta.get("pii_types") or [])
+                if str(item).strip()
+            }
+        prohibited = sorted(pii_types & self._EXPLICIT_PROHIBITED_PII_TYPES)
+        if prohibited:
+            raise PermissionError(
+                f"explicit_memory_privacy_prohibited:{','.join(prohibited)}"
             )
-            result = await session.execute(query)
-            row = result.scalar_one_or_none()
-            if row is None:
-                row = ConsentScope(
-                    tenant_id=tenant_uuid,
-                    user_id=user_uuid,
-                    scope_name=scope_name,
-                    is_granted=granted,
-                    granted_at=now,
-                    revoked_at=None if granted else now,
-                )
-                session.add(row)
-            else:
-                row.is_granted = granted
-                row.revoked_at = None if granted else now
-                if granted and row.granted_at is None:
-                    row.granted_at = now
-            await session.commit()
-            return {
-                "status": "success",
-                "scope_id": str(row.scope_id),
-                "tenant_id": str(row.tenant_id),
-                "user_id": str(row.user_id),
-                "scope_name": row.scope_name,
-                "is_granted": row.is_granted,
-                "granted_at": row.granted_at.isoformat() if row.granted_at else None,
-                "revoked_at": row.revoked_at.isoformat() if row.revoked_at else None,
-            }
+        for pattern in self._EXPLICIT_SECRET_PATTERNS:
+            if _re.search(pattern, text, _re.IGNORECASE):
+                raise PermissionError("explicit_memory_privacy_prohibited:secret_or_credential")
+        return "confidential" if "name" in pii_types else "normal"
 
-    async def list_retention_policies(
+    async def commit_explicit_memory(
         self,
         *,
-        tenant_id: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        """Return retention policy rows for a tenant or global scope."""
-        self._ensure_db_session_factory()
-        if not self._db_session_factory:
-            return {"status": "degraded", "items": []}
+        tenant_id: str,
+        user_id: str,
+        text: str,
+        tags: Sequence[str] | None = None,
+        importance: int = 5,
+        decay: str = "short",
+        source_type: str = "chat_user",
+        source_ref: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        request_id: str | None = None,
+        correlation_id: str | None = None,
+        actor_id: str | None = None,
+        session_id: str | None = None,
+        conversation_id: str | None = None,
+        policy_context: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Governed explicit memory commit routed through NeuroVault."""
+        import uuid as _uuid
+        from ai_karen_engine.core.memory.protocols import VaultContext
+        from ai_karen_engine.core.memory.types import (
+            MemoryEntry,
+            MemoryMetadata,
+            MemoryNamespace,
+            MemoryType,
+        )
 
-        tenant_uuid = _coerce_uuid(tenant_id) if tenant_id else None
-        async with self._db_session_factory() as session:
-            query = select(RetentionPolicy)
-            if tenant_uuid is not None:
-                query = query.where(
-                    (RetentionPolicy.tenant_id == tenant_uuid)
-                    | (RetentionPolicy.tenant_id.is_(None))
-                )
-            result = await session.execute(query.order_by(RetentionPolicy.updated_at.desc()))
-            items = result.scalars().all()
+        resolved_tenant, resolved_user = self._validate_explicit_scope(tenant_id, user_id)
+        cleaned = str(text or "").strip()
+        if not cleaned:
+            raise ValueError("memory text must not be empty")
+
+        shadow_mode = self.flags.is_enabled(
+            "memory_shadow_mode_enabled", resolved_tenant, resolved_user
+        )
+        learning_enabled = self.flags.is_enabled(
+            "memory_learning_enabled", resolved_tenant, resolved_user
+        )
+        if shadow_mode or not learning_enabled:
             return {
-                "status": "success",
-                "items": [
-                    {
-                        "policy_id": str(row.policy_id),
-                        "tenant_id": str(row.tenant_id) if row.tenant_id else None,
-                        "memory_class": row.memory_class,
-                        "ttl_days": row.ttl_days,
-                        "created_at": row.created_at.isoformat()
-                        if row.created_at
-                        else None,
-                        "updated_at": row.updated_at.isoformat()
-                        if row.updated_at
-                        else None,
-                    }
-                    for row in items
-                ],
+                "id": "",
+                "success": False,
+                "persisted": False,
+                "shadowed": True,
+                "message": "Memory learning is in shadow mode; no durable write was performed",
+                "write_authority": "disabled_or_shadow",
             }
 
-    async def set_retention_policy(
-        self,
-        *,
-        memory_class: str,
-        ttl_days: Optional[int],
-        tenant_id: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        """Create or update a retention policy entry."""
-        _METRICS["retention_updates"] += 1
-        self._ensure_db_session_factory()
-        if not self._db_session_factory:
-            return {"status": "degraded", "ttl_days": ttl_days}
+        sensitivity = self._enforce_explicit_memory_privacy(cleaned)
 
-        tenant_uuid = _coerce_uuid(tenant_id) if tenant_id else None
+        req_id = str(request_id or _uuid.uuid4())
+        corr_id = str(correlation_id or req_id)
+        effective_policy = dict(policy_context or {})
 
-        async with self._db_session_factory() as session:
-            query = select(RetentionPolicy).where(
-                RetentionPolicy.memory_class == memory_class,
-                RetentionPolicy.tenant_id.is_(None)
-                if tenant_uuid is None
-                else RetentionPolicy.tenant_id == tenant_uuid,
-            )
-            result = await session.execute(query)
-            row = result.scalar_one_or_none()
-            if row is None:
-                row = RetentionPolicy(
-                    tenant_id=tenant_uuid,
-                    memory_class=memory_class,
-                    ttl_days=ttl_days,
-                )
-                session.add(row)
-            else:
-                row.ttl_days = ttl_days
-            await session.commit()
-            return {
-                "status": "success",
-                "policy_id": str(row.policy_id),
-                "tenant_id": str(row.tenant_id) if row.tenant_id else None,
-                "memory_class": row.memory_class,
-                "ttl_days": row.ttl_days,
-                "updated_at": row.updated_at.isoformat() if row.updated_at else None,
-            }
+        custom_meta = dict(metadata or {})
+        custom_meta.setdefault("source_type", source_type)
+        custom_meta.setdefault("source_ref", source_ref or conversation_id or session_id or req_id)
+        custom_meta["decay_tier"] = str(decay or "short")
+        custom_meta.setdefault("consent_scope", "memory.write")
+        custom_meta.setdefault("scope", "user")
+        custom_meta.setdefault("sensitivity_class", sensitivity)
 
-    def set_shadow_mode(
-        self,
-        *,
-        enabled: bool,
-        tenant_id: Optional[str] = None,
-        user_id: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        """Set the active memory shadow-mode gate."""
-        if tenant_id:
-            self.flags.set_tenant_override(tenant_id, "memory_shadow_mode_enabled", enabled)
-        elif user_id:
-            self.flags.set_user_override(user_id, "memory_shadow_mode_enabled", enabled)
-        else:
-            self.flags.set_global("memory_shadow_mode_enabled", enabled)
-
-        return {
-            "status": "success",
-            "enabled": enabled,
-            "tenant_id": tenant_id,
-            "user_id": user_id,
-            "effective": self.flags.is_enabled(
-                "memory_shadow_mode_enabled", tenant_id, user_id
+        entry = MemoryEntry(
+            id=str(_uuid.uuid4()),
+            content=cleaned,
+            memory_type=MemoryType.SEMANTIC,
+            namespace=MemoryNamespace.LONG_TERM,
+            importance=float(importance),
+            confidence=0.95,
+            metadata=MemoryMetadata(
+                user_id=resolved_user,
+                tenant_id=resolved_tenant,
+                session_id=session_id,
+                conversation_id=conversation_id,
+                source=source_type,
+                tags=list(tags or []),
+                custom=custom_meta,
             ),
+        )
+        vault_ctx = VaultContext(
+            tenant_id=resolved_tenant,
+            user_id=resolved_user,
+            request_id=req_id,
+            correlation_id=corr_id,
+            actor_id=str(actor_id or resolved_user),
+            session_id=session_id,
+            conversation_id=conversation_id,
+            policy_context=effective_policy,
+        )
+        vault = self._vault_for_tenant(resolved_tenant)
+        receipt = await vault.persist(entry, context=vault_ctx)
+        memory_metrics.increment("ledger_writes", 1 if receipt.persisted else 0)
+        return {
+            "id": receipt.memory_id,
+            "event_id": receipt.metadata.get("event_id"),
+            "success": bool(receipt.persisted),
+            "persisted": bool(receipt.persisted),
+            "deduplicated": bool(receipt.metadata.get("deduplicated", False)),
+            "version": receipt.version,
+            "message": (
+                "Memory already persisted (deduplicated)"
+                if receipt.metadata.get("deduplicated")
+                else "Memory committed successfully"
+            ),
+            "write_authority": "neurovault",
         }
+
+    async def update_memory(
+        self,
+        memory_id: str,
+        *,
+        tenant_id: str,
+        user_id: str,
+        text: str | None = None,
+        tags: Sequence[str] | None = None,
+        importance: int | None = None,
+        decay: str | None = None,
+        correlation_id: str | None = None,
+        request_id: str | None = None,
+        actor_id: str | None = None,
+        session_id: str | None = None,
+        policy_context: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Governed atomic memory update: tombstone and replace in one transaction."""
+        import uuid as _uuid
+        from ai_karen_engine.core.memory.protocols import VaultContext
+        from ai_karen_engine.core.memory.types import (
+            MemoryEntry,
+            MemoryMetadata,
+            MemoryNamespace,
+            MemoryType,
+        )
+
+        resolved_tenant, resolved_user = self._validate_explicit_scope(tenant_id, user_id)
+        shadow_mode = self.flags.is_enabled(
+            "memory_shadow_mode_enabled", resolved_tenant, resolved_user
+        )
+        learning_enabled = self.flags.is_enabled(
+            "memory_learning_enabled", resolved_tenant, resolved_user
+        )
+        if shadow_mode or not learning_enabled:
+            return {
+                "success": False,
+                "found": False,
+                "persisted": False,
+                "shadowed": True,
+                "memory_id": memory_id,
+                "message": "Memory learning is in shadow mode; no durable write was performed",
+                "write_authority": "disabled_or_shadow",
+            }
+
+        if text is not None:
+            cleaned_override = str(text).strip()
+            if not cleaned_override:
+                raise ValueError("Updated memory content must not be empty")
+            self._enforce_explicit_memory_privacy(cleaned_override)
+
+        req_id = str(request_id or _uuid.uuid4())
+        corr_id = str(correlation_id or req_id)
+        effective_policy = dict(policy_context or {})
+
+        vault_ctx = VaultContext(
+            tenant_id=resolved_tenant,
+            user_id=resolved_user,
+            request_id=req_id,
+            correlation_id=corr_id,
+            actor_id=str(actor_id or resolved_user),
+            session_id=session_id,
+            policy_context=effective_policy,
+        )
+        vault = self._vault_for_tenant(resolved_tenant)
+
+        def _build_replacement(prior_content: str | None) -> MemoryEntry:
+            new_content = (
+                str(text).strip()
+                if text is not None
+                else str(prior_content or "").strip()
+            )
+            if not new_content:
+                raise ValueError("Updated memory content is required")
+            sensitivity = self._enforce_explicit_memory_privacy(new_content)
+            custom_meta: dict[str, Any] = {
+                "source_type": "chat_user",
+                "api_operation": "memory_update",
+                "source_ref": memory_id,
+                "consent_scope": "memory.write",
+                "scope": "user",
+                "supersedes": memory_id,
+                "sensitivity_class": sensitivity,
+            }
+            if decay is not None:
+                custom_meta["decay_tier"] = str(decay)
+            return MemoryEntry(
+                id=str(_uuid.uuid4()),
+                parent_id=memory_id,
+                content=new_content,
+                memory_type=MemoryType.SEMANTIC,
+                namespace=MemoryNamespace.LONG_TERM,
+                importance=float(importance if importance is not None else 5),
+                confidence=0.95,
+                metadata=MemoryMetadata(
+                    user_id=resolved_user,
+                    tenant_id=resolved_tenant,
+                    session_id=session_id,
+                    source="chat_user",
+                    tags=list(tags or []),
+                    custom=custom_meta,
+                ),
+            )
+
+        receipt = await vault.replace(
+            memory_id,
+            _build_replacement,
+            reason="superseded_by_user_update",
+            context=vault_ctx,
+        )
+        if not receipt.persisted:
+            return {
+                "success": False,
+                "found": False,
+                "memory_id": memory_id,
+                "message": "Memory not found in authorized scope",
+            }
+        await self._invalidate_stm_scope(
+            tenant_id=resolved_tenant, user_id=resolved_user, session_id=session_id,
+        )
+        return {
+            "success": True,
+            "found": True,
+            "memory_id": receipt.memory_id,
+            "superseded_memory_id": memory_id,
+            "event_id": receipt.metadata.get("event_id"),
+            "message": f"Memory {memory_id} updated successfully",
+            "write_authority": "neurovault",
+        }
+
+    async def delete_memory(
+        self,
+        memory_id: str,
+        *,
+        tenant_id: str,
+        user_id: str,
+        hard_delete: bool = False,
+        reason: str = "user_requested_delete",
+        correlation_id: str | None = None,
+        request_id: str | None = None,
+        actor_id: str | None = None,
+        session_id: str | None = None,
+        policy_context: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Governed memory tombstone (soft delete) or hard delete via NeuroVault."""
+        import uuid as _uuid
+        from ai_karen_engine.core.memory.protocols import VaultContext
+
+        resolved_tenant, resolved_user = self._validate_explicit_scope(tenant_id, user_id)
+        req_id = str(request_id or _uuid.uuid4())
+        corr_id = str(correlation_id or req_id)
+        effective_policy = dict(policy_context or {})
+
+        vault_ctx = VaultContext(
+            tenant_id=resolved_tenant,
+            user_id=resolved_user,
+            request_id=req_id,
+            correlation_id=corr_id,
+            actor_id=str(actor_id or resolved_user),
+            session_id=session_id,
+            policy_context=effective_policy,
+        )
+        vault = self._vault_for_tenant(resolved_tenant)
+        if hard_delete:
+            receipt = await vault.delete(memory_id, reason=reason, context=vault_ctx)
+        else:
+            receipt = await vault.tombstone(memory_id, reason=reason, context=vault_ctx)
+
+        if receipt.persisted:
+            await self._invalidate_stm_scope(
+                tenant_id=resolved_tenant, user_id=resolved_user, session_id=session_id,
+            )
+        return {
+            "success": bool(receipt.persisted),
+            "found": bool(receipt.persisted),
+            "tombstoned": bool(receipt.tombstoned),
+            "hard_deleted": bool(hard_delete and receipt.persisted),
+            "memory_id": memory_id,
+            "event_id": receipt.metadata.get("event_id"),
+            "write_authority": "neurovault",
+        }
+
+    async def list_consent_scopes(self, **kwargs: Any) -> dict[str, Any]:
+        return await self._control_service.list_consent_scopes(**kwargs)
+
+    async def set_consent_scope(self, **kwargs: Any) -> dict[str, Any]:
+        return await self._control_service.set_consent_scope(**kwargs)
+
+    async def list_retention_policies(self, **kwargs: Any) -> dict[str, Any]:
+        return await self._control_service.list_retention_policies(**kwargs)
+
+    async def set_retention_policy(self, **kwargs: Any) -> dict[str, Any]:
+        return await self._control_service.set_retention_policy(**kwargs)
 
     async def close(self) -> None:
-        """Cancel any pending background tasks."""
-        if not self._background_tasks:
-            return
-
-        tasks = list(self._background_tasks)
-        for task in tasks:
-            task.cancel()
-
-        with suppress(Exception):
-            await asyncio.gather(*tasks, return_exceptions=True)
-
-        self._background_tasks.clear()
+        """Canonical manager currently owns no base-level background tasks."""
+        return None
 
 
 memory_manager = MemoryRuntimeManager()
@@ -1173,34 +862,16 @@ def get_memory_manager() -> MemoryRuntimeManager:
     return memory_manager
 
 
+def get_memory_control_service() -> MemoryControlService:
+    return memory_manager.control_service
+
+
 def init_memory() -> MemoryRuntimeManager:
-    """Compatibility initializer used by startup code."""
-    logger.info("Initializing memory runtime manager")
-    repo_src = Path(__file__).resolve().parents[3] / "ai_karen_engine"
-    for py_file in repo_src.rglob("*.py"):
-        if "core/neuro_vault" in str(py_file):
-            continue
-        try:
-            text = py_file.read_text(encoding="utf-8")
-        except Exception:
-            continue
-        if "core.neuro_vault" in text or "from ai_karen_engine.core.neuro_vault" in text:
-            logger.warning(
-                "memory.neuro_vault_runtime_import_detected",
-                extra={
-                    "module": str(py_file.relative_to(repo_src)),
-                    "import_path": "ai_karen_engine.core.neuro_vault",
-                    "severity": "warning",
-                    "replacement": "ai_karen_engine.core.memory",
-                    "correlation_id": "startup-memory-audit",
-                },
-            )
-    memory_manager._ensure_db_session_factory()
+    logger.info("Initializing canonical memory runtime manager")
     return memory_manager
 
 
 async def close() -> None:
-    """Compatibility shutdown hook used by startup cleanup."""
     await memory_manager.close()
 
 
@@ -1209,215 +880,39 @@ async def recall_context(
     user_id: Any,
     tenant_id: str,
     query: str,
-    conversation_id: Optional[str] = None,
-    session_id: Optional[str] = None,
+    conversation_id: str | None = None,
+    session_id: str | None = None,
     top_k: int = 10,
-    correlation_id: Optional[str] = None,
-    activation: Optional[Any] = None,
-    tiers: Optional[Sequence[str]] = None,
+    correlation_id: str | None = None,
+    activation: Any | None = None,
+    tiers: Sequence[str] | None = None,
     include_embeddings: bool = False,
-    **kwargs,
-) -> Dict[str, Any]:
-    """
-    Compatibility recall API used by cognitive routes and UI helpers.
-
-    Falls back to an empty result if the database memory manager is unavailable.
-    """
-    _METRICS["recall_requests"] += 1
-
-    try:
-        effective_top_k = int(kwargs.get("limit", top_k) or top_k)
-        user_ctx = user_id if isinstance(user_id, dict) else kwargs.get("user_ctx")
-        if isinstance(user_ctx, dict):
-            user_id = user_ctx.get("user_id") or user_ctx.get("id") or user_id
-
-        if not tenant_id:
-            raise ValueError("tenant_id is required for memory recall; refusing default tenant fallback")
-
-        from .types import MemoryQuery
-        from .retrieval.retrieval_router import get_retrieval_router
-
-        # Build unified query model
-        query_model = MemoryQuery(
-            text=str(query or ""),
-            user_id=str(user_id) if user_id is not None else None,
-            tenant_id=str(tenant_id),
-            top_k=effective_top_k
-        )
-        
-        # Phase 8: Use Hybrid Retrieval Router across all projection stores
-        router = get_retrieval_router()
-        items = await router.recall(query_model)
-        
-        formatted: List[Dict[str, Any]] = []
-        for item in items:
-            formatted.append({
-                "id": item.id,
-                "content": item.content,
-                "metadata": item.to_dict().get("metadata", {}),
-                "timestamp": item.timestamp.timestamp(),
-                "similarity_score": item.relevance,
-                "memory_type": item.memory_type.value,
-                "result": item.content
-            })
-            
-        _METRICS["recall_hits"] += len(formatted)
-        return {"results": formatted, "status": "success", "count": len(formatted)}
-    except Exception as exc:
-        logger.warning("Recall failed for user=%s query=%r: %s", user_id, query, exc)
-        return {"results": [], "status": "degraded", "error": str(exc)}
-
-
-async def update_memory(
-    memory_id: str,
-    updates: Dict[str, Any],
-    user_ctx: Optional[Dict[str, Any]] = None,
-    **kwargs,
-) -> Dict[str, Any]:
-    """
-    Compatibility update API.
-
-    The new runtime manager treats updates as a fresh signal when a direct
-    mutation path is not available.
-    """
-    content = updates.get("content") or updates.get("text") or updates.get("query") or ""
-    if not content:
-        return {"status": "noop", "memory_id": memory_id, "updated": False}
-
-    tenant_id = str((user_ctx or {}).get("tenant_id") or kwargs.get("tenant_id") or "")
-    if not tenant_id:
-        return {
-            "status": "rejected",
-            "memory_id": memory_id,
-            "updated": False,
-            "reason": "missing_tenant_id",
-        }
-    user_id = str(
-        (user_ctx or {}).get("user_id")
-        or kwargs.get("user_id")
-        or "anonymous"
-    )
-
-    result = await memory_manager.process_interaction(
-        text=str(content),
-        tenant_id=tenant_id,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    del activation
+    return await memory_manager.recall_context(
         user_id=user_id,
-        source_type=str(updates.get("source_type", "manual_update")),
-        source_ref=str(updates.get("source_ref") or memory_id),
-        metadata=updates.get("metadata")
-        if isinstance(updates.get("metadata"), dict)
-        else None,
+        tenant_id=tenant_id,
+        query=query,
+        conversation_id=conversation_id,
+        session_id=session_id,
+        top_k=top_k,
+        correlation_id=correlation_id,
+        tiers=tiers,
+        include_embeddings=include_embeddings,
+        **kwargs,
     )
-    result["memory_id"] = memory_id
-    result["updated"] = True
-    return result
 
 
-async def export_promoted_artifacts(*, limit: int = 100, **kwargs) -> Dict[str, Any]:
-    """
-    Compatibility export hook for offline consolidation pipelines.
-
-    Returns a preview of durable memory candidates suitable for EchoCore or
-    operator review.
-    """
-    limit = max(1, min(int(limit), 500))
-    tenant_id = kwargs.get("tenant_id")
-    user_id = kwargs.get("user_id")
-
-    try:
-        inspection = await memory_manager.inspect_memory_state(
-            tenant_id=tenant_id,
-            user_id=user_id,
-            limit=limit,
-        )
-        artifacts: List[Dict[str, Any]] = []
-
-        for row in inspection.get("recent_profile_facts", [])[:limit]:
-            artifacts.append(
-                {
-                    "artifact_id": row.get("fact_id"),
-                    "artifact_type": "user_preference"
-                    if row.get("category") == "preference"
-                    else "long_term_fact",
-                    "source_tier": "ltm",
-                    "user_id": row.get("user_id"),
-                    "tenant_id": row.get("tenant_id"),
-                    "session_id": row.get("event_id"),
-                    "thread_id": None,
-                    "content": {
-                        "category": row.get("category"),
-                        "attribute": row.get("attribute"),
-                        "value": row.get("value"),
-                        "confidence": row.get("confidence"),
-                    },
-                    "importance_score": float(row.get("confidence") or 0.0),
-                    "retention_score": 1.0,
-                    "privacy_tags": [row.get("sensitivity_class", "normal")],
-                    "training_eligibility": "review",
-                    "metadata": {
-                        "source": "profile_fact",
-                        "source_ref": row.get("source_ref"),
-                        "valid_from": row.get("valid_from"),
-                        "valid_to": row.get("valid_to"),
-                    },
-                }
-            )
-
-        for row in inspection.get("recent_assertions", [])[:limit]:
-            if len(artifacts) >= limit:
-                break
-            artifacts.append(
-                {
-                    "artifact_id": row.get("assertion_id"),
-                    "artifact_type": "long_term_fact",
-                    "source_tier": "ltm",
-                    "user_id": row.get("user_id"),
-                    "tenant_id": row.get("tenant_id"),
-                    "session_id": row.get("event_id"),
-                    "thread_id": None,
-                    "content": {
-                        "content": row.get("content"),
-                        "scope": row.get("scope"),
-                        "confidence": row.get("confidence"),
-                    },
-                    "importance_score": float(row.get("confidence") or 0.0),
-                    "retention_score": 1.0,
-                    "privacy_tags": [row.get("sensitivity_class", "normal")],
-                    "training_eligibility": "review",
-                    "metadata": {
-                        "source": "memory_assertion",
-                        "valid_from": row.get("valid_from"),
-                        "valid_to": row.get("valid_to"),
-                        "consent_state": row.get("consent_state"),
-                    },
-                }
-            )
-
-        return {
-            "status": inspection.get("status", "success"),
-            "count": len(artifacts),
-            "limit": limit,
-            "artifacts": artifacts,
-        }
-    except Exception as exc:
-        logger.warning("Promoted artifact export failed: %s", exc)
-        return {
-            "status": "degraded",
-            "count": 0,
-            "limit": limit,
-            "artifacts": [],
-            "error": str(exc),
-        }
-
-
-def get_metrics() -> Dict[str, Any]:
-    """Return runtime and compatibility metrics."""
-    from ..runtime.resilience import get_resilience_health_monitor
-
-    return {
-        "memory_runtime": dict(_METRICS),
-        "memory_learning_enabled": memory_manager.flags.is_enabled(
-            "memory_learning_enabled"
-        ),
-        "resilience_health": get_resilience_health_monitor().get_health_status(),
-    }
+__all__ = [
+    "MemoryRuntimeManager",
+    "close",
+    "export_promoted_artifacts",
+    "get_memory_control_service",
+    "get_memory_manager",
+    "get_metrics",
+    "init_memory",
+    "memory_manager",
+    "recall_context",
+    "update_memory",
+]

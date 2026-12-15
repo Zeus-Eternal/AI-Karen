@@ -18,6 +18,7 @@ import {
   PenSquare,
   PlusCircle,
   Search,
+  Send,
   Shield,
   Trash2,
   UserCog,
@@ -94,10 +95,13 @@ import AdminAnalyticsPanel from "./AdminAnalyticsPanel";
 import AdminDatabasePanel from "./AdminDatabasePanel";
 import AuditLogPanel from "./AuditLogPanel";
 import FallbackModelSettings from "./FallbackModelSettings";
+import ModelSettings from "@/components/settings/ModelSettings";
 import MaintenancePanel from "./MaintenancePanel";
 import SystemConfigPanel from "./SystemConfigPanel";
 import TrainingSettingsPanel from "./TrainingSettingsPanel";
 import CommsCenterPage from "@/components/comms/CommsCenterPage";
+import TelegramBotSettings from "@/components/settings/TelegramBotSettings";
+import WhatsAppCloudSettings from "@/components/settings/WhatsAppCloudSettings";
 
 type UserRole = "Admin" | "User" | "Editor";
 type BackendRole = "admin" | "user" | "editor";
@@ -407,7 +411,7 @@ export default function AdminSettingsPage() {
     setUsersLoadError(null);
 
     try {
-      const response = await apiClient.get<BackendUserResponse[]>("/api/users");
+      const response = await apiClient.get<BackendUserResponse[]>("/api/admin/users");
 
       if (!Array.isArray(response)) {
         setUsersAuthRequired(true);
@@ -501,7 +505,7 @@ export default function AdminSettingsPage() {
 
       try {
         const response = await apiClient.get<UserMetricsResponse>(
-          `/api/users/${encodeURIComponent(editingUser.id)}/metrics?hours=168`,
+          `/api/admin/users/${encodeURIComponent(editingUser.id)}/metrics?hours=168`,
         );
 
         if (!mounted) {
@@ -626,7 +630,7 @@ export default function AdminSettingsPage() {
     try {
       const trimmedEmail = createForm.email.trim();
       const fallbackName = trimmedEmail.split("@")[0] || trimmedEmail;
-      const response = await apiClient.post<BackendUserResponse>("/api/users", {
+      const response = await apiClient.post<BackendUserResponse>("/api/admin/users", {
         email: trimmedEmail,
         password: createForm.password.trim(),
         full_name: createForm.name.trim() || fallbackName,
@@ -674,7 +678,7 @@ export default function AdminSettingsPage() {
 
     try {
       const response = await apiClient.put<BackendUserResponse>(
-        `/api/users/${encodeURIComponent(editingUser.id)}`,
+        `/api/admin/users/${encodeURIComponent(editingUser.id)}`,
         {
           full_name: editForm.name.trim(),
           roles: [toBackendRole(editForm.role)],
@@ -722,7 +726,7 @@ export default function AdminSettingsPage() {
 
     try {
       const response = await apiClient.put<BackendUserResponse>(
-        `/api/users/${encodeURIComponent(userId)}`,
+        `/api/admin/users/${encodeURIComponent(userId)}`,
         {
           is_active: nextActiveState,
         },
@@ -747,7 +751,7 @@ export default function AdminSettingsPage() {
     const targetUser = users.find((user) => user.id === userId);
 
     try {
-      await apiClient.delete(`/api/users/${encodeURIComponent(userId)}`);
+      await apiClient.delete(`/api/admin/users/${encodeURIComponent(userId)}`);
       await loadUsers();
 
       if (editingUser?.id === userId) {
@@ -771,7 +775,7 @@ export default function AdminSettingsPage() {
 
   return (
     <>
-      <div className="space-y-6">
+      <div className="space-y-6 px-4 sm:px-8 lg:px-[5em]">
         <div>
           <h2 className="flex items-center gap-2 text-2xl font-semibold tracking-tight">
             <Shield className="h-6 w-6 text-primary" />
@@ -794,6 +798,10 @@ export default function AdminSettingsPage() {
               <Bot className="mr-1.5 h-4 w-4" />
               Fallback Models
             </TabsTrigger>
+            <TabsTrigger value="chat-models">
+              <Bot className="mr-1.5 h-4 w-4" />
+              Chat Models
+            </TabsTrigger>
             <TabsTrigger value="training">
               <GraduationCap className="mr-1.5 h-4 w-4" />
               Training
@@ -801,6 +809,14 @@ export default function AdminSettingsPage() {
             <TabsTrigger value="communications">
               <Bell className="mr-1.5 h-4 w-4" />
               Communications
+            </TabsTrigger>
+            <TabsTrigger value="telegram-bot">
+              <Send className="mr-1.5 h-4 w-4" />
+              Telegram Bot
+            </TabsTrigger>
+            <TabsTrigger value="whatsapp-cloud">
+              <Bell className="mr-1.5 h-4 w-4" />
+              WhatsApp Cloud
             </TabsTrigger>
             <TabsTrigger value="system">
               <Activity className="mr-1.5 h-4 w-4" />
@@ -1262,12 +1278,24 @@ export default function AdminSettingsPage() {
             <FallbackModelSettings />
           </TabsContent>
 
+          <TabsContent value="chat-models" className="mt-6">
+            <ModelSettings />
+          </TabsContent>
+
           <TabsContent value="training" className="mt-6">
             <TrainingSettingsPanel />
           </TabsContent>
 
           <TabsContent value="communications" className="mt-6">
             <CommsCenterPage />
+          </TabsContent>
+
+          <TabsContent value="telegram-bot" className="mt-6 space-y-6">
+            <TelegramBotSettings />
+          </TabsContent>
+
+          <TabsContent value="whatsapp-cloud" className="mt-6">
+            <WhatsAppCloudSettings />
           </TabsContent>
 
           <TabsContent value="system" className="mt-6">

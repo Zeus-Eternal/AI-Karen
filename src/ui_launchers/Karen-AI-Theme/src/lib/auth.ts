@@ -1,5 +1,8 @@
 "use client";
 
+import { dispatchAuthUserUpdated } from './auth-events';
+import { runCoordinatedRefresh } from './auth-refresh-coordinator';
+
 /**
  * Authentication Service for Karen AI Theme
  * 
@@ -21,6 +24,7 @@ export interface LoginResponse {
   user: {
     user_id: string;
     email: string;
+    username?: string;
     full_name: string;
     roles: string[];
     is_active: boolean;
@@ -35,6 +39,7 @@ export interface LoginResponse {
 export interface AuthUser {
   user_id: string;
   email: string;
+  username?: string;
   full_name: string;
   roles: string[];
   is_active: boolean;
@@ -72,11 +77,12 @@ class AuthService {
   private readonly SESSION_MARKER_KEY = 'kari_session_expected';
   private readonly LOGIN_SUCCESS_AT_KEY = 'kari_login_success_at';
   private readonly REQUEST_TIMEOUT_MS = 30000;
-  private readonly SESSION_VALIDATION_TIMEOUT_MS = 30000;
+  private readonly SESSION_VALIDATION_TIMEOUT_MS = 10000;
   private readonly REFRESH_RETRY_COOLDOWN_MS = 60000;
   private readonly LOGIN_VALIDATION_GRACE_MS = 30000;
   private refreshInFlight: Promise<string> | null = null;
   private sessionValidationInFlight: Promise<boolean> | null = null;
+  private authenticationRevision = 0;
   private refreshBlockedUntil = 0;
 
   private async fetchWithTimeout(
@@ -338,6 +344,9 @@ class AuthService {
    * Login user with credentials
    */
   async login(credentials: LoginCredentials): Promise<LoginResponse> {
+    const revision = ++this.authenticationRevision;
+    this.sessionValidationInFlight = null;
+    this.refreshInFlight = null;
     try {
       const sendLogin = async (): Promise<Response> =>
         this.fetchWithTimeout('/api/auth/login', {
@@ -350,12 +359,14 @@ class AuthService {
         });
 
       const response = await sendLogin();
+      if (revision !== this.authenticationRevision) throw new Error("Login superseded by newer authentication action");
 
       if (!response.ok) {
         throw new Error(await this.getErrorMessage(response, 'Login failed'));
       }
 
        const data: LoginResponse = await response.json();
+       if (revision !== this.authenticationRevision) throw new Error("Login superseded by newer authentication action");
        const resolvedUser =
          data?.user && typeof data.user === 'object' ? data.user : null;
 
@@ -404,10 +415,14 @@ class AuthService {
    * Logout user
    */
   async logout(): Promise<void> {
+    const revision = ++this.authenticationRevision;
+    this.sessionValidationInFlight = null;
+    this.refreshInFlight = null;
     try {
       const refreshToken = localStorage.getItem('refresh_token');
       const accessToken = localStorage.getItem('access_token');
       if (refreshToken) {
+        // Use a shorter timeout for logout to prevent UI hangs
         await this.fetchWithTimeout('/api/auth/logout', {
           method: 'POST',
           headers: {
@@ -416,12 +431,13 @@ class AuthService {
           },
           credentials: 'include',
           body: JSON.stringify({ refresh_token: refreshToken }),
-        });
+        }, 5000);
       }
     } catch (error) {
       console.error('Logout error:', error);
       // Continue with cleanup even if API call fails
     } finally {
+      if (revision !== this.authenticationRevision) return;
       // Clear all auth data
       localStorage.removeItem('access_token');
       localStorage.removeItem('refresh_token');
@@ -437,6 +453,7 @@ class AuthService {
    * Refresh access token
    */
   async refreshToken(): Promise<string> {
+    const revision = this.authenticationRevision;
     if (this.refreshInFlight) {
       return this.refreshInFlight;
     }
@@ -446,7 +463,7 @@ class AuthService {
       throw new Error('Token refresh temporarily blocked after recent auth failure');
     }
 
-    this.refreshInFlight = (async () => {
+    const coordinated = runCoordinatedRefresh(async () => {
       try {
         const refreshToken = localStorage.getItem('refresh_token');
         if (!refreshToken) {
@@ -462,8 +479,10 @@ class AuthService {
           body: JSON.stringify({ refresh_token: refreshToken }),
         });
 
+      if (revision !== this.authenticationRevision) return '';
       if (!response.ok) {
         const errorMessage = await this.getErrorMessage(response, 'Token refresh failed');
+        if (revision !== this.authenticationRevision) return '';
         if (response.status === 401 || response.status === 403) {
           this.refreshBlockedUntil = Date.now() + this.REFRESH_RETRY_COOLDOWN_MS;
           console.warn('[AuthService] Refresh token rejected; clearing local auth state.');
@@ -474,12 +493,30 @@ class AuthService {
       }
 
         const data = await response.json();
+        if (revision !== this.authenticationRevision) return '';
+        if (typeof data.access_token !== 'string' || !data.access_token.trim() ||
+            typeof data.refresh_token !== 'string' || !data.refresh_token.trim() ||
+            data.refresh_token === refreshToken) {
+          throw new Error('Invalid refresh response: missing or unrotated token pair');
+        }
+        // A newer login, logout, or refresh in another owner must not be
+        // overwritten by an older response.
+        if (localStorage.getItem('refresh_token') !== refreshToken) {
+          throw new Error('Refresh session changed during request');
+        }
+        localStorage.setItem('refresh_token', data.refresh_token);
         localStorage.setItem('access_token', data.access_token);
         this.markLoginSuccess();
         this.refreshBlockedUntil = 0;
         
         return data.access_token;
     } catch (error) {
+      if (revision !== this.authenticationRevision) return '';
+      if (error instanceof Error && error.message === 'Refresh session changed during request') {
+        // Another authenticated path already advanced this credential. Never
+        // log out or overwrite the newer session in response to a stale caller.
+        return '';
+      }
       if (error instanceof Error && /invalid refresh token/i.test(error.message)) {
         console.warn('[AuthService] Invalid refresh token; clearing local auth state.');
         this.clearAuth();
@@ -496,17 +533,27 @@ class AuthService {
       }
       
       throw error;
-    } finally {
-      this.refreshInFlight = null;
     }
-  })();
+  });
 
-    return this.refreshInFlight;
+    // Release even when ApiClient owns the shared network rotation and this
+    // callback never executes. Do not clear a newer refresh generation.
+    const refreshPromise: Promise<string> = coordinated.finally(() => {
+      if (this.refreshInFlight === refreshPromise) {
+        this.refreshInFlight = null;
+      }
+    });
+    this.refreshInFlight = refreshPromise;
+    return refreshPromise;
   }
 
   /**
    * Get current user data
    */
+  getAuthenticationRevision(): number {
+    return this.authenticationRevision;
+  }
+
   getCurrentUser(): AuthUser | null {
     try {
       const userData = localStorage.getItem('user_data');
@@ -522,6 +569,7 @@ class AuthService {
    */
   setCurrentUser(user: AuthUser | (AuthUser & Record<string, unknown>)): void {
     localStorage.setItem('user_data', JSON.stringify(user));
+    dispatchAuthUserUpdated();
   }
 
   /**
@@ -594,6 +642,7 @@ class AuthService {
    * Validate current session
    */
   async validateSession(): Promise<boolean> {
+    const revision = this.authenticationRevision;
     if (this.sessionValidationInFlight) {
       return this.sessionValidationInFlight;
     }
@@ -648,6 +697,7 @@ class AuthService {
           headers: requestHeaders,
           credentials: 'include',
         }, this.SESSION_VALIDATION_TIMEOUT_MS);
+        if (revision !== this.authenticationRevision) return false;
 
         console.log('[AuthService] validateSession response:', {
           status: response.status,
@@ -671,6 +721,7 @@ class AuthService {
           try {
             if (refreshToken) {
               await this.refreshToken();
+              if (revision !== this.authenticationRevision) return false;
               // Retry validation with new token
               const refreshedHeaders: Record<string, string> = {};
               const refreshedAccessToken = this.getAccessToken();
@@ -683,6 +734,7 @@ class AuthService {
                 headers: refreshedHeaders,
                 credentials: 'include',
               }, this.SESSION_VALIDATION_TIMEOUT_MS);
+              if (revision !== this.authenticationRevision) return false;
 
               console.log('[AuthService] validateSession retry response:', {
                 status: newResponse.status,
@@ -701,6 +753,7 @@ class AuthService {
               }
 
               const refreshedSession = await newResponse.json();
+              if (revision !== this.authenticationRevision) return false;
               if (refreshedSession?.user && typeof refreshedSession.user === 'object') {
                 localStorage.setItem('user_data', JSON.stringify(refreshedSession.user));
                 this.setSessionMarker();
@@ -739,6 +792,7 @@ class AuthService {
         }
 
         const session = await response.json();
+        if (revision !== this.authenticationRevision) return false;
         if (session?.user && typeof session.user === 'object') {
           localStorage.setItem('user_data', JSON.stringify(session.user));
           this.setSessionMarker();
@@ -754,6 +808,7 @@ class AuthService {
         this.clearAuth();
         return false;
       } catch (error) {
+        if (revision !== this.authenticationRevision) return false;
         const isTimeout = error instanceof Error && /Request timed out after \d+ms/i.test(error.message);
 
         if (isTimeout) {
@@ -770,7 +825,7 @@ class AuthService {
         }
         return false;
       } finally {
-        this.sessionValidationInFlight = null;
+        if (revision === this.authenticationRevision) this.sessionValidationInFlight = null;
       }
     })();
 
@@ -781,6 +836,9 @@ class AuthService {
    * Clear all auth data
    */
   clearAuth(): void {
+    this.authenticationRevision += 1;
+    this.sessionValidationInFlight = null;
+    this.refreshInFlight = null;
     localStorage.removeItem('access_token');
     localStorage.removeItem('refresh_token');
     localStorage.removeItem('user_data');

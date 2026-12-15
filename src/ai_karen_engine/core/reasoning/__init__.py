@@ -1,8 +1,8 @@
 """Reasoning Module - specialist cognition exports.
 
 Keep this package import-light. Concrete submodules are loaded lazily so that
-importing reasoning helpers does not bootstrap the full orchestration stack or
-trigger unrelated model/provider initialization.
+importing reasoning helpers does not bootstrap orchestration, provider, tool,
+UI, or persistence authority.
 """
 
 from __future__ import annotations
@@ -11,7 +11,29 @@ from importlib import import_module
 from typing import Any
 
 __all__ = [
-    # Core Soft Reasoning
+    "ReasoningRequest",
+    "ReasoningResult",
+    "ReasoningEvidence",
+    "ReasoningHypothesis",
+    "ReasoningContradiction",
+    "ReasoningAssessment",
+    "ReasoningEvidenceNeed",
+    "ReasoningEscalationRequest",
+    "ReasoningAction",
+    "ReasoningBudget",
+    "ReasoningStatus",
+    "ReasoningMode",
+    "ReasoningDisposition",
+    "ReasoningErrorCode",
+    "HypothesisStatus",
+    "ContradictionSeverity",
+    "EvidenceSensitivity",
+    "EvidenceProvider",
+    "ReasoningGenerationClient",
+    "ReasoningToolClient",
+    "ReasoningStrategyEngine",
+    "ReasoningExecutor",
+    "get_reasoning_executor",
     "SoftReasoningEngine",
     "RecallConfig",
     "WritebackConfig",
@@ -27,12 +49,10 @@ __all__ = [
     "VerifierConfig",
     "VerificationResult",
     "VerificationCriterion",
-    # Graph reasoning
     "ReasoningGraph",
     "CapsuleGraph",
     "Node",
     "Edge",
-    # Synthesis & ICE
     "PremiumICEWrapper",
     "KariICEWrapper",
     "ICEWritebackPolicy",
@@ -54,18 +74,13 @@ __all__ = [
     "MetacognitiveState",
     "MetacognitiveConfig",
     "CognitiveState",
-    "ReasoningStrategy",
     "PerformanceMetrics",
-    # Retrieval
     "SRRetriever",
     "SRCompositeRetriever",
     "VectorStore",
     "Result",
-    "MilvusClientAdapter",
-    "LlamaIndexVectorAdapter",
     "ReasoningEvidenceAdapter",
     "EvidenceBundle",
-    # Causal reasoning
     "CausalReasoningEngine",
     "CausalGraph",
     "CausalEdge",
@@ -82,13 +97,41 @@ __all__ = [
     "EnhancedCausalExplanation",
     "CounterfactualComparison",
     "create_cognitive_causal_reasoner",
-    # KRO orchestrator
-    "KROOrchestrator",
-    "get_kro_orchestrator",
+    "CausalReasoner",
+    "SoftReasoner",
+    "Verifier",
+    "Refiner",
+    "MetacognitionStrategy",
+    "get_default_strategies",
+    "get_default_executor",
+    "ReasoningEngine",
 ]
 
 _EXPORTS = {
-    # Soft reasoning
+    "ReasoningRequest": ("ai_karen_engine.core.reasoning.contracts", "ReasoningRequest"),
+    "ReasoningResult": ("ai_karen_engine.core.reasoning.contracts", "ReasoningResult"),
+    "ReasoningEvidence": ("ai_karen_engine.core.reasoning.contracts", "ReasoningEvidence"),
+    "ReasoningHypothesis": ("ai_karen_engine.core.reasoning.contracts", "ReasoningHypothesis"),
+    "ReasoningContradiction": ("ai_karen_engine.core.reasoning.contracts", "ReasoningContradiction"),
+    "ReasoningConfidence": ("ai_karen_engine.core.reasoning.contracts", "ReasoningConfidence"),
+    "ReasoningEvidenceNeed": ("ai_karen_engine.core.reasoning.contracts", "ReasoningEvidenceNeed"),
+    "ReasoningAction": ("ai_karen_engine.core.reasoning.contracts", "ReasoningAction"),
+    "ReasoningBudget": ("ai_karen_engine.core.reasoning.contracts", "ReasoningBudget"),
+    "ReasoningStrategy": ("ai_karen_engine.core.reasoning.contracts", "ReasoningStrategy"),
+    "ReasoningPlan": ("ai_karen_engine.core.reasoning.contracts", "ReasoningPlan"),
+    "ReasoningStatus": ("ai_karen_engine.core.reasoning.contracts", "ReasoningStatus"),
+    "ReasoningMode": ("ai_karen_engine.core.reasoning.contracts", "ReasoningMode"),
+    "HypothesisStatus": ("ai_karen_engine.core.reasoning.contracts", "HypothesisStatus"),
+    "ContradictionSeverity": ("ai_karen_engine.core.reasoning.contracts", "ContradictionSeverity"),
+    "StrategyDeterminism": ("ai_karen_engine.core.reasoning.contracts", "StrategyDeterminism"),
+    "EvidenceProvider": ("ai_karen_engine.core.reasoning.contracts", "EvidenceProvider"),
+    "ReasoningGenerationClient": ("ai_karen_engine.core.reasoning.contracts", "ReasoningGenerationClient"),
+    "ReasoningToolClient": ("ai_karen_engine.core.reasoning.contracts", "ReasoningToolClient"),
+    "ReasoningStrategyEngine": ("ai_karen_engine.core.reasoning.strategy", "ReasoningStrategyEngine"),
+    "ReasoningStrategyRegistry": ("ai_karen_engine.core.reasoning.strategy", "ReasoningStrategyRegistry"),
+    "ReasoningExecutor": ("ai_karen_engine.core.reasoning.executor", "ReasoningExecutor"),
+    "get_reasoning_executor": ("ai_karen_engine.core.reasoning.executor", "get_reasoning_executor"),
+    "get_reasoning_strategy_registry": ("ai_karen_engine.core.reasoning.strategy", "get_reasoning_strategy_registry"),
     "SoftReasoningEngine": ("ai_karen_engine.core.reasoning.soft_reasoning.engine", "SoftReasoningEngine"),
     "RecallConfig": ("ai_karen_engine.core.reasoning.soft_reasoning.engine", "RecallConfig"),
     "WritebackConfig": ("ai_karen_engine.core.reasoning.soft_reasoning.engine", "WritebackConfig"),
@@ -104,12 +147,10 @@ _EXPORTS = {
     "VerifierConfig": ("ai_karen_engine.core.reasoning.soft_reasoning.verifier", "VerifierConfig"),
     "VerificationResult": ("ai_karen_engine.core.reasoning.soft_reasoning.verifier", "VerificationResult"),
     "VerificationCriterion": ("ai_karen_engine.core.reasoning.soft_reasoning.verifier", "VerificationCriterion"),
-    # Graph reasoning
     "ReasoningGraph": ("ai_karen_engine.core.reasoning.graph.reasoning", "ReasoningGraph"),
     "CapsuleGraph": ("ai_karen_engine.core.reasoning.graph.capsule", "CapsuleGraph"),
     "Node": ("ai_karen_engine.core.reasoning.graph.capsule", "Node"),
     "Edge": ("ai_karen_engine.core.reasoning.graph.capsule", "Edge"),
-    # Synthesis
     "PremiumICEWrapper": ("ai_karen_engine.core.reasoning.synthesis.ice_wrapper", "PremiumICEWrapper"),
     "ICEWritebackPolicy": ("ai_karen_engine.core.reasoning.synthesis.ice_wrapper", "ICEWritebackPolicy"),
     "ReasoningTrace": ("ai_karen_engine.core.reasoning.synthesis.ice_wrapper", "ReasoningTrace"),
@@ -130,18 +171,13 @@ _EXPORTS = {
     "MetacognitiveState": ("ai_karen_engine.core.reasoning.synthesis.metacognition", "MetacognitiveState"),
     "MetacognitiveConfig": ("ai_karen_engine.core.reasoning.synthesis.metacognition", "MetacognitiveConfig"),
     "CognitiveState": ("ai_karen_engine.core.reasoning.synthesis.metacognition", "CognitiveState"),
-    "ReasoningStrategy": ("ai_karen_engine.core.reasoning.synthesis.metacognition", "ReasoningStrategy"),
     "PerformanceMetrics": ("ai_karen_engine.core.reasoning.synthesis.metacognition", "PerformanceMetrics"),
-    # Retrieval
     "SRRetriever": ("ai_karen_engine.core.reasoning.retrieval.adapters", "SRRetriever"),
     "SRCompositeRetriever": ("ai_karen_engine.core.reasoning.retrieval.adapters", "SRCompositeRetriever"),
     "VectorStore": ("ai_karen_engine.core.reasoning.retrieval.vector_stores", "VectorStore"),
     "Result": ("ai_karen_engine.core.reasoning.retrieval.adapters", "Result"),
-    "MilvusClientAdapter": ("ai_karen_engine.core.reasoning.retrieval.vector_stores", "MilvusClientAdapter"),
-    "LlamaIndexVectorAdapter": ("ai_karen_engine.core.reasoning.retrieval.vector_stores", "LlamaIndexVectorAdapter"),
     "ReasoningEvidenceAdapter": ("ai_karen_engine.core.reasoning.retrieval.adapters", "ReasoningEvidenceAdapter"),
     "EvidenceBundle": ("ai_karen_engine.core.reasoning.retrieval.adapters", "EvidenceBundle"),
-    # Causal
     "CausalReasoningEngine": ("ai_karen_engine.core.reasoning.causal.engine", "CausalReasoningEngine"),
     "CausalGraph": ("ai_karen_engine.core.reasoning.causal.engine", "CausalGraph"),
     "CausalEdge": ("ai_karen_engine.core.reasoning.causal.engine", "CausalEdge"),
@@ -158,9 +194,13 @@ _EXPORTS = {
     "EnhancedCausalExplanation": ("ai_karen_engine.core.reasoning.causal.cognitive_causal", "EnhancedCausalExplanation"),
     "CounterfactualComparison": ("ai_karen_engine.core.reasoning.causal.cognitive_causal", "CounterfactualComparison"),
     "create_cognitive_causal_reasoner": ("ai_karen_engine.core.reasoning.causal.cognitive_causal", "create_cognitive_causal_reasoner"),
-    # KRO
-    "KROOrchestrator": ("ai_karen_engine.core.reasoning.kro_orchestrator", "KROOrchestrator"),
-    "get_kro_orchestrator": ("ai_karen_engine.core.reasoning.kro_orchestrator", "get_kro_orchestrator"),
+    "CausalReasoner": ("ai_karen_engine.core.reasoning.strategies.causal_strategy", "CausalReasoner"),
+    "SoftReasoner": ("ai_karen_engine.core.reasoning.strategies.soft_strategy", "SoftReasoner"),
+    "Verifier": ("ai_karen_engine.core.reasoning.strategies.verifier_strategy", "Verifier"),
+    "Refiner": ("ai_karen_engine.core.reasoning.strategies.refiner_strategy", "Refiner"),
+    "MetacognitionStrategy": ("ai_karen_engine.core.reasoning.strategies.metacognition_strategy", "MetacognitionStrategy"),
+    "get_default_strategies": ("ai_karen_engine.core.reasoning.defaults", "get_default_strategies"),
+    "get_default_executor": ("ai_karen_engine.core.reasoning.defaults", "get_default_executor"),
 }
 
 

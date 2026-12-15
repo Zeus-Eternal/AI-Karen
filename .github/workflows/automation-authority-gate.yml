@@ -1,0 +1,123 @@
+name: Automation Authority Gate
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "src/ai_karen_engine/api_routes/automation/**"
+      - "src/ai_karen_engine/services/automation/**"
+      - "src/ai_karen_engine/services/auth/**"
+      - "src/ai_karen_engine/services/job_service.py"
+      - "src/ai_karen_engine/persistence/repositories/**"
+      - "src/ai_karen_engine/agent_medusa/**"
+      - "scripts/migrate_legacy_automation_jobs.py"
+      - "src/ai_karen_engine/core/runtime/direct_capability_executor.py"
+      - "src/ai_karen_engine/core/runtime/task_execution.py"
+      - "src/ai_karen_engine/core/runtime/chat_runtime_contract.py"
+      - "src/ai_karen_engine/auth/session.py"
+      - "tests/core/runtime/test_task_execution.py"
+      - "src/ai_karen_engine/core/cortex/routing_intents.py"
+      - "src/ai_karen_engine/core/runtime/policy/runtime_policy.py"
+      - "tests/core/runtime/test_planner_direct_capability_route.py"
+      - "tests/services/automation/**"
+      - "supabase/migrations/*_automation_job_fenced_claims.sql"
+      - "supabase/migrations/*_automation_shared_execution_requests.sql"
+      - "supabase/migrations/*_automation_job_abandonment.sql"
+      - "tests/architecture/test_automation_authority.py"
+      - "tests/agent_medusa/test_governed_tool_receipts.py"
+      - "tests/services/test_governed_tool_cache_contract.py"
+      - "tests/api/test_task_definition_routes.py"
+      - "tests/api/test_job_execution_routes.py"
+      - "requirements/ci/quality.txt"
+      - ".github/workflows/automation-authority-gate.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "src/ai_karen_engine/api_routes/automation/**"
+      - "src/ai_karen_engine/services/automation/**"
+      - "src/ai_karen_engine/services/auth/**"
+      - "src/ai_karen_engine/services/job_service.py"
+      - "src/ai_karen_engine/persistence/repositories/**"
+      - "src/ai_karen_engine/agent_medusa/**"
+      - "scripts/migrate_legacy_automation_jobs.py"
+      - "src/ai_karen_engine/core/runtime/direct_capability_executor.py"
+      - "src/ai_karen_engine/core/runtime/task_execution.py"
+      - "src/ai_karen_engine/core/runtime/chat_runtime_contract.py"
+      - "src/ai_karen_engine/auth/session.py"
+      - "tests/core/runtime/test_task_execution.py"
+      - "src/ai_karen_engine/core/cortex/routing_intents.py"
+      - "src/ai_karen_engine/core/runtime/policy/runtime_policy.py"
+      - "tests/core/runtime/test_planner_direct_capability_route.py"
+      - "tests/services/automation/**"
+      - "supabase/migrations/*_automation_job_fenced_claims.sql"
+      - "supabase/migrations/*_automation_shared_execution_requests.sql"
+      - "supabase/migrations/*_automation_job_abandonment.sql"
+      - "tests/architecture/test_automation_authority.py"
+      - "tests/agent_medusa/test_governed_tool_receipts.py"
+      - "tests/services/test_governed_tool_cache_contract.py"
+      - "tests/api/test_task_definition_routes.py"
+      - "tests/api/test_job_execution_routes.py"
+      - "requirements/ci/quality.txt"
+      - ".github/workflows/automation-authority-gate.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: automation-authority-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  automation-authority:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PYTHONPATH: src
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements/ci/*.txt
+
+      - name: Install automation proof dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements/ci/quality.txt
+
+      - name: Compile automation authority surfaces
+        run: |
+          python -m compileall -q \
+            src/ai_karen_engine/api_routes/automation \
+            src/ai_karen_engine/services/automation \
+            src/ai_karen_engine/services/auth/fresh_user_lookup.py \
+            src/ai_karen_engine/services/job_service.py \
+            src/ai_karen_engine/persistence/repositories \
+            scripts/migrate_legacy_automation_jobs.py
+
+      - name: Prove automation ownership boundaries
+        run: pytest tests/architecture/test_automation_authority.py -q
+
+      - name: Prove runtime task and fresh-principal lifecycle
+        run: pytest tests/services/automation/test_execution.py tests/services/automation/test_job_execution.py tests/core/runtime/test_task_execution.py -q
+
+      - name: Prove atomic saved task checkout and fenced execution
+        run: pytest tests/services/automation/test_task_claim_ownership.py tests/services/automation/test_task_verification.py tests/services/automation/test_task_output_verification.py tests/services/automation/test_task_review_history.py tests/services/automation/test_task_tool_receipts.py tests/agent_medusa/test_governed_tool_receipts.py tests/services/test_governed_tool_cache_contract.py tests/api/test_task_definition_routes.py tests/api/test_job_execution_routes.py -q
+
+      - name: Prove queue lease heartbeat
+        run: pytest tests/services/automation/test_queue_lease.py -q
+
+      - name: Prove cron lease heartbeat
+        run: pytest tests/services/automation/test_cron_lease.py -q
+
+      - name: Prove scheduled task atomicity, chat admission and receipt truth
+        run: pytest tests/services/automation/test_automation_repository_mapping.py tests/core/runtime/test_planner_direct_capability_route.py -q
+
+      - name: Prove legacy job cutover migration
+        run: pytest tests/services/automation/test_legacy_job_migration.py -q

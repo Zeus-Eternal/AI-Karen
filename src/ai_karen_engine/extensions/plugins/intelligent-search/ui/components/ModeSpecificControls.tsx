@@ -1,5 +1,6 @@
 import React from 'react';
 import { SlidersHorizontal } from 'lucide-react';
+import { CrawlOptionsPanel } from './CrawlOptionsPanel';
 import { ModeConfigItem } from '../configs/modeConfig';
 import { IntelligentSearchOptions } from '../types';
 
@@ -16,7 +17,7 @@ export function ModeSpecificControls({ modeConfig, options, onOptionsChange, dis
   const renderInput = (field: keyof IntelligentSearchOptions, label: string, type: string = 'text', placeholder?: string) => {
     if (!visible.includes(field)) return null;
 
-    const value = options[field] as any;
+    const value = options[field];
     
     if (type === 'checkbox') {
       return (
@@ -36,10 +37,12 @@ export function ModeSpecificControls({ modeConfig, options, onOptionsChange, dis
 
     return (
       <div key={field} className="space-y-1">
-        <label className="text-xs font-medium text-foreground">{label}</label>
+        <label htmlFor={`search-option-${field}`} className="text-xs font-medium text-foreground">{label}</label>
         <input
+          id={`search-option-${field}`}
           type={type}
-          value={value || ''}
+          {...(field === 'maxSubqueries' ? { min: 1, max: 5 } : field === 'maxUrls' ? { min: 1, max: 25 } : {})}
+          value={Array.isArray(value) ? value.join(', ') : value == null ? '' : String(value)}
           placeholder={placeholder}
           disabled={disabled}
           onChange={(e) => onOptionsChange({ 
@@ -72,17 +75,17 @@ export function ModeSpecificControls({ modeConfig, options, onOptionsChange, dis
         {renderInput('preferRecent', 'Prefer Recent', 'checkbox')}
 
         {/* Docs */}
-        {renderInput('product', 'Product')}
-        {renderInput('version', 'Version')}
-        {renderInput('officialOnly', 'Official Only', 'checkbox')}
+        {renderInput('product', 'Product hint')}
+        {renderInput('version', 'Version hint')}
+        {renderInput('docTypes', 'Document type hints (comma separated)')}
         
         {/* Deep Research */}
-        {renderInput('maxSubqueries', 'Max Subqueries', 'number')}
-        {renderInput('maxHops', 'Max Hops', 'number')}
+        {renderInput('maxSubqueries', 'Max subqueries (1–5, bounded by host policy)', 'number')}
         
         {/* Structured Extract */}
-        {renderInput('schema', 'Target Schema')}
-        {renderInput('instruction', 'Extraction Instruction')}
+        {renderInput('schema', 'Target schema (JSON)')}
+        {renderInput('instruction', 'Extractive instruction (list or summary)')}
+        {visible.includes('schema') && <p className="text-xs text-muted-foreground">Deterministic extraction is available. Model-based extraction requires a separate authorized runtime capability.</p>}
 
         {/* Weather */}
         {renderInput('location', 'Location')}
@@ -95,6 +98,9 @@ export function ModeSpecificControls({ modeConfig, options, onOptionsChange, dis
         {renderInput('companyName', 'Company Name')}
         {renderInput('includePriceAction', 'Include Price Action', 'checkbox')}
         {renderInput('includeCompanyNews', 'Include Company News', 'checkbox')}
+        {visible.includes('crawlOptions') && !disabled && (
+          <CrawlOptionsPanel options={options} onChange={onOptionsChange} />
+        )}
       </div>
     </div>
   );

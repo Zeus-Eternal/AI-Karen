@@ -1,0 +1,348 @@
+name: Cognitive Proof CI
+
+on:
+  push:
+    branches: [main, develop]
+    paths:
+      - 'src/ai_karen_engine/core/intelligence/**'
+      - 'src/ai_karen_engine/core/cognitive/**'
+      - 'src/ai_karen_engine/core/contracts/**'
+      - 'src/ai_karen_engine/core/cortex/**'
+      - 'src/ai_karen_engine/core/reasoning/**'
+      - 'src/ai_karen_engine/core/model_runtime/**'
+      - 'src/ai_karen_engine/core/langgraph_orchestrator/**'
+      - 'src/ai_karen_engine/core/runtime/prompt/**'
+      - 'src/ai_karen_engine/core/runtime/soft_reasoning_runtime.py'
+      - 'src/ai_karen_engine/core/runtime/soft_reasoning_verifier.py'
+      - 'src/ai_karen_engine/core/runtime/workflow_runtime.py'
+      - 'src/ai_karen_engine/core/runtime/workflow_generation.py'
+      - 'src/ai_karen_engine/config/runtime.py'
+      - 'src/ai_karen_engine/core/runtime/policy/**'
+      - 'src/ai_karen_engine/core/runtime/decision_pipeline.py'
+      - 'src/ai_karen_engine/core/runtime/reasoning_bridge.py'
+      - 'tests/core/runtime/test_verification_alternative_readiness.py'
+      - 'tests/core/runtime/test_verification_strategy_pair_live_proof.py'
+      - 'scripts/ci/verification_strategy_pair_live_proof.py'
+      - 'scripts/ci/verification_strategy_durable_live_proof.py'
+      - 'tests/core/runtime/test_selected_strategy_execution_evidence.py'
+      - 'tests/core/runtime/test_verification_strategy_durable_live_proof.py'
+      - 'src/ai_karen_engine/core/runtime/chat_runtime.py'
+      - 'tests/core/test_runtime_reasoning_policy.py'
+      - 'tests/core/runtime/trajectory/test_chat_runtime_learning_lineage.py'
+      - 'src/ai_karen_engine/agent_medusa/**'
+      - 'src/ai_karen_engine/core/adaptive/**'
+      - 'src/ai_karen_engine/core/personalization/**'
+      - 'src/ai_karen_engine/core/context/**'
+      - 'src/ai_karen_engine/core/memory/**'
+      - 'tests/agent_medusa/test_distributed_run_authority.py'
+      - 'tests/architecture/test_medusa_distributed_run_authority.py'
+      - 'tests/core/reasoning/**'
+      - 'tests/benchmarks/cognitive/**'
+      - 'tests/fixtures/cognitive/**'
+      - 'tests/architecture/cognitive_contracts/**'
+      - 'tests/architecture/test_cognitive_execution_authority.py'
+      - 'tests/core/test_cognitive_state_conflict_handoff.py'
+      - 'tests/core/test_runtime_decision_pipeline.py'
+      - 'tests/core/cortex/test_instruction_selection_recommendation.py'
+      - 'tests/core/intelligence/test_semantic_interpretation_contract.py'
+      - 'requirements/ci/base.txt'
+      - 'requirements/ci/cognitive.txt'
+      - '.github/workflows/cognitive-proof-ci.yml'
+  pull_request:
+    branches: [main, develop]
+    paths:
+      - 'src/ai_karen_engine/core/intelligence/**'
+      - 'src/ai_karen_engine/core/cognitive/**'
+      - 'src/ai_karen_engine/core/contracts/**'
+      - 'src/ai_karen_engine/core/cortex/**'
+      - 'src/ai_karen_engine/core/reasoning/**'
+      - 'src/ai_karen_engine/core/model_runtime/**'
+      - 'src/ai_karen_engine/core/langgraph_orchestrator/**'
+      - 'src/ai_karen_engine/core/runtime/prompt/**'
+      - 'src/ai_karen_engine/core/runtime/soft_reasoning_runtime.py'
+      - 'src/ai_karen_engine/core/runtime/soft_reasoning_verifier.py'
+      - 'src/ai_karen_engine/core/runtime/workflow_runtime.py'
+      - 'src/ai_karen_engine/core/runtime/workflow_generation.py'
+      - 'src/ai_karen_engine/config/runtime.py'
+      - 'src/ai_karen_engine/core/runtime/policy/**'
+      - 'src/ai_karen_engine/core/runtime/decision_pipeline.py'
+      - 'src/ai_karen_engine/core/runtime/reasoning_bridge.py'
+      - 'tests/core/runtime/test_verification_alternative_readiness.py'
+      - 'tests/core/runtime/test_verification_strategy_pair_live_proof.py'
+      - 'scripts/ci/verification_strategy_pair_live_proof.py'
+      - 'scripts/ci/verification_strategy_durable_live_proof.py'
+      - 'tests/core/runtime/test_selected_strategy_execution_evidence.py'
+      - 'tests/core/runtime/test_verification_strategy_durable_live_proof.py'
+      - 'src/ai_karen_engine/core/runtime/chat_runtime.py'
+      - 'tests/core/test_runtime_reasoning_policy.py'
+      - 'tests/core/runtime/trajectory/test_chat_runtime_learning_lineage.py'
+      - 'src/ai_karen_engine/agent_medusa/**'
+      - 'src/ai_karen_engine/core/adaptive/**'
+      - 'src/ai_karen_engine/core/personalization/**'
+      - 'src/ai_karen_engine/core/context/**'
+      - 'src/ai_karen_engine/core/memory/**'
+      - 'tests/agent_medusa/test_distributed_run_authority.py'
+      - 'tests/architecture/test_medusa_distributed_run_authority.py'
+      - 'tests/core/reasoning/**'
+      - 'tests/benchmarks/cognitive/**'
+      - 'tests/fixtures/cognitive/**'
+      - 'tests/architecture/cognitive_contracts/**'
+      - 'tests/architecture/test_cognitive_execution_authority.py'
+      - 'tests/core/test_cognitive_state_conflict_handoff.py'
+      - 'tests/core/test_runtime_decision_pipeline.py'
+      - 'tests/core/cortex/test_instruction_selection_recommendation.py'
+      - 'tests/core/intelligence/test_semantic_interpretation_contract.py'
+      - 'requirements/ci/base.txt'
+      - 'requirements/ci/cognitive.txt'
+      - '.github/workflows/cognitive-proof-ci.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: '3.11'
+  PYTHONPATH: 'src:tests'
+
+jobs:
+  cognitive-proof:
+    name: Cognitive Benchmark + Execution Authority
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout exact head
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements/ci/*.txt
+
+      - name: Install cognitive proof dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements/ci/cognitive.txt
+          # ChatRuntime imports the canonical authentication/crypto contract.
+          python -m pip install -r requirements/ci/chat.txt
+
+      - name: Compile cognitive contract surface
+        run: |
+          python -m compileall \
+            src/ai_karen_engine/core/intelligence \
+            src/ai_karen_engine/core/cognitive \
+            src/ai_karen_engine/core/contracts \
+            src/ai_karen_engine/core/cortex \
+            src/ai_karen_engine/core/reasoning \
+            src/ai_karen_engine/core/model_runtime \
+            src/ai_karen_engine/core/langgraph_orchestrator \
+            src/ai_karen_engine/core/runtime/prompt \
+            src/ai_karen_engine/core/runtime/soft_reasoning_runtime.py \
+            src/ai_karen_engine/core/runtime/soft_reasoning_verifier.py \
+            src/ai_karen_engine/core/runtime/workflow_runtime.py \
+            src/ai_karen_engine/core/runtime/workflow_generation.py \
+            src/ai_karen_engine/agent_medusa \
+            src/ai_karen_engine/core/adaptive \
+            src/ai_karen_engine/core/personalization \
+            src/ai_karen_engine/core/memory
+
+      - name: Run Medusa distributed execution authority gates
+        run: |
+          pytest \
+            tests/agent_medusa/test_distributed_run_authority.py \
+            tests/architecture/test_medusa_distributed_run_authority.py \
+            -q --timeout=300 --tb=short
+
+      - name: Run cognitive contract architecture gates
+        run: |
+          pytest tests/architecture/cognitive_contracts -q --timeout=300 --tb=short
+
+      - name: Run cognitive execution authority gates
+        if: ${{ always() }}
+        run: |
+          pytest tests/architecture/test_cognitive_execution_authority.py \
+            -q --timeout=300 --tb=short
+
+      - name: Run reasoning capability unit proof
+        if: ${{ always() }}
+        run: |
+          pytest tests/core/reasoning -q --timeout=300 --tb=short
+
+      - name: Prove advisory instruction-selection safety and semantic provenance
+        if: ${{ always() }}
+        run: |
+          pytest \
+            tests/core/cortex/test_instruction_selection_recommendation.py \
+            tests/core/intelligence/test_semantic_interpretation_contract.py \
+            -q --timeout=300 --tb=short
+
+      - name: Prove KCOG-01A2 governed confidence evaluation
+        if: ${{ always() }}
+        run: |
+          pytest tests/core/intelligence/ml/test_governed_confidence_evaluation.py \
+            -q --timeout=300 --tb=short
+
+      - name: Prove KCOG-01B1 verification effort OPE and model-policy regression
+        if: ${{ always() }}
+        run: |
+          pytest \
+            tests/core/intelligence/ml/test_verification_policy_evaluation.py \
+            tests/core/intelligence/ml/test_model_policy_evaluation.py \
+            -q --timeout=300 --tb=short
+
+      - name: Prove KCOG-01B2 estimator integrity and promotion safety
+        if: ${{ always() }}
+        run: |
+          pytest \
+            tests/core/intelligence/ml/test_ope_estimator_integrity.py \
+            -q --timeout=300 --tb=short
+
+      - name: Prove KCOG-01B3 offline policy reporting provenance
+        if: ${{ always() }}
+        run: |
+          pytest \
+            tests/core/intelligence/ml/test_ope_reporting_provenance.py \
+            tests/core/adaptive/test_learning.py \
+            -q --timeout=300 --tb=short
+
+      - name: Prove KCOG-01B4 baseline-relative promotion and logged baseline evidence
+        if: ${{ always() }}
+        run: |
+          pytest \
+            tests/core/intelligence/ml/test_ope_baseline_relative_promotion.py \
+            tests/core/intelligence/ml/test_ope_reporting_provenance.py \
+            tests/core/intelligence/ml/test_ope_estimator_integrity.py \
+            -q --timeout=300 --tb=short
+
+      - name: Prove KCOG-01B5 deterministic policy and overlap correctness
+        if: ${{ always() }}
+        run: |
+          pytest \
+            tests/core/intelligence/ml/test_ope_zero_target_support.py \
+            tests/core/intelligence/ml/test_ope_baseline_relative_promotion.py \
+            tests/core/intelligence/ml/test_ope_estimator_integrity.py \
+            tests/core/intelligence/ml/test_verification_policy_evaluation.py \
+            -q --timeout=300 --tb=short
+
+      - name: Prove KCOG-01B6 immutable policy evidence and no posthoc rescoring
+        if: ${{ always() }}
+        run: |
+          pytest \
+            tests/core/intelligence/ml/test_ope_frozen_candidate_evidence.py \
+            tests/core/intelligence/ml/test_ope_zero_target_support.py \
+            tests/core/intelligence/ml/test_ope_baseline_relative_promotion.py \
+            tests/core/intelligence/ml/test_ope_reporting_provenance.py \
+            tests/core/intelligence/ml/test_verification_policy_evaluation.py \
+            tests/core/intelligence/ml/test_model_policy_evaluation.py \
+            -q --timeout=300 --tb=short
+
+      - name: Prove KCOG-01B7 durable independent review receipt integrity
+        if: ${{ always() }}
+        run: |
+          pytest \
+            tests/core/intelligence/ml/test_verification_review_receipts.py \
+            tests/core/intelligence/ml/test_verification_policy_evaluation.py \
+            tests/core/intelligence/ml/test_ope_frozen_candidate_evidence.py \
+            tests/unit/core/intelligence/ml/test_durable_outcomes.py \
+            tests/core/runtime/test_outcome_store_contract.py \
+            -q --timeout=300 --tb=short
+
+      - name: Prove KCOG-01B9 reviewer admission over frozen runtime lineage
+        if: ${{ always() }}
+        run: |
+          pytest \
+            tests/core/intelligence/ml/test_verification_review_workflow.py \
+            tests/core/intelligence/ml/test_verification_review_receipts.py \
+            tests/core/intelligence/ml/test_ope_frozen_candidate_evidence.py \
+            -q --timeout=300 --tb=short
+
+      - name: Prove KCOG-01C0 deterministic policy propensity and genuine runtime strategy lineage
+        if: ${{ always() }}
+        run: |
+          pytest \
+            tests/core/runtime/trajectory/test_learning_contracts.py \
+            tests/core/intelligence/ml/test_policy_decision_time_provenance.py \
+            tests/core/intelligence/ml/test_verification_review_workflow.py \
+            tests/core/intelligence/ml/test_ope_frozen_candidate_evidence.py \
+            -q --timeout=300 --tb=short
+
+      - name: Prove KCOG-01C1B1 scoped policy permission probe and frozen non-OPE lineage
+        if: ${{ always() }}
+        run: |
+          pytest \
+            tests/core/test_runtime_reasoning_policy.py \
+            tests/core/test_runtime_decision_pipeline.py \
+            tests/core/runtime/trajectory/test_chat_runtime_learning_lineage.py \
+            tests/core/intelligence/ml/test_verification_review_workflow.py \
+            -q --timeout=300 --tb=short
+
+      - name: Prove KCOG-01C1B2A read-only readiness and non-OPE invariants
+        if: ${{ always() }}
+        run: |
+          pytest \
+            tests/core/runtime/test_verification_alternative_readiness.py \
+            tests/core/test_runtime_decision_pipeline.py \
+            tests/core/runtime/trajectory/test_chat_runtime_learning_lineage.py \
+            -q --timeout=300 --tb=short
+
+      - name: Prove KCOG-01C1B2B1 actual selected-path receipts and non-OPE boundaries
+        if: ${{ always() }}
+        run: |
+          pytest \
+            tests/core/runtime/test_selected_strategy_execution_evidence.py \
+            tests/core/runtime/test_reasoning_provider_synthesis.py \
+            tests/core/runtime/test_outcome_store_contract.py \
+            -q --timeout=300 --tb=short
+
+      - name: Prove KCOG-01C1B2B2 isolated dual-plan scope, budget and real-receipt requirements
+        if: ${{ always() }}
+        run: |
+          python -m py_compile scripts/ci/verification_strategy_pair_live_proof.py
+          pytest tests/core/runtime/test_verification_strategy_pair_live_proof.py \
+            tests/core/runtime/test_selected_strategy_execution_evidence.py \
+            tests/core/runtime/test_reasoning_model_attribution_truth.py \
+            tests/core/runtime/test_reasoning_provider_synthesis.py \
+            -q --timeout=300 --tb=short
+
+      - name: Prove KCOG-01C1B2C3C committed strategy lineage remains non-OPE
+        if: ${{ always() }}
+        run: |
+          python -m py_compile scripts/ci/verification_strategy_durable_live_proof.py
+          pytest tests/core/runtime/test_verification_strategy_durable_live_proof.py \
+            tests/core/runtime/test_selected_strategy_execution_evidence.py \
+            -q --timeout=300 --tb=short
+
+      - name: Prove KCOG-01C1B2C2 actual async cancellation and terminal trajectory truth
+        if: ${{ always() }}
+        run: |
+          # This lightweight job does not launch PostgreSQL. Run the B2C2
+          # cancellation cases here and the complete pre-existing stream
+          # suite in Chat System Burn. Real RLS is proven separately.
+          pytest tests/core/runtime/test_chat_runtime_stream_contract.py \
+            -k b2c2 -q --timeout=300 --tb=short
+          pytest tests/core/runtime/test_conversation_runtime_gateway.py \
+            -k b2c2 -q --timeout=300 --tb=short
+          pytest tests/api_routes/test_chat_run_atomic_transcript.py \
+            -k b2c2 -q --timeout=300 --tb=short
+          pytest tests/core/runtime/trajectory/test_chat_runtime_learning_lineage.py \
+            -q --timeout=300 --tb=short
+
+      - name: Compile KCOG cognitive-state and policy boundary
+        if: ${{ always() }}
+        run: |
+          python -m py_compile \
+            src/ai_karen_engine/core/cortex/context_stages.py \
+            src/ai_karen_engine/core/runtime/decision_pipeline.py \
+            src/ai_karen_engine/core/runtime/execution_decision.py \
+            tests/core/test_cognitive_state_conflict_handoff.py
+
+      - name: Run full cognitive benchmark proof
+        if: ${{ always() }}
+        run: |
+          pytest tests/benchmarks/cognitive/test_proof_gates.py -q --timeout=300 --tb=short

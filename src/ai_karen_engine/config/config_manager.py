@@ -7,6 +7,7 @@ Kari ConfigManager
 
 import os
 import json
+import copy
 import threading
 import shutil
 from typing import Any, Callable, Dict, List, Optional, Union
@@ -16,11 +17,24 @@ from dataclasses import dataclass, field
 from dotenv import load_dotenv
 import logging
 
+from ai_karen_engine.config.web_search import build_provider_configs
+
 CONFIG_PATH = Path(
     os.getenv("KARI_CONFIG_FILE", "config_assets/config.json")
 ).absolute()
 BACKUP_PATH = CONFIG_PATH.with_suffix(".bak")
 LOCK = threading.RLock()
+
+
+def resolve_jwt_secret() -> str:
+    return (
+        os.getenv("AUTH_JWT_SECRET_KEY")
+        or os.getenv("AUTH_SECRET_KEY")
+        or os.getenv("JWT_SECRET_KEY")
+        or os.getenv("JWT_SECRET")
+        or os.getenv("SECRET_KEY")
+        or ""
+    )
 
 
 # --- Dataclass Definitions (Consolidated from core.config_manager) ---
@@ -66,20 +80,6 @@ class RedisConfig:
 
 
 @dataclass
-class VectorDBConfig:
-    """Vector database configuration."""
-
-    provider: str = "milvus"  # milvus, pinecone, weaviate
-    host: str = "ai-karen-milvus"
-    port: int = 19531
-    collection_name: str = "ai_karen_memories"
-    dimension: int = 1536
-    metric_type: str = "COSINE"
-    index_type: str = "IVF_FLAT"
-    nlist: int = 1024
-
-
-@dataclass
 class ChatConfig:
     """Chat response configuration."""
 
@@ -96,8 +96,8 @@ class LLMConfig:
     """LLM configuration."""
 
     default_provider: str = "builtin_transformers"
-    default_model: str = "/app/models/transformers/gpt2"
-    default_lightweight_model_id: str = "gpt2"
+    default_model: str = "auto"
+    default_lightweight_model_id: str = "auto"
     default_nlp_model_id: str = "distilbert-base-uncased"
     default_classifier_model_id: str = "default-classifier-model"
     models_dir: str = "models"
@@ -105,7 +105,6 @@ class LLMConfig:
     fallback_chain: List[str] = field(
         default_factory=lambda: [
             "builtin_transformers",
-            "builtin_vllm",
             "openai",
             "gemini",
             "deepseek",
@@ -116,10 +115,10 @@ class LLMConfig:
         default_factory=lambda: {
             "openai": "gpt-4o-mini",
             "deepseek": "deepseek-chat",
-            "builtin_vllm": "/models/transformers/gpt2",
-            "builtin_transformers": "/app/models/transformers/gpt2",
-            "gemini": "gemini-1.5-flash",
+            "builtin_transformers": "auto",
+            "gemini": "gemini-2.5-flash",
             "huggingface": "microsoft/DialoGPT-large",
+            "fallback": "kari-fallback-v1",
         }
     )
     task_assignments: Dict[str, Dict[str, str]] = field(
@@ -158,14 +157,7 @@ class SecurityConfig:
     """Security configuration."""
 
     jwt_secret: str = field(
-        default_factory=lambda: (
-            os.getenv("AUTH_JWT_SECRET_KEY")
-            or os.getenv("AUTH_SECRET_KEY")
-            or os.getenv("JWT_SECRET_KEY")
-            or os.getenv("JWT_SECRET")
-            or os.getenv("SECRET_KEY")
-            or "your-secret-key"
-        )
+        default_factory=resolve_jwt_secret
     )
     jwt_algorithm: str = "HS256"
     jwt_expiration: int = 3600  # seconds
@@ -187,6 +179,28 @@ class MonitoringConfig:
     metrics_port: int = 8080
     health_check_interval: int = 30
     prometheus_enabled: bool = True
+
+
+@dataclass
+class MLConfig:
+    """Machine learning configuration."""
+
+    registry_dir: str = "models/registry"
+    evaluation_dataset_version: str = "ml-eval-v1"
+    default_calibration_version: str = "calib-v1"
+    promotion_min_gain: float = 0.01
+    promotion_max_latency_ms: float = 500.0
+    promotion_max_ece: float = 0.05
+    promotion_min_samples: int = 50
+    shadow_sample_limit: int = 200
+    artifact_hash_algorithm: str = "sha256"
+    topology_enabled: bool = True
+    topology_mode: str = "shadow"
+    topology_min_confidence: float = 0.5
+    topology_feature_version: str = "topology_features_v1"
+    random_seed: int = 42
+    training_max_samples: int = 10000
+    training_test_size: float = 0.2
 
 
 @dataclass
@@ -230,14 +244,15 @@ class AIKarenConfig:
     theme: str = "dark"
     database: DatabaseConfig = field(default_factory=DatabaseConfig)
     redis: RedisConfig = field(default_factory=RedisConfig)
-    vector_db: VectorDBConfig = field(default_factory=VectorDBConfig)
     chat: ChatConfig = field(default_factory=ChatConfig)
     llm: LLMConfig = field(default_factory=LLMConfig)
     services: ServiceConfig = field(default_factory=ServiceConfig)
     security: SecurityConfig = field(default_factory=SecurityConfig)
     monitoring: MonitoringConfig = field(default_factory=MonitoringConfig)
+    ml: MLConfig = field(default_factory=MLConfig)
     web_ui: WebUIConfig = field(default_factory=WebUIConfig)
     agent_runtime: AgentRuntimeConfig = field(default_factory=AgentRuntimeConfig)
+    search: Dict[str, Any] = field(default_factory=build_provider_configs)
     expression: Dict[str, Any] = field(default_factory=dict)
     default_embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
     spacy_model: str = "en_core_web_sm"
@@ -261,8 +276,8 @@ DEFAULT_CONFIG = {
     },
     "llm": {
         "default_provider": "builtin_transformers",
-        "default_model": "/app/models/transformers/gpt2",
-        "default_lightweight_model_id": "gpt2",
+        "default_model": "auto",
+        "default_lightweight_model_id": "auto",
         "default_nlp_model_id": "distilbert-base-uncased",
         "default_classifier_model_id": "default-classifier-model",
         "models_dir": "models",
@@ -271,10 +286,10 @@ DEFAULT_CONFIG = {
         "provider_defaults": {
             "openai": "gpt-4o-mini",
             "deepseek": "deepseek-chat",
-            "builtin_vllm": "/models/transformers/gpt2",
-            "builtin_transformers": "/app/models/transformers/gpt2",
-            "gemini": "gemini-1.5-flash",
+            "builtin_transformers": "auto",
+            "gemini": "gemini-2.5-flash",
             "huggingface": "microsoft/DialoGPT-large",
+            "fallback": "kari-fallback-v1",
         },
         "task_assignments": {
             "chat": {"provider": "openai", "model": "gpt-4o-mini"},
@@ -290,6 +305,7 @@ DEFAULT_CONFIG = {
         "timeout": 30,
         "max_retries": 3,
     },
+    "search": build_provider_configs(),
     "agent_runtime": {
         "max_agent_steps": 5,
         "max_tool_invocations": 10,
@@ -305,6 +321,24 @@ DEFAULT_CONFIG = {
         "enable_agent_mode": True,
         "degraded_mode_threshold": 3,
     },
+    "ml": {
+        "registry_dir": "models/registry",
+        "evaluation_dataset_version": "ml-eval-v1",
+        "default_calibration_version": "calib-v1",
+        "promotion_min_gain": 0.01,
+        "promotion_max_latency_ms": 500.0,
+        "promotion_max_ece": 0.05,
+        "promotion_min_samples": 50,
+        "shadow_sample_limit": 200,
+        "artifact_hash_algorithm": "sha256",
+        "topology_enabled": True,
+        "topology_mode": "shadow",
+        "topology_min_confidence": 0.5,
+        "topology_feature_version": "topology_features_v1",
+        "random_seed": 42,
+        "training_max_samples": 10000,
+        "training_test_size": 0.2,
+    },
     "spacy_model": "en_core_web_sm",
     "memory": {
         "enabled": True,
@@ -317,12 +351,14 @@ DEFAULT_CONFIG = {
         "show_debug_info": False,
     },
     "expression": {
-        "active_engine": "builtin",
-        "enabled_engines": ["builtin", "openai_compatible_local"],
-        "fallback_order": ["builtin", "openai_compatible_local", "llama_cpp_server", "glm"],
+        "active_engine": "local",
+        "enabled_engines": ["local", "ollama"],
+        "fallback_order": ["local", "ollama"],
         "policies": {
             "allow_third_party": True,
-            "allow_external": False
+            "allow_external": False,
+            "allow_external_engines": False,
+            "require_admin_for_external": True
         }
     },
 }
@@ -387,13 +423,7 @@ def load_env_override(cfg: Dict[str, Any]):
         security = {}
         cfg["security"] = security
 
-    auth_secret = (
-        os.getenv("AUTH_JWT_SECRET_KEY")
-        or os.getenv("AUTH_SECRET_KEY")
-        or os.getenv("JWT_SECRET_KEY")
-        or os.getenv("JWT_SECRET")
-        or os.getenv("SECRET_KEY")
-    )
+    auth_secret = resolve_jwt_secret()
     if auth_secret:
         # Always override secret keys if present in environment
         security["jwt_secret"] = auth_secret
@@ -401,6 +431,16 @@ def load_env_override(cfg: Dict[str, Any]):
 
 
 def validate_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    # Compatibility migration: older installs stored provider settings under
+    # plugins.intelligent-search.search. Root search is now the sole authority.
+    plugins_cfg = cfg.get("plugins")
+    if isinstance(plugins_cfg, dict):
+        intelligent_search_cfg = plugins_cfg.get("intelligent-search")
+        if isinstance(intelligent_search_cfg, dict):
+            legacy_search = intelligent_search_cfg.pop("search", None)
+            if "search" not in cfg and isinstance(legacy_search, dict):
+                cfg["search"] = legacy_search
+
     # You can add Pydantic or marshmallow for full schema; basic fallback:
     for k, v in DEFAULT_CONFIG.items():
         if k not in cfg:
@@ -409,20 +449,77 @@ def validate_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
             for subk, subv in v.items():
                 if subk not in cfg[k]:
                     cfg[k][subk] = subv
+
+    llm_cfg = cfg.get("llm")
+    if isinstance(llm_cfg, dict):
+        provider_defaults = llm_cfg.get("provider_defaults")
+        if isinstance(provider_defaults, dict):
+            legacy_defaults = {
+                "builtin_transformers": {
+                    "gpt2",
+                    "models/transformers/gpt2",
+                    "/models/transformers/gpt2",
+                    "/app/models/transformers/gpt2",
+                },
+            }
+            for provider_name, legacy_values in legacy_defaults.items():
+                current_value = provider_defaults.get(provider_name)
+                if isinstance(current_value, str) and current_value.strip() in legacy_values:
+                    provider_defaults[provider_name] = "auto"
+
+            if provider_defaults.get("fallback") == "gpt2":
+                provider_defaults["fallback"] = "kari-fallback-v1"
+
+        legacy_models = {
+            "gpt2",
+            "models/transformers/gpt2",
+            "/models/transformers/gpt2",
+            "/app/models/transformers/gpt2",
+        }
+        default_model = llm_cfg.get("default_model")
+        if isinstance(default_model, str) and default_model.strip() in legacy_models:
+            llm_cfg["default_model"] = "auto"
+
+        lightweight_model = llm_cfg.get("default_lightweight_model_id")
+        if isinstance(lightweight_model, str) and lightweight_model.strip() in legacy_models:
+            llm_cfg["default_lightweight_model_id"] = "auto"
+
     return cfg
+
+
+def _resolve_config_values(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    # Normalize legacy/default structure before applying runtime overrides.
+    cfg = validate_config(cfg)
+    load_env_override(cfg)
+    return validate_config(cfg)
+
+
+def read_config_snapshot() -> Dict[str, Any]:
+    """Resolve the current atomically published config without writes or observers.
+
+    Persistence guards must not acquire LOCK while another thread may hold it
+    and notify a registry observer. A file replacement presents either complete
+    version; malformed or unreadable content propagates to the caller.
+    """
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except FileNotFoundError:
+        raw = copy.deepcopy(DEFAULT_CONFIG)
+    return _resolve_config_values(raw)
 
 
 def load_config() -> Dict[str, Any]:
     with LOCK:
         if not CONFIG_PATH.exists():
-            cfg = DEFAULT_CONFIG.copy()
-            atomic_write(CONFIG_PATH, cfg)
-            notify_observers(cfg)
-            return cfg
-        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-            cfg = json.load(f)
-        load_env_override(cfg)
-        cfg = validate_config(cfg)
+            persisted_cfg = copy.deepcopy(DEFAULT_CONFIG)
+            atomic_write(CONFIG_PATH, persisted_cfg)
+
+            # Runtime environment values are not materialized in the file.
+            cfg = _resolve_config_values(copy.deepcopy(persisted_cfg))
+        else:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                cfg = _resolve_config_values(json.load(f))
         notify_observers(cfg)
         return cfg
 
@@ -445,10 +542,6 @@ def _create_config_object(config_dict: Dict[str, Any]) -> AIKarenConfig:
         )
     if "redis" in data:
         data["redis"] = RedisConfig(**_filter_kwargs(RedisConfig, data["redis"]))
-    if "vector_db" in data:
-        data["vector_db"] = VectorDBConfig(
-            **_filter_kwargs(VectorDBConfig, data["vector_db"])
-        )
 
     if "llm" in data:
         llm_data = data["llm"].copy()
@@ -466,6 +559,8 @@ def _create_config_object(config_dict: Dict[str, Any]) -> AIKarenConfig:
         data["monitoring"] = MonitoringConfig(
             **_filter_kwargs(MonitoringConfig, data["monitoring"])
         )
+    if "ml" in data:
+        data["ml"] = MLConfig(**_filter_kwargs(MLConfig, data["ml"]))
     if "web_ui" in data:
         data["web_ui"] = WebUIConfig(**_filter_kwargs(WebUIConfig, data["web_ui"]))
 
@@ -590,19 +685,72 @@ def get_llm_config() -> Dict[str, Any]:
     return cfg.get("llm", DEFAULT_CONFIG["llm"])
 
 
+def _resolve_builtin_transformers_default_model(llm: Dict[str, Any]) -> str:
+    """Resolve a real local model path for builtin transformers when set to auto.
+
+    The legacy gpt2 fallback is intentionally avoided here so built-in
+    Transformers can warm against an actually present local model.
+    """
+    env_override = (os.getenv("KARI_TRANSFORMERS_DEFAULT_MODEL") or "").strip()
+    if env_override:
+        candidate = Path(env_override)
+        return str(candidate) if candidate.exists() else env_override
+
+    provider_defaults = llm.get("provider_defaults", {})
+    configured = provider_defaults.get("builtin_transformers")
+    legacy_values = {
+        "gpt2",
+        "models/transformers/gpt2",
+        "/models/transformers/gpt2",
+        "/app/models/transformers/gpt2",
+    }
+    if isinstance(configured, str):
+        value = configured.strip()
+        if value and value not in {"auto", *legacy_values}:
+            candidate = Path(value)
+            return str(candidate) if candidate.exists() else value
+
+    transformers_dir = Path(llm.get("transformers_dir", "models/transformers"))
+    if not transformers_dir.is_absolute():
+        transformers_dir = Path.cwd() / transformers_dir
+
+    candidates = [
+        transformers_dir / "gpt2",
+        transformers_dir / "Qwen--Qwen3.5-0.8B",
+        transformers_dir / "deepseek-ai--DeepSeek-R1-Distill-Qwen-1.5B",
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return str(candidate)
+
+    return "auto"
+
+
 def get_default_model(provider: str = "") -> str:
     """Get the default model for a provider, or the system default.
 
     Args:
-        provider: Optional provider name (e.g. 'builtin_vllm', 'openai').
+        provider: Optional provider name (e.g. 'openai').
                   If None, returns the system-wide default model.
     """
     llm = get_llm_config()
     if provider:
-        return llm.get("provider_defaults", {}).get(
-            provider, llm.get("default_model", "Phi-3-mini-4k-instruct-q4.gguf")
-        )
-    return llm.get("default_model", "Phi-3-mini-4k-instruct-q4.gguf")
+        provider_defaults = llm.get("provider_defaults", {})
+        if provider == "builtin_transformers":
+            return _resolve_builtin_transformers_default_model(llm)
+        value = provider_defaults.get(provider, llm.get("default_model", "auto"))
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped in {
+                "gpt2",
+                "models/transformers/gpt2",
+                "/models/transformers/gpt2",
+                "/app/models/transformers/gpt2",
+            }:
+                return "auto"
+            return stripped or llm.get("default_model", "auto")
+        return value
+    return llm.get("default_model", "auto")
 
 
 def get_default_provider() -> str:
@@ -619,7 +767,7 @@ def get_fallback_chain() -> list:
     """Get the ordered fallback chain of providers."""
     return get_llm_config().get(
         "fallback_chain",
-        ["builtin_transformers", "builtin_vllm", "openai", "gemini", "deepseek", "huggingface"],
+        ["builtin_transformers", "openai", "gemini", "deepseek", "huggingface"],
     )
 
 
@@ -672,6 +820,77 @@ def is_non_streaming_enabled() -> bool:
     return chat_cfg.get("non_streaming_enabled", True)
 
 
+def get_ml_config() -> Dict[str, Any]:
+    """Get the full ML configuration section."""
+    cfg = load_config()
+    return cfg.get("ml", DEFAULT_CONFIG["ml"])
+
+
+def get_ml_registry_dir() -> str:
+    """Get the ML model registry directory."""
+    return get_ml_config().get("registry_dir", "models/registry")
+
+
+def get_ml_promotion_min_gain() -> float:
+    """Get the minimum F1 gain required for promotion."""
+    return float(get_ml_config().get("promotion_min_gain", 0.01))
+
+
+def get_ml_promotion_max_latency_ms() -> float:
+    """Get the maximum allowed p95 latency for promotion."""
+    return float(get_ml_config().get("promotion_max_latency_ms", 500.0))
+
+
+def get_ml_promotion_max_ece() -> float:
+    """Get the maximum allowed calibration error for promotion."""
+    return float(get_ml_config().get("promotion_max_ece", 0.05))
+
+
+def get_ml_promotion_min_samples() -> int:
+    """Get the minimum evaluation samples required for promotion."""
+    return int(get_ml_config().get("promotion_min_samples", 50))
+
+
+def get_ml_shadow_sample_limit() -> int:
+    """Get the maximum number of shadow evaluation samples."""
+    return int(get_ml_config().get("shadow_sample_limit", 200))
+
+
+def get_ml_topology_enabled() -> bool:
+    """Get whether ML topology prediction is enabled."""
+    return bool(get_ml_config().get("topology_enabled", True))
+
+
+def get_ml_topology_mode() -> str:
+    """Get the ML topology prediction mode (shadow/active)."""
+    return str(get_ml_config().get("topology_mode", "shadow"))
+
+
+def get_ml_topology_min_confidence() -> float:
+    """Get the minimum confidence threshold for ML topology predictions."""
+    return float(get_ml_config().get("topology_min_confidence", 0.5))
+
+
+def get_ml_topology_feature_version() -> str:
+    """Get the feature version for topology prediction."""
+    return str(get_ml_config().get("topology_feature_version", "topology_features_v1"))
+
+
+def get_ml_random_seed() -> int:
+    """Get the random seed for ML training."""
+    return int(get_ml_config().get("random_seed", 42))
+
+
+def get_ml_training_max_samples() -> int:
+    """Get the maximum number of training samples."""
+    return int(get_ml_config().get("training_max_samples", 10000))
+
+
+def get_ml_training_test_size() -> float:
+    """Get the test set size ratio for training."""
+    return float(get_ml_config().get("training_test_size", 0.2))
+
+
 __all__ = [
     "load_config",
     "save_config",
@@ -702,6 +921,20 @@ __all__ = [
     "is_streaming_enabled",
     "get_chat_streaming_transport",
     "is_non_streaming_enabled",
+    "get_ml_config",
+    "get_ml_registry_dir",
+    "get_ml_promotion_min_gain",
+    "get_ml_promotion_max_latency_ms",
+    "get_ml_promotion_max_ece",
+    "get_ml_promotion_min_samples",
+    "get_ml_shadow_sample_limit",
+    "get_ml_topology_enabled",
+    "get_ml_topology_mode",
+    "get_ml_topology_min_confidence",
+    "get_ml_topology_feature_version",
+    "get_ml_random_seed",
+    "get_ml_training_max_samples",
+    "get_ml_training_test_size",
     "config_manager",
     "get_config",
     "reload",
@@ -710,10 +943,10 @@ __all__ = [
     "ChatConfig",
     "DatabaseConfig",
     "RedisConfig",
-    "VectorDBConfig",
     "ServiceConfig",
     "SecurityConfig",
     "MonitoringConfig",
+    "MLConfig",
     "WebUIConfig",
     "AgentRuntimeConfig",
     "Environment",
@@ -731,6 +964,15 @@ class ConfigManager:
 
     def get_config(self):
         return load_config()
+
+    def update_config(self, update: Dict[str, Any]) -> Dict[str, Any]:
+        return update_config(update)
+
+    def save_config(self, cfg: Optional[Dict[str, Any]] = None):
+        if cfg is not None:
+            save_config(cfg)
+        else:
+            save_config(load_config())
 
     def get_config_value(self, section: str, key: str = None, default=None):
         """Get a config value from a section, with optional key and default"""
@@ -803,7 +1045,7 @@ class ConfigManager:
         # Ensure default fallback uses the built-in runtime provider IDs.
         return config.get("llm_providers", {}).get(
             "fallback_hierarchy",
-            ["builtin_transformers", "builtin_vllm", "openai", "gemini", "deepseek", "huggingface"],
+            ["builtin_transformers", "openai", "gemini", "deepseek", "huggingface"],
         )
 
     def get_plugins_config(self):

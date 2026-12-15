@@ -1,0 +1,30 @@
+-r base.txt
+
+# Focused runtime/auth/memory contract surface used by CI proofs.
+numpy
+jsonschema
+SQLAlchemy[asyncio]
+asyncpg
+psycopg[binary]
+psycopg2-binary
+PyJWT
+bcrypt
+argon2-cffi
+structlog
+cryptography==47.0.0
+PyYAML
+python-dotenv
+prometheus_client
+fastapi==0.136.1
+python-multipart
+httpx==0.28.1
+aiohttp
+aiofiles
+bs4
+openai==2.32.0
+requests
+tenacity
+redis
+fakeredis
+# Real Supabase Storage SDK signing and origin-bound transport proof.
+supabase==2.32.0

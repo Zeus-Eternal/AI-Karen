@@ -1,18 +1,23 @@
 """
 Agent Orchestrator Service
 
-This service provides agent management and orchestration capabilities including:
-- Agent lifecycle management
-- Task routing and distribution
-- Agent coordination and communication
-- Memory integration
-- AI reasoning capabilities
+.. deprecated::
+    The legacy agent orchestrator is deprecated. Use ``ai_karen_engine.agent_medusa``
+    and ``ai_karen_engine.core.runtime`` for canonical multi-agent execution.
 """
 
 import asyncio
 import logging
 import uuid
+import warnings
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
+
+warnings.warn(
+    "ai_karen_engine.agents.agent_orchestrator is deprecated. "
+    "Use ai_karen_engine.agent_medusa and ai_karen_engine.core.runtime instead.",
+    DeprecationWarning,
+    stacklevel=2,
+)
 from datetime import datetime, timedelta
 from enum import Enum
 
@@ -487,33 +492,12 @@ class AgentOrchestrator(BaseService):
 
             elif service_name == "memory_service":
                 try:
-                    from ai_karen_engine.core.memory.unified_memory_service import (
-                        UnifiedMemoryService,
-                    )
-                    from ai_karen_engine.core.model_runtime.embedding_manager import EmbeddingManager
-                    from ai_karen_engine.core.model_runtime.milvus_client import MilvusClient
-                    from ai_karen_engine.database.client import (
-                        MultiTenantPostgresClient,
+                    from ai_karen_engine.core.memory.service_factory import (
+                        create_unified_memory_service,
                     )
 
-                    # These would normally be injected via dependency injection
-                    # For now, we'll create placeholder instances
-                    db_client = None  # Would be injected
-                    milvus_client = None  # Would be injected
-                    embedding_manager = None  # Would be injected
-
-                    if all([db_client, milvus_client, embedding_manager]):
-                        service = UnifiedMemoryService(
-                            db_client=db_client,
-                            milvus_client=milvus_client,
-                            embedding_manager=embedding_manager,
-                        )
-                        logger.info("UnifiedMemoryService discovered and initialized")
-                    else:
-                        logger.warning(
-                            "UnifiedMemoryService dependencies not available"
-                        )
-                        return None
+                    service = create_unified_memory_service()
+                    logger.info("UnifiedMemoryService discovered and initialized")
                 except ImportError:
                     logger.warning("Memory service not available for discovery")
                     return None

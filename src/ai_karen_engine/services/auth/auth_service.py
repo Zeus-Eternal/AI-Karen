@@ -7,25 +7,31 @@ user management, session management, and token validation.
 
 import asyncio
 import hashlib
+import hmac
+import json
 import os
 import secrets
 import time
 import uuid
+import weakref
+import threading
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional, Tuple, AsyncGenerator
+from typing import Any, Dict, List, Optional, Tuple, AsyncGenerator, Callable
 from dataclasses import dataclass, field
 from enum import Enum
 from contextvars import ContextVar
 import jwt
 import bcrypt
-from sqlalchemy import select, func
+from sqlalchemy import select, func, text, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ai_karen_engine.core.services.base import BaseService, ServiceConfig
+from ai_karen_engine.core.services.base import BaseService
 from ai_karen_engine.core.logging import get_logger
 from ai_karen_engine.database.client import MultiTenantPostgresClient
 from ai_karen_engine.database.models import AuthUser, AuthSession, Tenant
+from ai_karen_engine.database.models.session_security import AuthRefreshTokenHistory
+from ai_karen_engine.services.auth.config import AuthConfig, load_auth_config
 
 logger = get_logger(__name__)
 
@@ -34,9 +40,15 @@ _db_session_ctx: ContextVar[Optional[AsyncSession]] = ContextVar(
     "auth_db_session", default=None
 )
 
+# Stable PostgreSQL advisory-lock key for the one-time first-admin bootstrap.
+_FIRST_ADMIN_BOOTSTRAP_LOCK_KEY = 1262571077
+
+
+class AccountCreationError(ValueError):
+    """Safe, expected account creation rejection."""
+
 
 class UserRole(str, Enum):
-    # ... (rest of the class)
     """User role enumeration."""
 
     USER = "user"
@@ -75,7 +87,7 @@ class UserAccount:
     locked_until: Optional[datetime] = None
     failed_login_attempts: int = 0
     preferences: Dict[str, Any] = field(default_factory=dict)
-    tenant_id: str = "default"
+    tenant_id: str = ""
     metadata: Dict[str, Any] = field(default_factory=dict)
 
 
@@ -96,50 +108,56 @@ class Session:
     is_active: bool = True
     metadata: Dict[str, Any] = field(default_factory=dict)
 
+@dataclass(frozen=True, repr=False, eq=False)
+class _IssuedSessionWitness:
+    """Issuer-sealed, non-executable session authority."""
 
-class AuthConfig(ServiceConfig):
-    """Authentication configuration."""
-
-    name: str = "auth_service"
-    version: str = "1.0.0"
-    jwt_secret_key: str = "change-me-in-production"
-    jwt_algorithm: str = "HS256"
-    access_token_expire_minutes: int = 480  # 8 hours instead of 30 minutes
-    refresh_token_expire_days: int = 30    # 30 days instead of 7 days
-    password_min_length: int = 8
-    password_require_complexity: bool = True
-    max_failed_login_attempts: int = 5
-    account_lockout_minutes: int = 30
-    session_timeout_hours: int = 168  # 7 days instead of 24 hours
-    enable_two_factor: bool = True
-    bcrypt_rounds: int = 12
+    session_id: str
+    user_id: str
+    tenant_id: str
+    access_token_digest: str
+    mac: str
 
 
 class AuthService(BaseService):
-    """
-    Authentication Service for CoPilot Architecture.
+    """Canonical authentication service.
 
-    This service provides comprehensive authentication functionality including
-    user management, session management, and token validation.
+    Database state is authoritative for users and sessions. The service is not
+    considered initialized until configuration validation and the migration-owned
+    auth schema preflight have both succeeded.
     """
 
-    def __init__(self, config: Optional[AuthConfig] = None):
+    def __init__(self, config: Optional[AuthConfig] = None) -> None:
         """Initialize the Authentication Service."""
-        super().__init__(config or AuthConfig())
+        self._config = config if config is not None else load_auth_config()
+        super().__init__(self._config)
         self._initialized = False
         self._tables_ensured = False
         self._lock: Optional[asyncio.Lock] = None
 
-        # Database session will be injected
-        self._db_session: Optional[AsyncSession] = None
+        # Request database sessions are context-local, never singleton attributes.
         self._db_client: Optional[MultiTenantPostgresClient] = None
 
-        # Thread-safe data structures
+        # Bounded runtime caches (optimization only; database is the authority)
         self._active_sessions: Dict[str, Session] = {}
         self._user_cache: Dict[str, UserAccount] = {}
+        self._runtime_witness_key = secrets.token_bytes(32)
 
-        # Load configuration from environment
-        self._load_config_from_env()
+        logger.debug(
+            "AuthService initialized with environment=%s, jwt_algorithm=%s",
+            self._config.environment.value,
+            self._config.jwt_algorithm,
+        )
+
+    @property
+    def config(self) -> AuthConfig:
+        """Return the authenticated configuration."""
+        return self._config
+
+    @config.setter
+    def config(self, value: AuthConfig) -> None:
+        """Set the configuration from BaseService initialization."""
+        self._config = value
 
     @property
     def lock(self) -> asyncio.Lock:
@@ -148,72 +166,12 @@ class AuthService(BaseService):
             self._lock = asyncio.Lock()
         return self._lock
 
-    def _load_config_from_env(self) -> None:
-        """Load configuration from environment variables."""
-        auth_secret = (
-            os.getenv("AUTH_JWT_SECRET_KEY")
-            or os.getenv("AUTH_SECRET_KEY")
-            or os.getenv("JWT_SECRET_KEY")
-            or os.getenv("JWT_SECRET")
-            or os.getenv("SECRET_KEY")
-        )
-        if auth_secret:
-            self.config.jwt_secret_key = auth_secret
-
-        # Fall back to ConfigManager for consistent secret management
-        try:
-            from ai_karen_engine.config.config_manager import get_config
-
-            cfg = get_config()
-            if not auth_secret:
-                # Priority 1: security.jwt_secret
-                if (
-                    hasattr(cfg, "security")
-                    and cfg.security.jwt_secret
-                    and cfg.security.jwt_secret != "your-secret-key"
-                ):
-                    self.config.jwt_secret_key = cfg.security.jwt_secret
-                # Priority 2: auth.secret_key
-                elif (
-                    hasattr(cfg, "auth")
-                    and hasattr(cfg.auth, "secret_key")
-                    and cfg.auth.secret_key
-                    and cfg.auth.secret_key != "changeme"
-                ):
-                    self.config.jwt_secret_key = cfg.auth.secret_key
-        except Exception:
-            pass
-
-        if "AUTH_JWT_ALGORITHM" in os.environ:
-            self.config.jwt_algorithm = os.environ["AUTH_JWT_ALGORITHM"]
-
-        if "AUTH_ACCESS_TOKEN_EXPIRE_MINUTES" in os.environ:
-            self.config.access_token_expire_minutes = int(
-                os.environ["AUTH_ACCESS_TOKEN_EXPIRE_MINUTES"]
-            )
-
-        if "AUTH_REFRESH_TOKEN_EXPIRE_DAYS" in os.environ:
-            self.config.refresh_token_expire_days = int(
-                os.environ["AUTH_REFRESH_TOKEN_EXPIRE_DAYS"]
-            )
-
-        if "AUTH_PASSWORD_MIN_LENGTH" in os.environ:
-            self.config.password_min_length = int(
-                os.environ["AUTH_PASSWORD_MIN_LENGTH"]
-            )
-
-        if "AUTH_MAX_FAILED_LOGIN_ATTEMPTS" in os.environ:
-            self.config.max_failed_login_attempts = int(
-                os.environ["AUTH_MAX_FAILED_LOGIN_ATTEMPTS"]
-            )
-
-        if "AUTH_ACCOUNT_LOCKOUT_MINUTES" in os.environ:
-            self.config.account_lockout_minutes = int(
-                os.environ["AUTH_ACCOUNT_LOCKOUT_MINUTES"]
-            )
+    def _validate_config(self) -> None:
+        """Validate auth configuration using the canonical AuthConfig contract."""
+        self._config.validate()
 
     async def initialize(self) -> None:
-        """Initialize the Authentication Service."""
+        """Initialize auth only after durable schema readiness is established."""
         if self._initialized:
             return
 
@@ -230,64 +188,58 @@ class AuthService(BaseService):
 
             self._initializing_task = current_task
             try:
-                # Validate configuration
                 self._validate_config()
-
-                # Mark as initialized immediately after config validation
-                # but before potentially slow DB operations
-                self._initialized = True
-                logger.info("Authentication Service initialized (config validated)")
-
-                # Initialize database tables if needed - now non-blocking for initialization status
-                logger.info("Ensuring database tables exist...")
+                logger.info("Verifying migration-owned authentication schema")
                 await self._ensure_database_tables()
 
+                self._initialized = True
                 logger.info("Authentication Service fully ready")
-            except Exception as e:
+            except Exception as exc:
+                self._initialized = False
+                self._tables_ensured = False
                 logger.error(
-                    f"Failed to initialize Authentication Service: {e}", exc_info=True
+                    "Failed to initialize Authentication Service: %s",
+                    exc,
+                    exc_info=True,
                 )
-                # Ensure we don't leave it in a partially initialized state that blocks others
                 raise RuntimeError(
-                    f"Authentication Service initialization failed: {e}"
-                ) from e
+                    f"Authentication Service initialization failed: {exc}"
+                ) from exc
             finally:
                 self._initializing_task = None
 
-    def _validate_config(self) -> None:
-        """Validate configuration parameters."""
-        if (
-            not self.config.jwt_secret_key
-            or self.config.jwt_secret_key == "change-me-in-production"
-        ):
-            logger.warning(
-                "JWT secret key is not configured properly. Please set AUTH_JWT_SECRET_KEY environment variable."
-            )
-
-        if self.config.password_min_length < 8:
-            logger.warning(
-                "Password minimum length is less than 8 characters. This is not recommended."
-            )
-
-        if self.config.max_failed_login_attempts < 3:
-            logger.warning(
-                "Maximum failed login attempts is less than 3. This may reduce security."
-            )
-
     async def _ensure_database_tables(self) -> None:
-        """Ensure database tables exist."""
+        """Verify migration-owned auth tables exist; never create schema at runtime."""
         if self._tables_ensured:
             return
 
+        required = {
+            "tenants",
+            "auth_users",
+            "auth_sessions",
+            "auth_refresh_token_history",
+        }
         try:
             client = self._get_db_client()
-            await client.create_tables_async()
+            async with client.get_async_session() as session:
+                result = await session.execute(
+                    text(
+                        "SELECT table_name FROM information_schema.tables "
+                        "WHERE table_schema = 'public' AND table_name = ANY(:tables)"
+                    ),
+                    {"tables": list(required)},
+                )
+                present = {str(row[0]) for row in result.fetchall()}
+            missing = required - present
+            if missing:
+                raise RuntimeError(
+                    "Missing migration-owned auth tables: " + ", ".join(sorted(missing))
+                )
             self._tables_ensured = True
-            logger.info("Database tables verified/created successfully")
+            logger.info("Migration-owned auth tables verified")
         except Exception as e:
-            logger.error(f"Failed to ensure database tables: {e}")
-            # Don't re-raise here to allow service to start even if DB is not ready
-            # though it might fail later.
+            logger.error("Auth schema preflight failed: %s", e)
+            raise RuntimeError("AuthService database preflight failed") from e
 
     def set_db_session(self, session: AsyncSession) -> None:
         """Set the database session for the current execution context."""
@@ -314,7 +266,7 @@ class AuthService(BaseService):
         session: AsyncSession,
         tenant_identifier: Optional[str],
     ) -> Optional[uuid.UUID]:
-        """Resolve tenant identifier to UUID, if available."""
+        """Resolve a configured tenant UUID or slug without inventing scope."""
         if not tenant_identifier:
             return None
         try:
@@ -329,9 +281,7 @@ class AuthService(BaseService):
         if tenant:
             return tenant.id
 
-        logger.warning(
-            "Unknown tenant identifier '%s'; using default tenant", tenant_identifier
-        )
+        logger.warning("Unknown tenant identifier '%s'; refusing tenant assignment", tenant_identifier)
         return None
 
     def _build_user_account(self, auth_user: AuthUser) -> UserAccount:
@@ -347,7 +297,7 @@ class AuthService(BaseService):
             username=auth_user.username or "",
             full_name=auth_user.full_name or "",
             password_hash=auth_user.password_hash,
-            tenant_id=str(auth_user.tenant_id) if auth_user.tenant_id else "default",
+            tenant_id=str(auth_user.tenant_id) if auth_user.tenant_id else "",
             roles=list(auth_user.roles or []),
             preferences=auth_user.preferences or {},
             is_verified=auth_user.is_verified,
@@ -360,6 +310,27 @@ class AuthService(BaseService):
             status=status,
         )
 
+    async def lock_user_account_in_transaction(
+        self, *, user_id: str, tenant_id: str, db_session: AsyncSession,
+    ) -> Optional[UserAccount]:
+        """Read current account authority under a caller-owned PostgreSQL row lock.
+
+        This is an account fence, not a session witness or an execution grant.
+        The caller must check entitlement and retain the transaction through
+        admission. Match the account-first ordering of session revocation.
+        """
+        if not db_session.in_transaction() or db_session.get_bind().dialect.name != "postgresql":
+            raise RuntimeError("Account authorization requires an active PostgreSQL transaction")
+        actor = uuid.UUID(user_id)
+        tenant = uuid.UUID(tenant_id)
+        result = await db_session.execute(
+            select(AuthUser).where(
+                AuthUser.user_id == actor, AuthUser.tenant_id == tenant,
+            ).with_for_update().execution_options(populate_existing=True)
+        )
+        row = result.scalar_one_or_none()
+        return self._build_user_account(row) if row is not None else None
+
     async def _persist_auth_session(
         self,
         user_id: str,
@@ -369,14 +340,12 @@ class AuthService(BaseService):
         user_agent: str,
         device_fingerprint: str,
     ) -> None:
-        """Persist a session record to the database when possible."""
+        """Commit the access/refresh session before returning login credentials."""
         try:
             user_uuid = uuid.UUID(str(user_id))
-        except ValueError:
-            logger.warning(
-                "Skipping DB session persistence; invalid user id: %s", user_id
-            )
-            return
+        except ValueError as exc:
+            logger.warning("Refusing session persistence for invalid user id")
+            raise RuntimeError("Invalid durable session owner") from exc
 
         try:
             async with self._session_scope() as db_session:
@@ -394,8 +363,13 @@ class AuthService(BaseService):
                     )
                 )
                 await db_session.flush()
-        except Exception as e:
-            logger.error("Failed to persist session to database: %s", e)
+                # Yield-based request dependencies may finalize after the HTTP
+                # response starts. A login must not send JWTs before the durable
+                # session commit succeeds, including the first-run admin case.
+                await db_session.commit()
+        except Exception as exc:
+            logger.exception("Failed to persist authentication session")
+            raise RuntimeError("Durable session persistence unavailable") from exc
 
     async def authenticate_user(
         self,
@@ -405,28 +379,14 @@ class AuthService(BaseService):
         ip_address: str = "unknown",
         user_agent: str = "",
     ) -> Tuple[Optional[UserAccount], Optional[str], Optional[str]]:
-        """
-        Authenticate a user with username/email and password.
-
-        Args:
-            login_identifier: User username or email
-            password: User password
-            ip_address: IP address of the client
-            user_agent: User agent string
-
-        Returns:
-            Tuple of (user, access_token, refresh_token) or (None, None, None) if authentication fails
-        """
+        """Authenticate a user with durable user, session, and tenant authority."""
         if not self._initialized:
             logger.info(
                 "AuthService not initialized, performing lazy initialization..."
             )
             await self.initialize()
 
-        # Note: _db_session check removed - method handles None case with temporary client
-
         try:
-            # Get user by identifier (supports both username and email)
             user = await self.get_user(login_identifier)
             if not user:
                 logger.warning(
@@ -434,51 +394,43 @@ class AuthService(BaseService):
                 )
                 return None, None, "Invalid credentials"
 
-            # Check if account is locked
             if user.status == UserStatus.LOCKED:
                 if user.locked_until and user.locked_until > datetime.utcnow():
                     logger.warning(
                         "Authentication failed: account locked - %s", login_identifier
                     )
                     return None, None, "Account locked"
-                else:
-                    # Account lockout has expired, unlock it
-                    await self._unlock_user_account(user.id)
+                await self._unlock_user_account(user.id)
 
-            # Check if account is active
             if user.status != UserStatus.ACTIVE:
                 logger.warning(
                     "Authentication failed: account not active - %s", login_identifier
                 )
                 return None, None, "Account inactive"
 
-            # Verify password
             if not self._verify_password(password, user.password_hash):
-                # Increment failed login attempts
                 await self._increment_failed_login_attempts(user.id)
                 logger.warning(
                     "Authentication failed: invalid password - %s", login_identifier
                 )
                 return None, None, "Invalid credentials"
 
-            # Check if email is verified
             if not user.is_verified:
                 logger.warning(
                     "Authentication failed: email not verified - %s", login_identifier
                 )
                 return None, None, "Email not verified"
 
-            # Reset failed login attempts on successful authentication
-            await self._reset_failed_login_attempts(user.id)
+            if not user.tenant_id:
+                logger.error("Authentication refused for user without durable tenant: %s", user.id)
+                return None, None, "Tenant context unavailable"
 
-            # Update last login
+            await self._reset_failed_login_attempts(user.id)
             await self._update_last_login(user.id)
 
-            # Generate tokens
             access_token = self._generate_access_token(user)
             refresh_token = self._generate_refresh_token()
 
-            # Create session
             device_fingerprint = self._generate_device_fingerprint(
                 user_agent, ip_address
             )
@@ -494,9 +446,10 @@ class AuthService(BaseService):
                 device_fingerprint=device_fingerprint,
             )
 
-            # Store session
-            self._active_sessions[session.id] = session
-
+            # An unpersisted token must never be returned as an authenticated
+            # session. Request-scoped database commit remains the transaction
+            # authority; an unavailable DB refuses login instead of falling
+            # back to in-memory sessions.
             await self._persist_auth_session(
                 user_id=user.id,
                 access_token=access_token,
@@ -505,6 +458,7 @@ class AuthService(BaseService):
                 user_agent=user_agent,
                 device_fingerprint=device_fingerprint,
             )
+            self._active_sessions[session.id] = session
 
             logger.info("User authenticated successfully - %s", login_identifier)
             return user, access_token, refresh_token
@@ -512,6 +466,69 @@ class AuthService(BaseService):
         except Exception as e:
             logger.error("Error authenticating user: %s", e)
             return None, None, "Authentication failed"
+
+    async def create_user_in_transaction(
+        self,
+        session: AsyncSession,
+        email: str,
+        password: str,
+        full_name: str,
+        *,
+        username: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+        roles: Optional[List[UserRole]] = None,
+        is_verified: bool = False,
+    ) -> UserAccount:
+        """Stage a validated account in the caller's transaction.
+
+        The trusted server-side transaction owner must authorize the operation,
+        commit or roll back, and publish any success receipt. This method never
+        commits, logs success, or publishes an uncommitted account to a cache.
+        """
+        if not self._initialized:
+            await self.initialize()
+
+        if not self._validate_email(email):
+            raise AccountCreationError("Invalid email address")
+
+        password_error = self._validate_password(password)
+        if password_error:
+            raise AccountCreationError(password_error)
+
+        existing_user = await session.execute(
+            select(AuthUser).where(AuthUser.email == email)
+        )
+        if existing_user.scalar_one_or_none():
+            raise AccountCreationError("User with this email already exists")
+
+        password_hash = self._hash_password(password)
+        resolved_tenant_id = await self._resolve_tenant_id(session, tenant_id)
+        if tenant_id and resolved_tenant_id is None:
+            raise AccountCreationError("Tenant not found")
+
+        roles_payload = [
+            role.value if isinstance(role, UserRole) else str(role)
+            for role in (roles or [UserRole.USER])
+        ]
+        auth_user = AuthUser(
+            user_id=uuid.uuid4(),
+            email=email,
+            username=username or email.split("@")[0],
+            full_name=full_name,
+            password_hash=password_hash,
+            tenant_id=resolved_tenant_id,
+            roles=roles_payload,
+            preferences={},
+            is_verified=is_verified,
+            is_active=True,
+        )
+        session.add(auth_user)
+        await session.flush()
+
+        user = self._build_user_account(auth_user)
+        if not is_verified:
+            user.status = UserStatus.PENDING_VERIFICATION
+        return user
 
     async def create_user(
         self,
@@ -524,163 +541,110 @@ class AuthService(BaseService):
         roles: Optional[List[UserRole]] = None,
         is_verified: bool = False,
     ) -> Tuple[Optional[UserAccount], Optional[str]]:
-        """
-        Create a new user.
-
-        Args:
-            email: User email
-            password: User password
-            full_name: User full name
-            username: Username (optional, defaults to email prefix)
-            roles: List of user roles
-            is_verified: Whether the user is verified
-
-        Returns:
-            Tuple of (user, error) or (None, error_message) if creation fails
-        """
+        """Create a user using the supplied durable tenant when provided."""
         if not self._initialized:
             await self.initialize()
 
-        # Note: _db_session check removed - method handles None case with temporary client
-
         try:
-            # Validate email
-            if not self._validate_email(email):
-                return None, "Invalid email address"
-
-            # Validate password
-            password_error = self._validate_password(password)
-            if password_error:
-                return None, password_error
-
+            owns_transaction = _db_session_ctx.get() is None
             async with self._session_scope() as session:
-                # Check if user already exists
-                existing_user = await session.execute(
-                    select(AuthUser).where(AuthUser.email == email)
-                )
-                if existing_user.scalar_one_or_none():
-                    return None, "User with this email already exists"
-
-                # Hash password
-                password_hash = self._hash_password(password)
-
-                resolved_tenant_id = await self._resolve_tenant_id(session, tenant_id)
-                roles_payload = [
-                    role.value if isinstance(role, UserRole) else str(role)
-                    for role in (roles or [UserRole.USER])
-                ]
-
-                auth_user = AuthUser(
-                    user_id=uuid.uuid4(),
+                user = await self.create_user_in_transaction(
+                    session,
                     email=email,
-                    username=username or email.split("@")[0],
+                    password=password,
                     full_name=full_name,
-                    password_hash=password_hash,
-                    tenant_id=resolved_tenant_id,
-                    roles=roles_payload,
-                    preferences={},
+                    username=username,
+                    tenant_id=tenant_id,
+                    roles=roles,
                     is_verified=is_verified,
-                    is_active=True,
                 )
-                session.add(auth_user)
-                await session.flush()
-
-                user = self._build_user_account(auth_user)
-                if not is_verified:
-                    user.status = UserStatus.PENDING_VERIFICATION
-
-                self._user_cache[user.id] = user
-
-            logger.info("User created successfully - %s", email)
+            if owns_transaction:
+                logger.info("User created successfully", extra={"user_id": user.id})
             return user, None
-
-        except Exception as e:
-            logger.error("Error creating user: %s", e)
-            return None, str(e)
+        except AccountCreationError as exc:
+            return None, str(exc)
+        except Exception as exc:
+            logger.error("User creation failed", extra={"error_type": type(exc).__name__})
+            return None, "User creation failed"
 
     async def validate_token(self, token: str) -> Optional[UserAccount]:
-        """
-        Validate an access token.
+        """Use the canonical active-session authority for access validation."""
+        return await self.validate_session(token)
 
-        Args:
-            token: Access token to validate
+    @staticmethod
+    def _hash_refresh_token(refresh_token: str) -> str:
+        """Hash a refresh token for durable replay detection."""
+        return hashlib.sha256(refresh_token.encode("utf-8")).hexdigest()
 
-        Returns:
-            User account if token is valid, None otherwise
-        """
-        if not self._initialized:
-            await self.initialize()
+    async def _mark_refresh_replay(
+        self,
+        db_session: AsyncSession,
+        history: AuthRefreshTokenHistory,
+    ) -> None:
+        """Revoke the replayed session family and mark the history record."""
+        now = datetime.utcnow()
+        history.replayed_at = now
+        result = await db_session.execute(
+            select(AuthSession).where(AuthSession.session_token == history.session_id)
+        )
+        replayed_session = result.scalar_one_or_none()
+        if replayed_session and replayed_session.is_active:
+            replayed_session.is_active = False
+            replayed_session.invalidated_at = now
+            replayed_session.invalidation_reason = "refresh_token_replay"
+        await db_session.flush()
 
-        try:
-            # Decode JWT token
-            payload = jwt.decode(
-                token,
-                self.config.jwt_secret_key,
-                algorithms=[self.config.jwt_algorithm],
-                options={"verify_aud": False},
-            )
-
-            # Check if token is expired
-            if payload.get("exp", 0) < time.time():
-                logger.warning("Token expired")
-                return None
-
-            # Get user ID from token
-            user_id = payload.get("sub")
-            if not user_id:
-                logger.warning("Invalid token: missing user ID")
-                return None
-
-            # Get user
-            user = await self.get_user_by_id(user_id)
-            if not user:
-                logger.warning(f"User not found: {user_id}")
-                return None
-
-            # Check if user is active
-            if user.status != UserStatus.ACTIVE:
-                logger.warning(f"User not active: {user_id}")
-                return None
-
-            return user
-
-        except jwt.ExpiredSignatureError:
-            logger.warning("Token expired")
-            return None
-        except jwt.InvalidTokenError as e:
-            logger.warning(f"Invalid token: {e}")
-            return None
-        except Exception as e:
-            logger.error(f"Error validating token: {e}")
-            return None
+        await self._emit_audit_event(
+            action="auth.session.refresh_replay",
+            actor_user_id=str(history.user_id),
+            target_user_id=str(history.user_id),
+            status="denied",
+            reason_code="refresh_token_replay",
+            session_id=str(history.session_id),
+        )
 
     async def refresh_access_token(
         self, refresh_token: str
-    ) -> Tuple[Optional[str], Optional[str]]:
-        """
-        Refresh an access token using a refresh token.
-
-        Args:
-            refresh_token: Refresh token
-
-        Returns:
-            Tuple of (new_access_token, error) or (None, error_message) if refresh fails
-        """
+    ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+        """Rotate a refresh token and issue a new access/refresh token pair."""
         if not self._initialized:
             await self.initialize()
 
-        db_failed = False
+        presented_hash = self._hash_refresh_token(refresh_token)
+
         try:
             async with self._session_scope() as db_session:
+                prior_result = await db_session.execute(
+                    select(AuthRefreshTokenHistory).where(
+                        AuthRefreshTokenHistory.token_hash == presented_hash
+                    )
+                )
+                prior_history = prior_result.scalar_one_or_none()
+                if prior_history:
+                    await self._mark_refresh_replay(db_session, prior_history)
+                    return None, None, "Refresh token replay detected"
+
                 result = await db_session.execute(
-                    select(AuthSession).where(
+                    select(AuthSession)
+                    .where(
                         AuthSession.refresh_token == refresh_token,
                         AuthSession.is_active,
                     )
+                    .with_for_update()
                 )
                 db_auth_session = result.scalar_one_or_none()
+
                 if not db_auth_session:
-                    return None, "Invalid refresh token"
+                    replay_result = await db_session.execute(
+                        select(AuthRefreshTokenHistory).where(
+                            AuthRefreshTokenHistory.token_hash == presented_hash
+                        )
+                    )
+                    replay_history = replay_result.scalar_one_or_none()
+                    if replay_history:
+                        await self._mark_refresh_replay(db_session, replay_history)
+                        return None, None, "Refresh token replay detected"
+                    return None, None, "Invalid refresh token"
 
                 if db_auth_session.expires_in:
                     expires_at = db_auth_session.created_at + timedelta(
@@ -691,72 +655,66 @@ class AuthService(BaseService):
                         db_auth_session.invalidated_at = datetime.utcnow()
                         db_auth_session.invalidation_reason = "refresh_token_expired"
                         await db_session.flush()
-                        return None, "Session expired"
+                        return None, None, "Session expired"
 
                 user_result = await db_session.execute(
                     select(AuthUser).where(AuthUser.user_id == db_auth_session.user_id)
                 )
                 auth_user = user_result.scalar_one_or_none()
                 if not auth_user or not auth_user.is_active:
-                    return None, "User not found or inactive"
+                    db_auth_session.is_active = False
+                    db_auth_session.invalidated_at = datetime.utcnow()
+                    db_auth_session.invalidation_reason = "user_inactive"
+                    await db_session.flush()
+                    return None, None, "User not found or inactive"
+                if not auth_user.tenant_id:
+                    return None, None, "Tenant context unavailable"
 
-                new_access_token = self._generate_access_token_by_id(
-                    str(auth_user.user_id)
+                new_access_token = self._generate_access_token(
+                    self._build_user_account(auth_user)
+                )
+                new_refresh_token = self._generate_refresh_token()
+
+                db_session.add(
+                    AuthRefreshTokenHistory(
+                        session_id=db_auth_session.session_token,
+                        user_id=db_auth_session.user_id,
+                        token_hash=presented_hash,
+                    )
                 )
                 db_auth_session.access_token = new_access_token
+                db_auth_session.refresh_token = new_refresh_token
                 db_auth_session.last_accessed = datetime.utcnow()
+                user_id_for_audit = str(auth_user.user_id)
+                session_id_for_audit = str(db_auth_session.session_token)
                 await db_session.flush()
+                # Do not send a rotated token pair or report successful audit
+                # until the consumed-token history is durably committed.
+                await db_session.commit()
 
-                logger.info(
-                    "Access token refreshed successfully for user %s", auth_user.user_id
+                for cached_session in self._active_sessions.values():
+                    if cached_session.refresh_token == refresh_token and cached_session.is_active:
+                        cached_session.access_token = new_access_token
+                        cached_session.refresh_token = new_refresh_token
+                        cached_session.last_used = datetime.utcnow()
+                        break
+
+                await self._emit_audit_event(
+                    action="auth.session.refresh_rotated",
+                    actor_user_id=user_id_for_audit,
+                    target_user_id=user_id_for_audit,
+                    status="success",
+                    session_id=session_id_for_audit,
                 )
-                return new_access_token, None
+                logger.info("Refresh token rotated for user %s", user_id_for_audit)
+                return new_access_token, new_refresh_token, None
 
         except Exception as e:
-            logger.warning(
-                "Database refresh token failed, falling back to memory: %s", e
-            )
-            db_failed = True
-
-        # Fallback to in-memory sessions
-        try:
-            session = None
-            for s in self._active_sessions.values():
-                if s.refresh_token == refresh_token and s.is_active:
-                    session = s
-                    break
-
-            if not session:
-                if db_failed:
-                    return None, "Database unavailable, session not found in memory"
-                return None, "Invalid refresh token"
-
-            if session.expires_at < datetime.utcnow():
-                session.is_active = False
-                return None, "Session expired"
-
-            user = await self.get_user_by_id(session.user_id)
-            if not user or user.status != UserStatus.ACTIVE:
-                return None, "User not found or inactive"
-
-            new_access_token = self._generate_access_token(user)
-            session.access_token = new_access_token
-            session.last_used = datetime.utcnow()
-
-            logger.info("Access token refreshed successfully for user %s", user.id)
-            return new_access_token, None
-
-        except Exception as e:
-            logger.error("Error refreshing access token: %s", e)
-            return None, str(e)
+            logger.error("Database refresh token rotation failed: %s", e)
+            return None, None, "Database unavailable"
 
     async def logout(self, refresh_token: str) -> None:
-        """
-        Logout a user by invalidating their refresh token.
-
-        Args:
-            refresh_token: Refresh token to invalidate
-        """
+        """Logout a user by invalidating their refresh token."""
         if not self._initialized:
             await self.initialize()
 
@@ -773,72 +731,47 @@ class AuthService(BaseService):
                     db_auth_session.invalidated_at = datetime.utcnow()
                     db_auth_session.invalidation_reason = "logout"
                     await db_session.flush()
-                    logger.info(
-                        "User logged out successfully: %s", db_auth_session.user_id
-                    )
+                    await db_session.commit()
+                    logger.info("User session invalidated by logout")
+                    for cached_session in self._active_sessions.values():
+                        if cached_session.refresh_token == refresh_token:
+                            cached_session.is_active = False
+                            break
                     return
         except Exception as e:
             logger.error("Database logout failed: %s", e)
             raise
 
     async def get_user(self, identifier: str) -> Optional[UserAccount]:
-        """
-        Get a user by email, username, or ID.
-
-        Args:
-            identifier: User email, username, or ID
-
-        Returns:
-            User account if found, None otherwise
-        """
         if not self._initialized:
             await self.initialize()
 
-        # Try to get by ID first
         user = await self.get_user_by_id(identifier)
         if user:
             return user
-
-        # Try to get by email
         user = await self.get_user_by_email(identifier)
         if user:
             return user
-
-        # Try to get by username (for now, this will check email again since we don't have separate username field)
-        # This allows "admin" to work as both username and email
         return await self.get_user_by_username(identifier)
 
     async def get_user_by_id(self, user_id: str) -> Optional[UserAccount]:
-        """
-        Get a user by ID.
-
-        Args:
-            user_id: User ID
-
-        Returns:
-            User account if found, None otherwise
-        """
         if not self._initialized:
             await self.initialize()
-
-        # Check cache first
-        if user_id in self._user_cache:
-            return self._user_cache[user_id]
-
         try:
             user_uuid = uuid.UUID(str(user_id))
         except ValueError:
             return None
-
         try:
             async with self._session_scope() as session:
                 result = await session.execute(
-                    select(AuthUser).where(AuthUser.user_id == user_uuid)
+                    select(AuthUser)
+                    .where(AuthUser.user_id == user_uuid)
+                    .execution_options(populate_existing=True)
                 )
                 auth_user = result.scalar_one_or_none()
                 if not auth_user:
+                    self._user_cache.pop(str(user_uuid), None)
                     return None
-
                 user = self._build_user_account(auth_user)
                 self._user_cache[user.id] = user
                 return user
@@ -847,35 +780,24 @@ class AuthService(BaseService):
             return None
 
     async def get_user_by_email(self, email: str) -> Optional[UserAccount]:
-        """
-        Get a user by email.
-
-        Args:
-            email: User email
-
-        Returns:
-            User account if found, None otherwise
-        """
         if not self._initialized:
             await self.initialize()
-
-        # Check cache first
-        for user in self._user_cache.values():
-            if user.email == email:
-                return user
-
         try:
             async with self._session_scope() as session:
                 result = await session.execute(
-                    select(AuthUser).where(
-                        AuthUser.email == email,
-                        AuthUser.is_active,
-                    )
+                    select(AuthUser)
+                    .where(AuthUser.email == email)
+                    .execution_options(populate_existing=True)
                 )
                 auth_user = result.scalar_one_or_none()
-                if not auth_user:
+                if not auth_user or not auth_user.is_active:
+                    if auth_user:
+                        self._user_cache.pop(str(auth_user.user_id), None)
+                    else:
+                        for cached_id, cached_user in list(self._user_cache.items()):
+                            if cached_user.email == email:
+                                self._user_cache.pop(cached_id, None)
                     return None
-
                 user = self._build_user_account(auth_user)
                 self._user_cache[user.id] = user
                 return user
@@ -884,72 +806,39 @@ class AuthService(BaseService):
             return None
 
     async def get_user_by_username(self, username: str) -> Optional[UserAccount]:
-        """
-        Get a user by username.
-
-        Args:
-            username: User username
-
-        Returns:
-            User account if found, None otherwise
-        """
         if not self._initialized:
             await self.initialize()
-
         normalized_username = username.strip().lower()
         if not normalized_username:
             return None
-
-        # Check cache first
-        for user in self._user_cache.values():
-            if (user.username or "").strip().lower() == normalized_username:
-                return user
-            # Fallback for email prefix for backward compatibility
-            email = (user.email or "").strip().lower()
-            if (
-                email == normalized_username
-                or email.split("@", 1)[0] == normalized_username
-            ):
-                return user
-
         try:
             async with self._session_scope() as session:
                 result = await session.execute(
-                    select(AuthUser).where(
+                    select(AuthUser)
+                    .where(
                         (func.lower(AuthUser.username) == normalized_username)
                         | (func.lower(AuthUser.email) == normalized_username)
-                        | (
-                            func.lower(func.split_part(AuthUser.email, "@", 1))
-                            == normalized_username
-                        )
+                        | (func.lower(func.split_part(AuthUser.email, "@", 1)) == normalized_username)
                     )
+                    .execution_options(populate_existing=True)
                 )
                 auth_user = result.scalar_one_or_none()
                 if auth_user:
                     user = self._build_user_account(auth_user)
                     self._user_cache[user.id] = user
                     return user
-
                 return None
         except Exception as e:
             logger.error("Error fetching user by username: %s", e)
             return None
 
     async def get_all_users(self) -> List[UserAccount]:
-        """
-        Get all users in the system.
-
-        Returns:
-            List of user accounts
-        """
         if not self._initialized:
             await self.initialize()
-
         try:
             async with self._session_scope() as session:
                 result = await session.execute(select(AuthUser))
-                auth_users = result.scalars().all()
-                return [self._build_user_account(u) for u in auth_users]
+                return [self._build_user_account(u) for u in result.scalars().all()]
         except Exception as e:
             logger.error("Error getting all users: %s", e)
             return []
@@ -960,35 +849,75 @@ class AuthService(BaseService):
         limit: int = 100,
         offset: int = 0,
     ) -> List[UserAccount]:
-        """
-        List users with optional filtering and pagination.
-
-        Args:
-            tenant_id: Filter by tenant ID (optional)
-            limit: Maximum number of users to return
-            offset: Number of users to skip
-
-        Returns:
-            List of user accounts
-        """
         if not self._initialized:
             await self.initialize()
-
         try:
             async with self._session_scope() as session:
                 query = select(AuthUser)
-
                 if tenant_id:
                     query = query.where(AuthUser.tenant_id == tenant_id)
-
                 query = query.limit(limit).offset(offset)
-
                 result = await session.execute(query)
-                auth_users = result.scalars().all()
-                return [self._build_user_account(u) for u in auth_users]
+                return [self._build_user_account(u) for u in result.scalars().all()]
         except Exception as e:
             logger.error("Error listing users: %s", e)
             return []
+
+    async def list_users_page(
+        self,
+        *,
+        tenant_id: str,
+        role: Optional[UserRole] = None,
+        status: Optional[UserStatus] = None,
+        search: Optional[str] = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> Tuple[List[UserAccount], int]:
+        """Return a consistently filtered page and count from durable PostgreSQL."""
+        if not tenant_id:
+            raise ValueError("Admin listing requires a tenant")
+        if not 1 <= limit <= 1000 or offset < 0:
+            raise ValueError("Invalid pagination")
+        if not self._initialized:
+            await self.initialize()
+        now = datetime.utcnow()
+        try:
+            tenant_uuid = uuid.UUID(str(tenant_id))
+        except ValueError as exc:
+            raise ValueError("Invalid tenant ID") from exc
+        predicates = [AuthUser.tenant_id == tenant_uuid]
+        if role is not None:
+            predicates.append(AuthUser.roles.contains([UserRole(role).value]))
+        if status is not None:
+            status = UserStatus(status)
+            if status is UserStatus.ACTIVE:
+                predicates.extend((AuthUser.is_active.is_(True),
+                                   or_(AuthUser.locked_until.is_(None), AuthUser.locked_until <= now)))
+            elif status is UserStatus.INACTIVE:
+                predicates.append(AuthUser.is_active.is_(False))
+            elif status is UserStatus.LOCKED:
+                predicates.extend((AuthUser.is_active.is_(True), AuthUser.locked_until > now))
+            else:
+                # Current persisted auth schema does not represent pending verification
+                # as a separate UserAccount.status.
+                return [], 0
+        if search:
+            term = "%" + search.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            predicates.append(or_(
+                AuthUser.email.ilike(term, escape="\\"),
+                AuthUser.username.ilike(term, escape="\\"),
+                AuthUser.full_name.ilike(term, escape="\\"),
+            ))
+        async with self._session_scope() as session:
+            count = await session.scalar(
+                select(func.count()).select_from(AuthUser).where(*predicates)
+            )
+            rows = await session.execute(
+                select(AuthUser).where(*predicates)
+                .order_by(AuthUser.created_at.desc(), AuthUser.user_id)
+                .limit(limit).offset(offset)
+            )
+            return [self._build_user_account(row) for row in rows.scalars().all()], int(count or 0)
 
     async def create_session(
         self,
@@ -997,26 +926,13 @@ class AuthService(BaseService):
         user_agent: str = "",
         device_fingerprint: str = "",
     ) -> Session:
-        """
-        Create a new session for a user.
-
-        Args:
-            user_id: User ID
-            ip_address: IP address of the client
-            user_agent: User agent string
-            device_fingerprint: Device fingerprint
-
-        Returns:
-            New session
-        """
         if not self._initialized:
             await self.initialize()
-
-        # Generate tokens
-        access_token = self._generate_access_token_by_id(user_id)
+        user = await self.get_user_by_id(user_id)
+        if not user or not user.tenant_id:
+            raise ValueError("Cannot create session without durable tenant context")
+        access_token = self._generate_access_token(user)
         refresh_token = self._generate_refresh_token()
-
-        # Create session
         session = Session(
             id=secrets.token_urlsafe(32),
             user_id=user_id,
@@ -1029,10 +945,7 @@ class AuthService(BaseService):
             device_fingerprint=device_fingerprint
             or self._generate_device_fingerprint(user_agent, ip_address),
         )
-
-        # Store session
         self._active_sessions[session.id] = session
-
         await self._persist_auth_session(
             user_id=user_id,
             access_token=access_token,
@@ -1041,181 +954,682 @@ class AuthService(BaseService):
             user_agent=user_agent,
             device_fingerprint=session.device_fingerprint,
         )
-
         logger.info("Session created for user %s", user_id)
         return session
 
-    async def validate_session(
-        self, session_token: str, ip_address: str = "unknown", user_agent: str = ""
+
+    def _sign_session_witness(
+        self, session_id: str, user_id: str, tenant_id: str,
+        access_token_digest: str,
+    ) -> str:
+        """Bind canonical session identity and token to this service instance."""
+        key = self.__dict__.get("_runtime_witness_key")
+        if not isinstance(key, bytes) or len(key) < 32:
+            raise RuntimeError("Session witness issuer unavailable")
+        payload = json.dumps(
+            ["chat-session-witness-v1", session_id, user_id, tenant_id,
+             access_token_digest],
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return hmac.new(key, payload, hashlib.sha256).hexdigest()
+
+    def _issue_session_witness(
+        self, *, session_id: str, user_id: str, tenant_id: str,
+        access_token_digest: str,
+    ) -> _IssuedSessionWitness:
+        """Only canonical successful session validation may invoke issuance."""
+        witness = _IssuedSessionWitness(
+            session_id=session_id, user_id=user_id, tenant_id=tenant_id,
+            access_token_digest=access_token_digest,
+            mac=self._sign_session_witness(
+                session_id, user_id, tenant_id, access_token_digest,
+            ),
+        )
+
+        with self._witness_binding_lock():
+            self._witness_bindings()[witness] = (None, None)
+        return witness
+
+    def _witness_binding_lock(self):
+        return self.__dict__.setdefault("_runtime_witness_binding_lock", threading.RLock())
+
+    def _witness_bindings(self):
+        return self.__dict__.setdefault("_runtime_witness_bindings", weakref.WeakKeyDictionary())
+
+    def bind_issued_session_principal(self, witness: object, principal: Any) -> bool:
+        """Register the original ingress principal exactly once."""
+        if not self.is_issued_session_witness(witness):
+            return False
+        if (str(principal.user_id) != witness.user_id
+                or str(principal.tenant_id) != witness.tenant_id):
+            return False
+        with self._witness_binding_lock():
+            bindings = self._witness_bindings()
+            entry = bindings.get(witness)
+            if entry is None:
+                return False
+            if entry[0] is not None:
+                return entry[0]() is principal
+            bindings[witness] = (weakref.ref(principal), None)
+            return True
+
+    def bind_issued_session_execution(
+        self, witness: object, principal: Any, context: Any,
+    ) -> bool:
+        """Claim one execution per ingress witness, without extending lifetimes."""
+        if not self.is_issued_session_witness(witness):
+            return False
+        with self._witness_binding_lock():
+            bindings = self._witness_bindings()
+            entry = bindings.get(witness)
+            if entry is None or entry[0] is None or entry[0]() is not principal:
+                return False
+            if entry[1] is not None:
+                return entry[1]() is context
+            bindings[witness] = (entry[0], weakref.ref(context))
+            return True
+
+    def is_issued_session_witness(self, witness: object) -> bool:
+        """Reject arbitrary callbacks and tampered or foreign-issued proofs."""
+        if type(witness) is not _IssuedSessionWitness:
+            return False
+        if not isinstance(witness.mac, str) or len(witness.mac) != 64:
+            return False
+        try:
+            expected = self._sign_session_witness(
+                witness.session_id, witness.user_id, witness.tenant_id,
+                witness.access_token_digest,
+            )
+            return secrets.compare_digest(expected, witness.mac)
+        except (TypeError, ValueError, RuntimeError):
+            return False
+
+    async def revalidate_issued_session_witness(
+        self, witness: object,
     ) -> Optional[UserAccount]:
-        """
-        Validate a session token.
+        """Recheck database authority only after a valid issuer signature."""
+        if not self.is_issued_session_witness(witness):
+            return None
+        return await self.revalidate_session_identity(
+            session_id=witness.session_id, user_id=witness.user_id,
+            tenant_id=witness.tenant_id,
+            access_token_digest=witness.access_token_digest,
+        )
 
-        Args:
-            session_token: Session token to validate
-            ip_address: IP address of the client
-            user_agent: User agent string
+    async def revalidate_issued_session_in_transaction(
+        self, witness: object, principal: Any, context: Any, db_session: AsyncSession,
+    ) -> Optional[UserAccount]:
+        """Fence revocation against the caller's PostgreSQL transaction."""
+        if not db_session.in_transaction() or db_session.get_bind().dialect.name != "postgresql":
+            return None
+        if not self.is_issued_session_witness(witness):
+            return None
+        with self._witness_binding_lock():
+            entry = self._witness_bindings().get(witness)
+            if (entry is None or entry[0] is None or entry[1] is None
+                    or entry[0]() is not principal or entry[1]() is not context):
+                return None
+        user_uuid = uuid.UUID(witness.user_id)
+        # Match password-change lock ordering. Locks live until caller commit.
+        account_row = await db_session.execute(
+            select(AuthUser).where(AuthUser.user_id == user_uuid)
+            .with_for_update().execution_options(populate_existing=True)
+        )
+        if account_row.scalar_one_or_none() is None:
+            return None
+        session_row = await db_session.execute(
+            select(AuthSession).where(
+                AuthSession.session_token == uuid.UUID(witness.session_id),
+                AuthSession.user_id == user_uuid, AuthSession.is_active,
+            ).with_for_update().execution_options(populate_existing=True)
+        )
+        row = session_row.scalar_one_or_none()
+        if row is None or not row.access_token:
+            return None
+        if not secrets.compare_digest(
+            hashlib.sha256(row.access_token.encode("utf-8")).hexdigest(),
+            witness.access_token_digest,
+        ):
+            return None
+        # Reuse the existing JWT, expiry and account checks on these locked rows.
+        token = _db_session_ctx.set(db_session)
+        try:
+            account = await self.validate_session(row.access_token, strict_errors=True)
+        finally:
+            _db_session_ctx.reset(token)
+        if (account is None or account.id != witness.user_id
+                or account.tenant_id != witness.tenant_id):
+            return None
+        return account
 
-        Returns:
-            User account if session is valid, None otherwise
+    async def validate_session_with_witness(
+        self, session_token: str,
+    ) -> Tuple[Optional[UserAccount], Optional[_IssuedSessionWitness]]:
+        """Return durable account truth and opaque issuer-authenticated proof."""
+        witnesses: List[_IssuedSessionWitness] = []
+        account = await self.validate_session(
+            session_token, strict_errors=True, _witness_sink=witnesses.append,
+        )
+        if account is None or len(witnesses) != 1:
+            return None, None
+        if not self.is_issued_session_witness(witnesses[0]):
+            return None, None
+        return account, witnesses[0]
+
+    async def validate_session(
+        self,
+        session_token: str,
+        ip_address: str = "unknown",
+        user_agent: str = "",
+        *,
+        strict_errors: bool = False,
+        _witness_sink: Optional[Callable[[_IssuedSessionWitness], None]] = None,
+    ) -> Optional[UserAccount]:
+        """Verify a signed access token against an active, tenant-owned DB session.
+
+        The JWT signature alone never proves that its session is still active.
+        Logout, password changes, refresh rotation and manual revocation all
+        invalidate the associated old access token immediately at this boundary.
         """
         if not self._initialized:
             await self.initialize()
 
         try:
+            payload = jwt.decode(
+                session_token,
+                self.config.jwt_secret_key,
+                algorithms=[self.config.jwt_algorithm],
+                audience="ai-karen-users",
+                issuer="ai-karen",
+            )
+            user_uuid = uuid.UUID(str(payload["sub"]))
+            token_tenant_id = str(payload.get("tenant_id") or "").strip()
+            if not token_tenant_id or token_tenant_id == "default":
+                return None
+        except (jwt.InvalidTokenError, KeyError, ValueError, TypeError):
+            return None
+
+        try:
             async with self._session_scope() as db_session:
+                # The user-active index bounds the lookup even when there are
+                # many historic sessions; access_token is compared exactly.
                 result = await db_session.execute(
                     select(AuthSession).where(
+                        AuthSession.user_id == user_uuid,
                         AuthSession.access_token == session_token,
                         AuthSession.is_active,
-                    )
+                    ).execution_options(populate_existing=True)
                 )
                 db_auth_session = result.scalar_one_or_none()
                 if not db_auth_session:
                     return None
-
-                try:
-                    payload = jwt.decode(
-                        session_token,
-                        self.config.jwt_secret_key,
-                        algorithms=[self.config.jwt_algorithm],
-                        options={"verify_aud": False},
+                if db_auth_session.expires_in and db_auth_session.created_at:
+                    refresh_expires_at = db_auth_session.created_at + timedelta(
+                        seconds=db_auth_session.expires_in
                     )
-                    if payload.get("exp", 0) < time.time():
+                    if refresh_expires_at < datetime.utcnow():
                         return None
-                except Exception:
-                    return None
-
                 if db_auth_session.device_fingerprint:
                     current_fingerprint = self._generate_device_fingerprint(
                         user_agent, ip_address
                     )
                     if db_auth_session.device_fingerprint != current_fingerprint:
                         logger.warning(
-                            "Device fingerprint mismatch for session %s",
-                            db_auth_session.session_token,
+                            "Device fingerprint changed for authenticated session"
                         )
-
-                db_auth_session.last_accessed = datetime.utcnow()
-                await db_session.flush()
-
                 user_result = await db_session.execute(
-                    select(AuthUser).where(AuthUser.user_id == db_auth_session.user_id)
+                    select(AuthUser).where(AuthUser.user_id == user_uuid)
+                    .execution_options(populate_existing=True)
                 )
                 auth_user = user_result.scalar_one_or_none()
-                if not auth_user or not auth_user.is_active:
+                if (
+                    not auth_user
+                    or not auth_user.is_active
+                    or not auth_user.is_verified
+                    or (getattr(auth_user, "locked_until", None) is not None
+                        and auth_user.locked_until > datetime.utcnow())
+                    or not auth_user.tenant_id
+                    or str(auth_user.tenant_id) != token_tenant_id
+                ):
+                    self._user_cache.pop(str(user_uuid), None)
                     return None
-
+                db_auth_session.last_accessed = datetime.utcnow()
+                await db_session.flush()
                 user = self._build_user_account(auth_user)
                 self._user_cache[user.id] = user
+                if _witness_sink is not None:
+                    _witness_sink(self._issue_session_witness(
+                        session_id=str(db_auth_session.session_token),
+                        user_id=str(user_uuid),
+                        tenant_id=token_tenant_id,
+                        access_token_digest=hashlib.sha256(
+                            session_token.encode("utf-8")
+                        ).hexdigest(),
+                    ))
                 return user
-        except Exception as e:
-            logger.warning(
-                "Database session validation failed, falling back to memory: %s", e
+        except Exception as exc:
+            logger.error(
+                "Database session validation failed; rejecting session: %s",
+                type(exc).__name__,
             )
-
-        try:
-            session = None
-            for s in self._active_sessions.values():
-                if s.access_token == session_token and s.is_active:
-                    session = s
-                    break
-
-            if not session:
-                return None
-
-            if session.expires_at < datetime.utcnow():
-                session.is_active = False
-                return None
-
-            if session.device_fingerprint:
-                current_fingerprint = self._generate_device_fingerprint(
-                    user_agent, ip_address
-                )
-                if session.device_fingerprint != current_fingerprint:
-                    logger.warning(
-                        "Device fingerprint mismatch for session %s", session.id
-                    )
-
-            session.last_used = datetime.utcnow()
-
-            user = await self.get_user_by_id(session.user_id)
-            if not user or user.status != UserStatus.ACTIVE:
-                return None
-
-            return user
-
-        except Exception as e:
-            logger.error("Error validating session: %s", e)
+            if strict_errors:
+                raise RuntimeError("Session verification unavailable") from exc
             return None
 
+    async def revalidate_session_identity(
+        self,
+        *,
+        session_id: str,
+        user_id: str,
+        tenant_id: str,
+        access_token_digest: str,
+    ) -> Optional[UserAccount]:
+        """Revalidate an already authenticated session without exporting credentials.
+
+        The caller must hold an ingress-issued execution witness. A session ID
+        alone is not an authentication grant. Rotation invalidates its digest.
+        """
+        if not self._initialized:
+            await self.initialize()
+        try:
+            session_uuid = uuid.UUID(session_id)
+            user_uuid = uuid.UUID(user_id)
+            if not tenant_id or tenant_id == "default":
+                return None
+            if len(access_token_digest) != 64:
+                return None
+        except (ValueError, TypeError, AttributeError):
+            return None
+
+        try:
+            async with self._session_scope() as db_session:
+                result = await db_session.execute(
+                    select(AuthSession).where(
+                        AuthSession.session_token == session_uuid,
+                        AuthSession.user_id == user_uuid,
+                        AuthSession.is_active,
+                    ).execution_options(populate_existing=True)
+                )
+                row = result.scalar_one_or_none()
+                if row is None or not row.access_token:
+                    return None
+                token = row.access_token
+                digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+                if not secrets.compare_digest(digest, access_token_digest):
+                    return None
+            # Reuse the canonical token, expiry, durable session and account
+            # checks. A rotation between these reads invalidates the old token.
+            account = await self.validate_session(token, strict_errors=True)
+            if (
+                account is None
+                or str(account.id) != user_id
+                or str(account.tenant_id) != tenant_id
+            ):
+                return None
+            return account
+        except Exception as exc:
+            logger.error(
+                "Durable session identity revalidation failed: %s",
+                type(exc).__name__,
+            )
+            raise RuntimeError("Session verification unavailable") from exc
+
+    async def list_sessions(
+        self,
+        user_id: Optional[str] = None,
+        *,
+        active_only: bool = True,
+        limit: int = 100,
+        offset: int = 0,
+        strict_errors: bool = False,
+    ) -> List[Dict[str, Any]]:
+        if not self._initialized:
+            await self.initialize()
+        try:
+            async with self._session_scope() as session:
+                query = select(AuthSession)
+                if user_id:
+                    try:
+                        user_uuid = uuid.UUID(str(user_id))
+                        query = query.where(AuthSession.user_id == user_uuid)
+                    except ValueError:
+                        return []
+                if active_only:
+                    query = query.where(AuthSession.is_active)
+                query = query.limit(limit).offset(offset)
+                result = await session.execute(query)
+                sessions = result.scalars().all()
+                return [
+                    {
+                        "session_token": str(s.session_token),
+                        "user_id": str(s.user_id),
+                        "access_token": s.access_token,
+                        "refresh_token": s.refresh_token,
+                        "expires_in": s.expires_in,
+                        "created_at": s.created_at.isoformat() if s.created_at else None,
+                        "last_accessed": s.last_accessed.isoformat() if s.last_accessed else None,
+                        "ip_address": s.ip_address,
+                        "user_agent": s.user_agent,
+                        "device_fingerprint": s.device_fingerprint,
+                        "is_active": s.is_active,
+                        "invalidated_at": s.invalidated_at.isoformat() if s.invalidated_at else None,
+                        "invalidation_reason": s.invalidation_reason,
+                    }
+                    for s in sessions
+                ]
+        except Exception as e:
+            logger.exception("Error listing sessions")
+            if strict_errors:
+                raise RuntimeError("Session retrieval unavailable") from e
+            return []
+
+    async def list_account_sessions(
+        self,
+        user_id: str,
+        tenant_id: str,
+        current_access_token: str,
+        *,
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        """List only active sessions owned by this user and durable tenant.
+
+        Consumer responses never include session credentials or device hashes.
+        The supplied access token comes from the already-authenticated request,
+        not from any client-selected session identifier.
+        """
+        if not self._initialized:
+            await self.initialize()
+        try:
+            user_uuid = uuid.UUID(str(user_id))
+            tenant_uuid = uuid.UUID(str(tenant_id))
+        except (ValueError, TypeError) as exc:
+            raise ValueError("Invalid authenticated session scope") from exc
+        if not current_access_token:
+            raise ValueError("An authenticated access token is required")
+        bounded_limit = max(1, min(int(limit), 50))
+
+        try:
+            async with self._session_scope() as session:
+                result = await session.execute(
+                    select(AuthSession)
+                    .join(AuthUser, AuthSession.user_id == AuthUser.user_id)
+                    .where(
+                        AuthSession.user_id == user_uuid,
+                        AuthUser.tenant_id == tenant_uuid,
+                        AuthUser.is_active,
+                        AuthSession.is_active,
+                    )
+                    .order_by(AuthSession.created_at.desc())
+                    .limit(bounded_limit)
+                )
+                now = datetime.utcnow()
+                entries: List[Dict[str, Any]] = []
+                for row in result.scalars().all():
+                    expires_at = (
+                        row.created_at + timedelta(seconds=row.expires_in)
+                        if row.created_at and row.expires_in
+                        else None
+                    )
+                    if expires_at and expires_at <= now:
+                        continue
+                    entries.append(
+                        {
+                            "session_id": str(row.session_token),
+                            "is_current": secrets.compare_digest(
+                                str(row.access_token), current_access_token
+                            ),
+                            "created_at": row.created_at.isoformat()
+                            if row.created_at else None,
+                            "last_accessed": row.last_accessed.isoformat()
+                            if row.last_accessed else None,
+                            "expires_at": expires_at.isoformat()
+                            if expires_at else None,
+                            "ip_address": row.ip_address or None,
+                            "user_agent": row.user_agent or None,
+                        }
+                    )
+                return entries
+        except Exception as exc:
+            logger.error(
+                "Consumer session listing failed: %s", type(exc).__name__
+            )
+            raise RuntimeError("Session retrieval unavailable") from exc
+
+    async def revoke_account_session(
+        self,
+        user_id: str,
+        tenant_id: str,
+        session_id: str,
+        current_access_token: str,
+    ) -> bool:
+        """Atomically revoke a different session belonging to the same account.
+
+        Locked ownership checks and a committed write precede the success
+        receipt. Never accept a raw access or refresh token as the target.
+        """
+        if not self._initialized:
+            await self.initialize()
+        try:
+            user_uuid = uuid.UUID(str(user_id))
+            tenant_uuid = uuid.UUID(str(tenant_id))
+            session_uuid = uuid.UUID(str(session_id))
+        except (ValueError, TypeError) as exc:
+            raise ValueError("Invalid session identifier or account scope") from exc
+        if not current_access_token:
+            raise ValueError("An authenticated access token is required")
+
+        try:
+            async with self._session_scope() as session:
+                result = await session.execute(
+                    select(AuthSession)
+                    .join(AuthUser, AuthSession.user_id == AuthUser.user_id)
+                    .where(
+                        AuthSession.session_token == session_uuid,
+                        AuthSession.user_id == user_uuid,
+                        AuthUser.tenant_id == tenant_uuid,
+                        AuthUser.is_active,
+                        AuthSession.is_active,
+                    )
+                    .with_for_update(of=AuthSession)
+                )
+                target = result.scalar_one_or_none()
+                if target is None:
+                    return False
+                if secrets.compare_digest(
+                    str(target.access_token), current_access_token
+                ):
+                    raise ValueError(
+                        "Use Sign out to terminate the current session"
+                    )
+                revoked_access_token = str(target.access_token)
+                target.is_active = False
+                target.invalidated_at = datetime.utcnow()
+                target.invalidation_reason = "account_remote_revoke"
+                await session.flush()
+                await session.commit()
+
+            for cached_session in self._active_sessions.values():
+                if cached_session.access_token == revoked_access_token:
+                    cached_session.is_active = False
+            await self._emit_audit_event(
+                action="auth.session.remote_revoked",
+                actor_user_id=user_id,
+                target_user_id=user_id,
+                status="success",
+                reason_code="account_remote_revoke",
+                session_id=session_id,
+            )
+            return True
+        except ValueError:
+            raise
+        except Exception as exc:
+            logger.error(
+                "Account session revocation failed: %s", type(exc).__name__
+            )
+            raise RuntimeError("Session revocation unavailable") from exc
+
+    async def revoke_session(self, session_token: str, reason: str = "manual_revoke") -> bool:
+        if not self._initialized:
+            await self.initialize()
+        try:
+            async with self._session_scope() as session:
+                result = await session.execute(
+                    select(AuthSession).where(
+                        AuthSession.session_token == uuid.UUID(str(session_token))
+                        if self._is_valid_uuid(session_token)
+                        else AuthSession.access_token == session_token
+                    )
+                )
+                db_session = result.scalar_one_or_none()
+                if not db_session:
+                    return False
+                db_session.is_active = False
+                db_session.invalidated_at = datetime.utcnow()
+                db_session.invalidation_reason = reason
+                await session.flush()
+                return True
+        except Exception as e:
+            logger.error("Error revoking session: %s", e)
+            return False
+
+    async def revoke_all_sessions(
+        self,
+        user_id: str,
+        reason: str = "global_revoke",
+    ) -> int:
+        if not self._initialized:
+            await self.initialize()
+        try:
+            user_uuid = uuid.UUID(str(user_id))
+        except ValueError:
+            return 0
+        try:
+            async with self._session_scope() as session:
+                result = await session.execute(
+                    select(AuthSession).where(
+                        AuthSession.user_id == user_uuid,
+                        AuthSession.is_active,
+                    )
+                )
+                db_sessions = result.scalars().all()
+                count = 0
+                for db_session in db_sessions:
+                    db_session.is_active = False
+                    db_session.invalidated_at = datetime.utcnow()
+                    db_session.invalidation_reason = reason
+                    count += 1
+                await session.flush()
+                for cached_session in self._active_sessions.values():
+                    if cached_session.user_id == user_id:
+                        cached_session.is_active = False
+                return count
+        except Exception as e:
+            logger.error("Error revoking all sessions: %s", e)
+            return 0
+
+    @staticmethod
+    def _is_valid_uuid(value: str) -> bool:
+        try:
+            uuid.UUID(str(value))
+            return True
+        except ValueError:
+            return False
+
+    async def change_user_password(
+        self,
+        user_id: str,
+        current_password: str,
+        new_password: str,
+    ) -> Optional[str]:
+        if not self._initialized:
+            await self.initialize()
+        password_error = self._validate_password(new_password)
+        if password_error:
+            return password_error
+        if current_password == new_password:
+            return "New password must be different from current password"
+        try:
+            user_uuid = uuid.UUID(str(user_id))
+        except ValueError:
+            return "Invalid user ID"
+        try:
+            async with self._session_scope() as session:
+                result = await session.execute(
+                    select(AuthUser).where(AuthUser.user_id == user_uuid).with_for_update()
+                )
+                auth_user = result.scalar_one_or_none()
+                if not auth_user:
+                    return "User not found"
+                if not self._verify_password(current_password, auth_user.password_hash):
+                    await self._emit_audit_event(
+                        action="auth.password.change",
+                        actor_user_id=user_id,
+                        target_user_id=user_id,
+                        status="denied",
+                        reason_code="current_password_mismatch",
+                    )
+                    return "Current password is incorrect"
+                auth_user.password_hash = self._hash_password(new_password)
+                auth_user.updated_at = datetime.utcnow()
+                sessions_result = await session.execute(
+                    select(AuthSession)
+                    .where(AuthSession.user_id == user_uuid, AuthSession.is_active)
+                    .with_for_update()
+                )
+                active_sessions = sessions_result.scalars().all()
+                now = datetime.utcnow()
+                for db_session in active_sessions:
+                    db_session.is_active = False
+                    db_session.invalidated_at = now
+                    db_session.invalidation_reason = "password_changed"
+                await session.flush()
+                # Password and every revoked session commit atomically before
+                # the API reports success and clears browser credentials.
+                await session.commit()
+                self._user_cache.pop(user_id, None)
+                for cached_session in self._active_sessions.values():
+                    if cached_session.user_id == user_id:
+                        cached_session.is_active = False
+                await self._emit_audit_event(
+                    action="auth.password.change",
+                    actor_user_id=user_id,
+                    target_user_id=user_id,
+                    status="success",
+                    reason_code="password_changed",
+                    metadata={"revoked_session_count": len(active_sessions)},
+                )
+                return None
+        except Exception as exc:
+            logger.error("Password change failed for user %s: %s", user_id, exc)
+            return "Password update failed"
+
     def _hash_password(self, password: str) -> str:
-        """
-        Hash a password using bcrypt.
-
-        Args:
-            password: Password to hash
-
-        Returns:
-            Hashed password
-        """
         salt = bcrypt.gensalt(rounds=self.config.bcrypt_rounds)
         return bcrypt.hashpw(password.encode("utf-8"), salt).decode("utf-8")
 
     def _verify_password(self, password: str, password_hash: str) -> bool:
-        """
-        Verify a password against a hash.
-
-        Args:
-            password: Password to verify
-            password_hash: Hash to verify against
-
-        Returns:
-            True if password matches, False otherwise
-        """
         return bcrypt.checkpw(password.encode("utf-8"), password_hash.encode("utf-8"))
 
     def _generate_access_token(self, user: UserAccount) -> str:
-        """
-        Generate an access token for a user.
-
-        Args:
-            user: User account
-
-        Returns:
-            Access token
-        """
-        user_type = "user"
-        if "admin" in user.roles or UserRole.ADMIN in user.roles:
-            user_type = "admin"
-
+        user_type = "admin" if "admin" in user.roles or UserRole.ADMIN in user.roles else "user"
+        if not user.tenant_id:
+            raise ValueError("Cannot issue access token without durable tenant context")
         extra_payload = {
             "email": user.email,
             "user_type": user_type,
-            "permissions": list(user.roles),  # Use roles as initial permissions
+            # Roles are resolved into effective capabilities by canonical RBAC.
+            # Never mirror role names into the authenticated permission claims.
+            "permissions": [],
             "roles": user.roles,
+            "tenant_id": user.tenant_id,
         }
         return self._generate_access_token_by_id(user.id, extra_payload)
 
     def _generate_access_token_by_id(
         self, user_id: str, extra_payload: Optional[Dict[str, Any]] = None
     ) -> str:
-        """
-        Generate an access token for a user ID.
-
-        Args:
-            user_id: User ID
-            extra_payload: Optional additional claims
-
-        Returns:
-            Access token
-        """
-        import time
-        import secrets
-
         now = int(time.time())
         token_id = secrets.token_urlsafe(32)
-
         payload = {
             "sub": user_id,
             "iat": now,
@@ -1225,269 +1639,159 @@ class AuthService(BaseService):
             "iss": "ai-karen",
             "aud": "ai-karen-users",
         }
-
         if extra_payload:
             payload.update(extra_payload)
-
-        # Ensure minimal required claims for SecureAuthMiddleware
         if "user_type" not in payload:
             payload["user_type"] = "user"
         if "permissions" not in payload:
             payload["permissions"] = []
         if "email" not in payload:
             payload["email"] = ""
-
         return jwt.encode(
             payload, self.config.jwt_secret_key, algorithm=self.config.jwt_algorithm
         )
 
     def _generate_refresh_token(self) -> str:
-        """
-        Generate a refresh token.
-
-        Returns:
-            Refresh token
-        """
         return secrets.token_urlsafe(64)
 
     def _generate_device_fingerprint(self, user_agent: str, ip: str) -> str:
-        """
-        Generate a device fingerprint from user agent and IP.
-
-        Args:
-            user_agent: User agent string
-            ip: IP address
-
-        Returns:
-            Device fingerprint
-        """
         data = f"{user_agent}:{ip}".encode()
         return hashlib.sha256(data).hexdigest()
 
     def _validate_email(self, email: str) -> bool:
-        """
-        Validate an email address.
-
-        Args:
-            email: Email address to validate
-
-        Returns:
-            True if email is valid, False otherwise
-        """
         import re
-
         pattern = r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$"
         return re.match(pattern, email) is not None
 
     def _validate_password(self, password: str) -> Optional[str]:
-        """
-        Validate a password.
-
-        Args:
-            password: Password to validate
-
-        Returns:
-            None if password is valid, error message otherwise
-        """
         if len(password) < self.config.password_min_length:
             return f"Password must be at least {self.config.password_min_length} characters long"
-
         if self.config.password_require_complexity:
-            # Check for at least one uppercase, one lowercase, one digit, and one special character
             has_upper = any(c.isupper() for c in password)
             has_lower = any(c.islower() for c in password)
             has_digit = any(c.isdigit() for c in password)
             has_special = any(c in "!@#$%^&*()_+-=[]{}|;:,.<>?" for c in password)
-
             if not (has_upper and has_lower and has_digit and has_special):
                 return "Password must contain at least one uppercase letter, one lowercase letter, one digit, and one special character"
-
         return None
 
     async def _increment_failed_login_attempts(self, user_id: str) -> None:
-        """
-        Increment failed login attempts for a user.
-
-        Args:
-            user_id: User ID
-        """
         try:
             try:
                 user_uuid = uuid.UUID(str(user_id))
             except ValueError:
                 logger.warning("Invalid user id for failed login update: %s", user_id)
                 return
-
             async with self._session_scope() as session:
-                result = await session.execute(
-                    select(AuthUser).where(AuthUser.user_id == user_uuid)
-                )
+                result = await session.execute(select(AuthUser).where(AuthUser.user_id == user_uuid))
                 auth_user = result.scalar_one_or_none()
                 if not auth_user:
                     return
-
-                auth_user.failed_login_attempts = (
-                    auth_user.failed_login_attempts or 0
-                ) + 1
-                if (
-                    auth_user.failed_login_attempts
-                    >= self.config.max_failed_login_attempts
-                ):
+                auth_user.failed_login_attempts = (auth_user.failed_login_attempts or 0) + 1
+                if auth_user.failed_login_attempts >= self.config.max_failed_login_attempts:
                     auth_user.locked_until = datetime.utcnow() + timedelta(
                         minutes=self.config.account_lockout_minutes
                     )
                 await session.flush()
-
                 cached = self._user_cache.get(str(auth_user.user_id))
                 if cached:
                     cached.failed_login_attempts = auth_user.failed_login_attempts
                     cached.locked_until = auth_user.locked_until
                     if cached.locked_until and cached.locked_until > datetime.utcnow():
                         cached.status = UserStatus.LOCKED
-
                 logger.warning("Incremented failed login attempts for user %s", user_id)
         except Exception as e:
             logger.error("Failed to increment failed login attempts: %s", e)
 
     async def _reset_failed_login_attempts(self, user_id: str) -> None:
-        """
-        Reset failed login attempts for a user.
-
-        Args:
-            user_id: User ID
-        """
         try:
             try:
                 user_uuid = uuid.UUID(str(user_id))
             except ValueError:
                 logger.warning("Invalid user id for failed login reset: %s", user_id)
                 return
-
             async with self._session_scope() as session:
-                result = await session.execute(
-                    select(AuthUser).where(AuthUser.user_id == user_uuid)
-                )
+                result = await session.execute(select(AuthUser).where(AuthUser.user_id == user_uuid))
                 auth_user = result.scalar_one_or_none()
                 if not auth_user:
                     return
-
                 auth_user.failed_login_attempts = 0
                 auth_user.locked_until = None
                 await session.flush()
-
                 cached = self._user_cache.get(str(auth_user.user_id))
                 if cached:
                     cached.failed_login_attempts = 0
                     cached.locked_until = None
                     if cached.status == UserStatus.LOCKED:
                         cached.status = UserStatus.ACTIVE
-
                 logger.info("Reset failed login attempts for user %s", user_id)
         except Exception as e:
             logger.error("Failed to reset failed login attempts: %s", e)
 
     async def _lock_user_account(self, user_id: str) -> None:
-        """
-        Lock a user account.
-
-        Args:
-            user_id: User ID
-        """
         try:
-            locked_until = datetime.utcnow() + timedelta(
-                minutes=self.config.account_lockout_minutes
-            )
+            locked_until = datetime.utcnow() + timedelta(minutes=self.config.account_lockout_minutes)
             try:
                 user_uuid = uuid.UUID(str(user_id))
             except ValueError:
                 logger.warning("Invalid user id for lock: %s", user_id)
                 return
-
             async with self._session_scope() as session:
-                result = await session.execute(
-                    select(AuthUser).where(AuthUser.user_id == user_uuid)
-                )
+                result = await session.execute(select(AuthUser).where(AuthUser.user_id == user_uuid))
                 auth_user = result.scalar_one_or_none()
                 if not auth_user:
                     return
-
                 auth_user.locked_until = locked_until
                 await session.flush()
-
                 cached = self._user_cache.get(str(auth_user.user_id))
                 if cached:
                     cached.locked_until = locked_until
                     cached.status = UserStatus.LOCKED
-
                 logger.warning("Locked user account %s", user_id)
         except Exception as e:
             logger.error("Failed to lock user account: %s", e)
 
     async def _unlock_user_account(self, user_id: str) -> None:
-        """
-        Unlock a user account.
-
-        Args:
-            user_id: User ID
-        """
         try:
             try:
                 user_uuid = uuid.UUID(str(user_id))
             except ValueError:
                 logger.warning("Invalid user id for unlock: %s", user_id)
                 return
-
             async with self._session_scope() as session:
-                result = await session.execute(
-                    select(AuthUser).where(AuthUser.user_id == user_uuid)
-                )
+                result = await session.execute(select(AuthUser).where(AuthUser.user_id == user_uuid))
                 auth_user = result.scalar_one_or_none()
                 if not auth_user:
                     return
-
                 auth_user.locked_until = None
                 auth_user.failed_login_attempts = 0
                 await session.flush()
-
                 cached = self._user_cache.get(str(auth_user.user_id))
                 if cached:
                     cached.locked_until = None
                     cached.failed_login_attempts = 0
                     cached.status = UserStatus.ACTIVE
-
                 logger.info("Unlocked user account %s", user_id)
         except Exception as e:
             logger.error("Failed to unlock user account: %s", e)
 
     async def _update_last_login(self, user_id: str) -> None:
-        """
-        Update the last login time for a user.
-
-        Args:
-            user_id: User ID
-        """
         try:
             try:
                 user_uuid = uuid.UUID(str(user_id))
             except ValueError:
                 logger.warning("Invalid user id for last login update: %s", user_id)
                 return
-
             async with self._session_scope() as session:
-                result = await session.execute(
-                    select(AuthUser).where(AuthUser.user_id == user_uuid)
-                )
+                result = await session.execute(select(AuthUser).where(AuthUser.user_id == user_uuid))
                 auth_user = result.scalar_one_or_none()
                 if not auth_user:
                     return
-
                 auth_user.last_login = datetime.utcnow()
                 await session.flush()
-
                 cached = self._user_cache.get(str(auth_user.user_id))
                 if cached:
                     cached.last_login = auth_user.last_login
-
                 logger.info("Updated last login time for user %s", user_id)
         except Exception as e:
             logger.error("Failed to update last login time: %s", e)
@@ -1500,96 +1804,110 @@ class AuthService(BaseService):
         full_name: Optional[str] = None,
         preferences: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Optional[UserAccount], Optional[str]]:
-        """
-        Update the current user's profile information.
-
-        Args:
-            user_id: User ID
-            email: New email address (optional)
-            username: New username (optional)
-            full_name: New full name (optional)
-            preferences: New user preferences (optional)
-
-        Returns:
-            Tuple of (updated_user, error) where error is None on success
-        """
         try:
-            # Handle non-UUID IDs if they are from the dev bypass
-            import uuid
-
             try:
                 if isinstance(user_id, str) and not user_id.replace("-", "").isalnum():
-                    # Not a potential UUID string
                     user_uuid = None
                 else:
                     user_uuid = uuid.UUID(str(user_id))
             except (ValueError, AttributeError):
                 logger.warning("Invalid user id format for profile update: %s", user_id)
                 user_uuid = None
-
             if not user_uuid:
                 return None, "Invalid user ID"
-
             async with self._session_scope() as session:
-                # Get current user
-                result = await session.execute(
-                    select(AuthUser).where(AuthUser.user_id == user_uuid)
-                )
+                result = await session.execute(select(AuthUser).where(AuthUser.user_id == user_uuid))
                 auth_user = result.scalar_one_or_none()
-
                 if not auth_user:
                     return None, "User not found"
-
-                # Update fields if provided
-                if email is not None:
-                    # Check if email is already taken by another user
-                    existing_user = await session.execute(
-                        select(AuthUser).where(
-                            AuthUser.email == email, AuthUser.user_id != user_uuid
-                        )
-                    )
-                    if existing_user.scalar_one_or_none():
-                        return None, "User with this email already exists"
-
-                    auth_user.email = email
-
+                # Never transfer account ownership based solely on an authenticated
+                # profile PUT. A different email address requires an independently
+                # verified, expiring challenge delivered to the *new* mailbox.
+                # The existing generic verification-token model has no target
+                # address binding, so it cannot authorize this mutation.
+                if email is not None and email.lower() != str(auth_user.email).lower():
+                    return None, "Email change requires verified ownership"
                 if username is not None:
-                    # Check if username is already taken by another user
                     existing_user = await session.execute(
-                        select(AuthUser).where(
-                            AuthUser.username == username, AuthUser.user_id != user_uuid
-                        )
+                        select(AuthUser).where(AuthUser.username == username, AuthUser.user_id != user_uuid)
                     )
                     if existing_user.scalar_one_or_none():
                         return None, "User with this username already exists"
-
                     auth_user.username = username
-
                 if full_name is not None:
                     auth_user.full_name = full_name
-
                 if preferences is not None:
                     if not auth_user.preferences:
                         auth_user.preferences = {}
                     if isinstance(preferences, dict):
                         auth_user.preferences.update(preferences)
                         from sqlalchemy.orm.attributes import flag_modified
-
                         flag_modified(auth_user, "preferences")
-
+                auth_user.updated_at = datetime.utcnow()
                 await session.flush()
                 await session.refresh(auth_user)
-
-                # Update cache
                 user_account = self._build_user_account(auth_user)
-                self._user_cache[str(auth_user.user_id)] = user_account
 
-                logger.info("User profile updated for user %s", user_id)
-                return user_account, None
+            # The session scope must close before a success audit or cache write
+            # can claim the canonical mutation is complete.
+            self._user_cache[str(user_uuid)] = user_account
+            updated_fields = [
+                key
+                for key, value in {
+                    "email": email,
+                    "username": username,
+                    "full_name": full_name,
+                    "preferences": preferences,
+                }.items()
+                if value is not None
+            ]
+            await self._emit_audit_event(
+                action="auth.profile.updated",
+                actor_user_id=user_id,
+                target_user_id=user_id,
+                status="success",
+                metadata={"updated_fields": updated_fields},
+            )
+            logger.info("User profile updated for user %s", user_id)
+            return user_account, None
+        except Exception:
+            logger.exception("Failed to update user profile for user %s", user_id)
+            return None, "Account update could not be completed"
 
-        except Exception as e:
-            logger.error("Failed to update user profile: %s", e)
-            return None, str(e)
+    async def _emit_audit_event(
+        self,
+        action: str,
+        actor_user_id: Optional[str],
+        target_user_id: Optional[str],
+        status: str,
+        reason_code: Optional[str] = None,
+        session_id: Optional[str] = None,
+        ip_address: str = "unknown",
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        event = {
+            "action": action,
+            "actor_user_id": actor_user_id,
+            "target_user_id": target_user_id,
+            "tenant_id": None,
+            "session_id": session_id,
+            "status": status,
+            "reason_code": reason_code,
+            "ip_address": ip_address,
+            "timestamp": datetime.utcnow().isoformat(),
+            "metadata": metadata or {},
+        }
+        if target_user_id:
+            try:
+                target = await self.get_user_by_id(target_user_id)
+                if target:
+                    event["tenant_id"] = target.tenant_id
+            except Exception:
+                pass
+        try:
+            logger.info("AUTH_AUDIT %s", event)
+        except Exception:
+            pass
 
     async def update_user(
         self,
@@ -1601,185 +1919,164 @@ class AuthService(BaseService):
         is_active: Optional[bool] = None,
         is_verified: Optional[bool] = None,
     ) -> UserAccount:
-        """Update admin-managed user account fields."""
         try:
             user_uuid = uuid.UUID(str(user_id))
         except ValueError as exc:
             raise ValueError("Invalid user ID") from exc
-
         async with self._session_scope() as session:
-            result = await session.execute(
-                select(AuthUser).where(AuthUser.user_id == user_uuid)
-            )
+            result = await session.execute(select(AuthUser).where(AuthUser.user_id == user_uuid))
             auth_user = result.scalar_one_or_none()
             if not auth_user:
                 raise ValueError("User not found")
-
             if full_name is not None:
                 auth_user.full_name = full_name
-
             if roles is not None:
                 auth_user.roles = [
-                    role.value if isinstance(role, UserRole) else str(role)
-                    for role in roles
+                    role.value if isinstance(role, UserRole) else str(role) for role in roles
                 ]
                 from sqlalchemy.orm.attributes import flag_modified
-
                 flag_modified(auth_user, "roles")
-
             if preferences is not None:
                 current_preferences = dict(auth_user.preferences or {})
                 current_preferences.update(preferences)
                 auth_user.preferences = current_preferences
                 from sqlalchemy.orm.attributes import flag_modified
-
                 flag_modified(auth_user, "preferences")
-
             if is_active is not None:
                 auth_user.is_active = is_active
-
             if is_verified is not None:
                 auth_user.is_verified = is_verified
-
             auth_user.updated_at = datetime.utcnow()
             await session.flush()
             await session.refresh(auth_user)
-
             user_account = self._build_user_account(auth_user)
             self._user_cache[str(auth_user.user_id)] = user_account
+            await self._emit_audit_event(
+                action="auth.user.updated",
+                actor_user_id=None,
+                target_user_id=user_id,
+                status="success",
+                metadata={
+                    "updated_fields": [
+                        k
+                        for k, v in {
+                            "full_name": full_name,
+                            "roles": roles,
+                            "preferences": preferences,
+                            "is_active": is_active,
+                            "is_verified": is_verified,
+                        }.items()
+                        if v is not None
+                    ]
+                },
+            )
             return user_account
 
+    async def set_user_status(
+        self,
+        user_id: str,
+        is_active: bool,
+        *,
+        reason: Optional[str] = None,
+    ) -> UserAccount:
+        user = await self.update_user(user_id, is_active=is_active)
+        if not is_active:
+            await self.revoke_all_sessions(user_id, reason=reason or "account_disabled")
+        await self._emit_audit_event(
+            action="auth.account.status_changed",
+            actor_user_id=None,
+            target_user_id=user_id,
+            status="success",
+            reason_code=reason,
+            metadata={"is_active": is_active},
+        )
+        return user
+
+    async def set_user_roles(
+        self,
+        user_id: str,
+        roles: List[str],
+        *,
+        reason: Optional[str] = None,
+    ) -> UserAccount:
+        user = await self.update_user(user_id, roles=roles)
+        await self._emit_audit_event(
+            action="auth.role.assigned",
+            actor_user_id=None,
+            target_user_id=user_id,
+            status="success",
+            reason_code=reason,
+            metadata={"roles": roles},
+        )
+        return user
+
+    async def update_user_preferences(
+        self,
+        user_id: str,
+        preferences: Dict[str, Any],
+        *,
+        merge: bool = True,
+    ) -> UserAccount:
+        if merge:
+            existing = await self.get_user_by_id(user_id)
+            if existing:
+                merged = dict(existing.preferences or {})
+                merged.update(preferences)
+                preferences = merged
+        user = await self.update_user(user_id, preferences=preferences)
+        await self._emit_audit_event(
+            action="auth.user.updated",
+            actor_user_id=None,
+            target_user_id=user_id,
+            status="success",
+            metadata={"preferences_updated": list(preferences.keys())},
+        )
+        return user
+
     async def health_check(self) -> bool:
-        """
-        Check the health of the Authentication Service.
-
-        Returns:
-            True if service is healthy, False otherwise
-        """
-        if not self._initialized:
+        """Require canonical initialization state and a live database connection."""
+        if not self._initialized or not self._tables_ensured:
             return False
-
         try:
-            # Check if we can create and validate a token
+            async with self._session_scope() as session:
+                await session.execute(text("SELECT 1"))
+
             test_user_id = "test_user"
             token = self._generate_access_token_by_id(test_user_id)
-
             payload = jwt.decode(
                 token,
                 self.config.jwt_secret_key,
                 algorithms=[self.config.jwt_algorithm],
                 options={"verify_aud": False},
             )
-
-            if payload.get("sub") != test_user_id:
-                return False
-
-            return True
+            return payload.get("sub") == test_user_id
         except Exception as e:
-            logger.error(f"Authentication Service health check failed: {e}")
+            logger.error("Authentication Service health check failed: %s", e)
             return False
 
     async def get_auth_stats(self) -> Dict[str, Any]:
-        """
-        Get authentication service statistics.
-
-        Returns:
-            Dictionary containing authentication statistics
-        """
+        """Return authoritative auth statistics through the canonical session scope."""
         try:
-            from sqlalchemy import select, func, text
-            from ai_karen_engine.database.models import AuthUser, AuthSession
-            from ai_karen_engine.database.client import MultiTenantPostgresClient
-
-            # Use existing session or create temporary client
-            if not self._db_session:
-                try:
-                    temp_client = MultiTenantPostgresClient()
-                    async with temp_client.get_async_session() as session:
-                        # Get user count
-                        result = await session.execute(
-                            select(func.count()).select_from(AuthUser)
-                        )
-                        total_users = result.scalar() or 0
-
-                        # Get active user count
-                        result = await session.execute(
-                            select(func.count())
-                            .select_from(AuthUser)
-                            .where(AuthUser.is_active)
-                        )
-                        active_users = result.scalar() or 0
-
-                        # Get total session count
-                        result = await session.execute(
-                            select(func.count()).select_from(AuthSession)
-                        )
-                        total_sessions = result.scalar() or 0
-
-                        # Get active session count (within last 24 hours)
-                        result = await session.execute(
-                            select(func.count())
-                            .select_from(AuthSession)
-                            .where(
-                                AuthSession.is_active,
-                                AuthSession.last_used
-                                >= text("NOW() - INTERVAL '24 hours'"),
-                            )
-                        )
-                        active_sessions = result.scalar() or 0
-
-                    return {
-                        "total_users": total_users,
-                        "active_users": active_users,
-                        "total_sessions": total_sessions,
-                        "active_sessions": active_sessions,
-                        "service_status": "running" if self._initialized else "stopped",
-                    }
-                except Exception as temp_error:
-                    logger.warning(
-                        f"Could not use temporary database client: {temp_error}"
-                    )
-                    return {
-                        "total_users": 0,
-                        "active_users": 0,
-                        "total_sessions": 0,
-                        "active_sessions": 0,
-                        "service_status": "error",
-                        "error": "Database session not available",
-                    }
-
-            from sqlalchemy import select, func, text
-            from ai_karen_engine.database.models import AuthUser, AuthSession
-
-            # Get user count
-            result = await self._db_session.execute(
-                select(func.count()).select_from(AuthUser)
-            )
-            total_users = result.scalar() or 0
-
-            # Get active user count
-            result = await self._db_session.execute(
-                select(func.count()).select_from(AuthUser).where(AuthUser.is_active)
-            )
-            active_users = result.scalar() or 0
-
-            # Get total session count
-            result = await self._db_session.execute(
-                select(func.count()).select_from(AuthSession)
-            )
-            total_sessions = result.scalar() or 0
-
-            # Get active session count (within last 24 hours)
-            result = await self._db_session.execute(
-                select(func.count())
-                .select_from(AuthSession)
-                .where(
-                    AuthSession.is_active,
-                    AuthSession.last_used >= text("NOW() - INTERVAL '24 hours'"),
+            async with self._session_scope() as session:
+                result = await session.execute(select(func.count()).select_from(AuthUser))
+                total_users = result.scalar() or 0
+                result = await session.execute(
+                    select(func.count()).select_from(AuthUser).where(AuthUser.is_active)
                 )
-            )
-            active_sessions = result.scalar() or 0
-
+                active_users = result.scalar() or 0
+                result = await session.execute(
+                    select(func.count()).select_from(AuthSession)
+                )
+                total_sessions = result.scalar() or 0
+                result = await session.execute(
+                    select(func.count())
+                    .select_from(AuthSession)
+                    .where(
+                        AuthSession.is_active,
+                        AuthSession.last_used >= text("NOW() - INTERVAL '24 hours'"),
+                    )
+                )
+                active_sessions = result.scalar() or 0
             return {
                 "total_users": total_users,
                 "active_users": active_users,
@@ -1787,112 +2084,108 @@ class AuthService(BaseService):
                 "active_sessions": active_sessions,
                 "service_status": "running" if self._initialized else "stopped",
             }
-        except Exception as e:
-            logger.error(f"Failed to get auth stats: {e}")
+        except Exception:
+            logger.exception("Failed to get auth statistics")
             return {
                 "total_users": 0,
                 "active_users": 0,
                 "total_sessions": 0,
                 "active_sessions": 0,
                 "service_status": "error",
-                "error": str(e),
+                "error": "Database session not available",
             }
 
     async def is_first_run(self) -> bool:
-        """
-        Check if this is the first run (no users exist).
-
-        Returns:
-            True if no users exist, False otherwise
-        """
+        """Read durable bootstrap state using the caller's request-scoped session."""
         try:
-            from sqlalchemy import select, func
-            from ai_karen_engine.database.models import AuthUser
-            from ai_karen_engine.database.client import MultiTenantPostgresClient
-
-            # Use existing session or create temporary client
-            if not self._db_session:
-                try:
-                    temp_client = MultiTenantPostgresClient()
-                    async with temp_client.get_async_session() as session:
-                        result = await session.execute(
-                            select(func.count()).select_from(AuthUser)
-                        )
-                        user_count = result.scalar() or 0
-                        return user_count == 0
-                except Exception as temp_error:
-                    logger.warning(
-                        f"Could not use temporary database client: {temp_error}"
-                    )
-                    return True  # Assume first run if database not available
-
-            from sqlalchemy import select, func
-            from ai_karen_engine.database.models import AuthUser
-
-            result = await self._db_session.execute(
-                select(func.count()).select_from(AuthUser)
-            )
-            user_count = result.scalar() or 0
-
-            return user_count == 0
-        except Exception as e:
-            logger.error(f"Failed to check first run status: {e}")
-            return False
+            async with self._session_scope() as session:
+                result = await session.execute(
+                    select(func.count()).select_from(AuthUser)
+                )
+                return (result.scalar() or 0) == 0
+        except Exception as exc:
+            logger.exception("Failed to determine first-run status")
+            raise RuntimeError("First-run state unavailable") from exc
 
     async def create_first_admin(
         self, email: str, password: str, full_name: str
     ) -> UserAccount:
+        """Atomically create the installation tenant and first admin user.
+
+        A PostgreSQL transaction-scoped advisory lock serializes bootstrap
+        across processes and workers. Tenant creation/resolution, the user-count
+        check, and first-admin creation all occur in the caller's transaction.
         """
-        Create the first admin user (only works if no users exist).
+        async with self._session_scope() as session:
+            context_token = _db_session_ctx.set(session)
+            try:
+                await session.execute(
+                    text("SELECT pg_advisory_xact_lock(:lock_key)"),
+                    {"lock_key": _FIRST_ADMIN_BOOTSTRAP_LOCK_KEY},
+                )
+                result = await session.execute(select(func.count()).select_from(AuthUser))
+                if (result.scalar() or 0) != 0:
+                    raise ValueError("First-run setup has already been completed")
 
-        Args:
-            email: Admin email address
-            password: Admin password
-            full_name: Admin full name
+                tenant_slug = os.getenv("KARI_FIRST_RUN_TENANT_SLUG", "installation").strip()
+                tenant_name = os.getenv("KARI_FIRST_RUN_TENANT_NAME", "AI KAREN").strip()
+                if not tenant_slug or not tenant_name:
+                    raise ValueError("First-run tenant configuration is invalid")
 
-        Returns:
-            Created UserAccount
+                tenant_result = await session.execute(
+                    select(Tenant).where(Tenant.slug == tenant_slug).with_for_update()
+                )
+                tenant = tenant_result.scalar_one_or_none()
+                if tenant is None:
+                    tenant = Tenant(
+                        name=tenant_name,
+                        slug=tenant_slug,
+                        subscription_tier="basic",
+                        settings={"bootstrap": True},
+                        is_active=True,
+                    )
+                    session.add(tenant)
+                    await session.flush()
+                elif not tenant.is_active:
+                    raise ValueError("First-run tenant is inactive")
 
-        Raises:
-            ValueError: If users already exist or creation fails
-        """
-        if not await self.is_first_run():
-            raise ValueError("First-run setup has already been completed")
+                user, error = await self.create_user(
+                    email=email,
+                    password=password,
+                    full_name=full_name,
+                    tenant_id=str(tenant.id),
+                    roles=[UserRole.ADMIN, UserRole.USER],
+                    is_verified=True,
+                )
+                if not user:
+                    raise ValueError(f"Failed to create first admin user: {error}")
+                if user.tenant_id != str(tenant.id):
+                    raise RuntimeError("First admin tenant assignment failed")
 
-        # Create admin user with super_admin role
-        user, error = await self.create_user(
-            email=email,
-            password=password,
-            full_name=full_name,
-            roles=[UserRole.ADMIN, UserRole.USER],
-            is_verified=True,
-        )
-
-        if not user:
-            raise ValueError(f"Failed to create first admin user: {error}")
-
-        logger.info(f"First admin user created: {email}")
-        return user
+                await self._emit_audit_event(
+                    action="auth.first_admin.created",
+                    actor_user_id=user.id,
+                    target_user_id=user.id,
+                    status="success",
+                    metadata={"tenant_id": str(tenant.id), "tenant_slug": tenant.slug},
+                )
+                logger.info(
+                    "First admin user created for tenant %s: %s", tenant.id, email
+                )
+                return user
+            finally:
+                _db_session_ctx.reset(context_token)
 
     async def start(self) -> None:
-        """Start the Authentication Service."""
         if not self._initialized:
             await self.initialize()
-
         logger.info("Authentication Service started successfully")
 
     async def stop(self) -> None:
-        """Stop the Authentication Service."""
         if not self._initialized:
             return
-
-        # Clear active sessions
         self._active_sessions.clear()
-
-        # Clear user cache
         self._user_cache.clear()
-
-        # Reset initialization state
+        self._tables_ensured = False
         self._initialized = False
-
         logger.info("Authentication Service stopped successfully")

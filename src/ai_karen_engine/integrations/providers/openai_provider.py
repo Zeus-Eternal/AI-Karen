@@ -35,6 +35,9 @@ class OpenAIProvider(LLMProviderBase):
         max_retries: int = 3,
         provider_name: str = "openai",
         health_url: Optional[str] = None,
+        api_key_header: Optional[str] = None,
+        api_key_prefix: Optional[str] = None,
+        custom_headers: Optional[Dict[str, str]] = None,
     ):
         """
         Initialize OpenAI provider.
@@ -46,6 +49,9 @@ class OpenAIProvider(LLMProviderBase):
             timeout: Request timeout in seconds
             max_retries: Maximum number of retry attempts
             health_url: Optional custom health check URL
+            api_key_header: Optional custom header for API key (e.g. "X-API-Key")
+            api_key_prefix: Optional prefix for API key value (e.g. "Bearer")
+            custom_headers: Additional custom headers for all requests
         """
         self.provider_name = str(provider_name or "openai").strip().lower()
         self.provider_defaults = get_openai_compatible_provider_defaults(
@@ -59,6 +65,9 @@ class OpenAIProvider(LLMProviderBase):
             base_url or str(self.provider_defaults["base_url"])
         )
         self.health_url = health_url or os.getenv(f"KAREN_BUILTIN_{self.provider_name.upper()}_HEALTH_URL")
+        self.api_key_header = api_key_header or self.provider_defaults.get("api_key_header", "Authorization")
+        self.api_key_prefix = api_key_prefix if api_key_prefix is not None else self.provider_defaults.get("api_key_prefix", "Bearer")
+        self.custom_headers = custom_headers or {}
         self.timeout = timeout
         self.max_retries = (
             min(max_retries, 2) if self.provider_name == "zai" else max_retries
@@ -78,13 +87,19 @@ class OpenAIProvider(LLMProviderBase):
             self.openai = openai
 
             if not self.api_key:
-                if self.provider_name in ["builtin_vllm", "builtin_transformers"]:
-                    # Local deployments may not require auth. Use a
-                    # placeholder key so the OpenAI client can initialize.
+                if self.provider_name in [
+                    "builtin_vllm",
+                    "builtin_transformers",
+                    "ollama",
+                    "lmstudio-desktop",
+                    "ollama-local",
+                    "llamacpp-server",
+                    "local_gguf",
+                ]:
                     self.api_key = "EMPTY"
                     logger.info(
                         "No %s API key provided; initializing unauthenticated local client",
-                        self.display_name
+                        self.display_name,
                     )
                 else:
                     self.initialization_error = (
@@ -103,6 +118,22 @@ class OpenAIProvider(LLMProviderBase):
             }
             if self.base_url:
                 client_kwargs["base_url"] = self.base_url
+
+            # Prepare custom headers
+            headers = dict(self.custom_headers)
+            
+            # Apply custom API key header if it's not the default Authorization header
+            # or if a custom prefix is specified
+            if self.api_key_header != "Authorization" or self.api_key_prefix != "Bearer":
+                auth_val = f"{self.api_key_prefix} {self.api_key}" if self.api_key_prefix else self.api_key
+                headers[self.api_key_header] = auth_val
+                # If we're using a custom header, we must set a dummy key in the client 
+                # constructor so the SDK doesn't complain about missing api_key, 
+                # but our custom header will take precedence in the underlying requests.
+                client_kwargs["api_key"] = "PROVIDED_VIA_CUSTOM_HEADER"
+
+            if headers:
+                client_kwargs["default_headers"] = headers
 
             self.client = openai.OpenAI(**client_kwargs)
 
@@ -131,6 +162,13 @@ class OpenAIProvider(LLMProviderBase):
     def _normalize_base_url(self, base_url: str) -> str:
         """Normalize provider base URLs for the active transport."""
         normalized = str(base_url or "").rstrip("/")
+        if self.provider_name in {"ollama", "ollama-local"}:
+            # Ollama's installed-model API lives under /api, while this adapter
+            # uses OpenAI chat completions under /v1. Settings intentionally
+            # persist the backend-approved host/container root URL.
+            if normalized.endswith("/api") or normalized.endswith("/v1"):
+                normalized = normalized.rsplit("/", 1)[0]
+            return f"{normalized}/v1" if normalized else ""
         if self.provider_name == "zai" and normalized.endswith("/api/coding/paas/v4"):
             logger.warning(
                 "Normalizing legacy Z.ai coding endpoint to general PaaS endpoint for chat completions"
@@ -138,11 +176,19 @@ class OpenAIProvider(LLMProviderBase):
             return "https://api.z.ai/api/paas/v4"
         return normalized
 
+    def _require_bound_enablement(self) -> None:
+        from ai_karen_engine.core.model_runtime.provider_execution import (
+            require_bound_provider_enablement,
+        )
+        require_bound_provider_enablement(self.provider_name)
+
     def _retry_with_backoff(self, func, *args, **kwargs):
         """Execute function with exponential backoff retry logic and rate limit handling."""
         last_exception = None
 
         for attempt in range(self.max_retries):
+            # Administrative denials are not upstream retry failures.
+            self._require_bound_enablement()
             try:
                 return func(*args, **kwargs)
             except Exception as ex:
@@ -541,6 +587,13 @@ class OpenAIProvider(LLMProviderBase):
 
     def health_check(self) -> Dict[str, Any]:
         """Perform comprehensive health check on OpenAI API."""
+        from ai_karen_engine.core.model_runtime.provider_execution import ProviderExecutionError
+
+        try:
+            self._require_bound_enablement()
+        except ProviderExecutionError as exc:
+            return {"status": "unhealthy", "provider": self.provider_name,
+                    "error": str(exc)}
         if self.provider_name == "builtin_vllm":
             base_url = (self.base_url or "").rstrip("/")
             health_url = (
@@ -710,7 +763,8 @@ class OpenAIProvider(LLMProviderBase):
         try:
             start_time = time.time()
 
-            # Test API connectivity with minimal request
+            # Recheck before the legacy inference-based connectivity probe.
+            self._require_bound_enablement()
             response = self.client.chat.completions.create(
                 model=self.model,
                 messages=[{"role": "user", "content": "Hello"}],
@@ -746,7 +800,7 @@ class OpenAIProvider(LLMProviderBase):
 
             # Add Model Library compatibility check
             try:
-                from ai_karen_engine.services.models.compatibility.provider_model_compatibility import (
+                from ai_karen_engine.core.model_runtime.compatibility.provider_model_compatibility import (
                     ProviderModelCompatibilityService,
                 )
 
@@ -843,3 +897,4 @@ class OpenAIProvider(LLMProviderBase):
             return self.get_models()
         except Exception:
             return [self.model]
+

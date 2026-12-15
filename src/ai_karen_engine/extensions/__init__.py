@@ -1,30 +1,71 @@
-"""
-Extensions Services Domain
+"""Canonical extension execution kernel for AI Karen.
 
-This domain contains all services related to extension management, execution, and orchestration.
-The extension system is now organized into:
-- platform: Extension platform framework (host, registry, integration, API routes)
-- plugins: User/community plugin packages
-- system_extensions: Built-in system extension packages
-- runtime: Engine-facing runtime behavior (loader, executor, auth, permissions, etc.)
+On-disk catalog discovery is owned by ``extensions.platform.core.registry``.
+This package root exposes typed execution contracts, runtime registration,
+lifecycle, permissions, health, and the canonical executor.
 """
 
-from .unified.core.extension_registry import ExtensionRegistry
-from .unified.core.extension_loader import ExtensionLoader
-from .unified.core.extension_config import ExtensionConfigManager
-from .unified.core.extension_permissions import ExtensionPermissions
-from .unified.core.extension_health_monitor import ExtensionHealthMonitor
-from .unified.core.extension_lifecycle_manager import ExtensionLifecycleManager
-from .unified.core.extension_service import ExtensionService
-from .unified.core.execution_substrate import ExtensionExecutionSubstrate
+from __future__ import annotations
+
+from ai_karen_engine.extensions.contracts import (
+    ExtensionCapability,
+    ExtensionDependency,
+    ExtensionExecutionContext,
+    ExtensionExecutionRequest,
+    ExtensionExecutionResult,
+    ExtensionHealth,
+    ExtensionHealthRecord,
+    ExtensionLifecycleState,
+    ExtensionManifest,
+    ExtensionPermissionGrant,
+    ExtensionRegistration,
+    ResponseSource,
+    SideEffectLevel,
+    TenantScope,
+)
+from ai_karen_engine.extensions.errors import (
+    ExtensionDisabledError,
+    ExtensionError,
+    ExtensionExecutionEngineError,
+    ExtensionManifestError,
+    ExtensionNotFoundError,
+    ExtensionNotRegisteredError,
+    ExtensionPermissionError,
+    ExtensionTimeoutError,
+    ExtensionValidationError,
+)
+from ai_karen_engine.extensions.executor import ExtensionExecutionService
+from ai_karen_engine.extensions.health import ExtensionHealthMonitor
+from ai_karen_engine.extensions.lifecycle import ExtensionLifecycleManager
+from ai_karen_engine.extensions.permissions import ExtensionPermissionResolver
+from ai_karen_engine.extensions.registry import ExtensionRegistry
 
 __all__ = [
-    "ExtensionRegistry",
-    "ExtensionLoader",
-    "ExtensionConfigManager",
-    "ExtensionPermissions",
+    "ExtensionCapability",
+    "ExtensionDependency",
+    "ExtensionError",
+    "ExtensionExecutionEngineError",
+    "ExtensionExecutionRequest",
+    "ExtensionExecutionContext",
+    "ExtensionExecutionResult",
+    "ExtensionHealth",
     "ExtensionHealthMonitor",
+    "ExtensionHealthRecord",
     "ExtensionLifecycleManager",
-    "ExtensionService",
-    "ExtensionExecutionSubstrate",
+    "ExtensionLifecycleState",
+    "ExtensionManifest",
+    "ExtensionManifestError",
+    "ExtensionNotFoundError",
+    "ExtensionNotRegisteredError",
+    "ExtensionDisabledError",
+    "ExtensionTimeoutError",
+    "ExtensionPermissionError",
+    "ExtensionPermissionGrant",
+    "ExtensionPermissionResolver",
+    "ExtensionRegistration",
+    "ExtensionRegistry",
+    "ExtensionValidationError",
+    "ResponseSource",
+    "SideEffectLevel",
+    "TenantScope",
 ]

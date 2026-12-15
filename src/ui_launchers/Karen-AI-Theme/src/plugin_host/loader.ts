@@ -41,14 +41,44 @@ type PluginImporter = () => Promise<{ default: React.ComponentType<Record<string
 /** Backend catalog response - can be direct array or wrapped */
 // Direct array response from backend
 interface BackendCatalog {
-  status?: string;
+  plugins?: unknown;
+  extensions?: unknown;
   data?: {
-    plugins: { plugin_id: string; status: string; has_component: boolean; ui_entry_points?: UIEntryPoint[]; capabilities?: { provides_ui?: boolean } }[];
-    total?: number;
+    plugins?: unknown;
   };
-  // Direct array response from backend
-  length?: number;
-  map?: Record<string, unknown>;
+}
+
+/** The backend may expose its catalog as an array or a documented wrapper.
+ * Invalid or incomplete entries must not become fabricated UI availability.
+ */
+function parseBackendCatalog(response: unknown): LoaderPluginEntry[] {
+  const wrapped = response && typeof response === 'object' && !Array.isArray(response)
+    ? response as BackendCatalog
+    : null;
+  const entries = Array.isArray(response)
+    ? response
+    : wrapped?.plugins ?? wrapped?.extensions ?? wrapped?.data?.plugins;
+  if (!Array.isArray(entries) || !entries.every((entry) =>
+    entry !== null &&
+    typeof entry === 'object' &&
+    typeof entry.name === 'string' &&
+    entry.name.length > 0 &&
+    typeof entry.status === 'string' &&
+    typeof entry.version === 'string'
+  )) {
+    throw new Error('Invalid plugin catalog response');
+  }
+  return entries.map((entry) => ({
+    name: entry.name,
+    status: entry.status,
+    capabilities: {
+      provides_ui: entry.has_component === true ||
+        entry.capabilities?.provides_ui === true,
+    },
+    ui_entry_points: Array.isArray(entry.ui_entry_points)
+      ? entry.ui_entry_points
+      : undefined,
+  }));
 }
 
 // ─── Fallback component factory ───────────────────────────────────────────────
@@ -112,18 +142,10 @@ async function fetchBackendCatalog(): Promise<LoaderPluginEntry[]> {
       if (!res.ok) {
         throw new Error(`Backend catalog fetch failed: ${res.status}`);
       }
-      return res.json() as Promise<BackendCatalog>;
+      return res.json() as Promise<unknown>;
     })
     .then((response) => {
-      // Handle both wrapped and direct array responses
-      const pluginsArray = Array.isArray(response) ? response : response.data?.plugins || [];
-      cachedCatalog = pluginsArray.map((p) => ({
-        name: p.name,
-        status: p.status,
-        capabilities: {
-          provides_ui: p.has_component || p.capabilities?.provides_ui || false,
-        },
-      }));
+      cachedCatalog = parseBackendCatalog(response);
       lastCatalogFetch = now;
       catalogFetchPromise = null;
       return cachedCatalog!;
@@ -131,8 +153,9 @@ async function fetchBackendCatalog(): Promise<LoaderPluginEntry[]> {
     .catch((error) => {
       console.warn('[PluginLoader] Failed to fetch backend catalog:', error);
       catalogFetchPromise = null;
-      // Return empty catalog on error (will use static discovery only)
-      return [] as LoaderPluginEntry[];
+      // Preserve failure as failure: an empty list means a successfully
+      // discovered empty catalog, not a backend outage.
+      throw error;
     });
 
   return catalogFetchPromise;
@@ -177,13 +200,12 @@ export function resolvePluginEntries(
     (p) => normalizePluginId(p.name) === normalised
   );
 
-  // If no catalog entry, assume it's valid (fallback for development)
-  if (!entry) {
-    return [{ entry_id: 'default', component: normalised, zone: 'sidebar.plugins' }];
-  }
+  // The import map proves only bundling, not backend authorization or
+  // installation. A missing backend entry must never be treated as enabled.
+  if (!entry) return [];
 
   // Validate catalog entry
-  if (entry.status !== 'active') return [];
+  if (!['active', 'registered', 'enabled', 'loaded'].includes(entry.status)) return [];
   if (!entry.capabilities?.provides_ui) return [];
 
   if (entry.ui_entry_points && entry.ui_entry_points.length > 0) {

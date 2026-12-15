@@ -7,6 +7,7 @@ adding prompt-first capabilities.
 
 The manifest supports:
 - Prompt-first plugin development (system/user prompt templates)
+- Typed prompt contract references (DEFAULT, CUSTOM, NONE)
 - Full lifecycle management (install, uninstall, enable, disable, update, restore)
 - UI materialization via icon naming conventions
 - Marketplace integration with metadata
@@ -17,6 +18,7 @@ The manifest supports:
 from __future__ import annotations
 
 import json
+import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime
@@ -24,7 +26,10 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
+
+
+logger = logging.getLogger(__name__)
 
 
 # Constants
@@ -35,6 +40,61 @@ SEMVER_PATTERN = (
     r"(?:\+(?P<buildmetadata>[0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$"
 )
 NAME_PATTERN = r"^[a-z][a-z0-9]*(-[a-z0-9]+)*$"
+
+
+# The runtime catalog and the GUI installer have distinct manifest authorities.
+# Some older backend communication plugins still use manifest.json. Admit that
+# filename only when it unambiguously declares a backend entrypoint.
+GUI_ONLY_MANIFEST_FIELDS = frozenset(
+    {"entry", "entry_file", "plugin_id", "gui_manifest_version"}
+)
+
+
+def backend_manifest_names(extension_dir: Path) -> tuple[str, ...]:
+    """Names ordered by the established system-extension/plugin contracts."""
+    if "sys_extensions" in extension_dir.parts:
+        return (
+            "extension_manifest.json",
+            "plugin_manifest.json",
+            "extension.json",
+            "manifest.json",
+        )
+    return (
+        "plugin_manifest.json",
+        "extension_manifest.json",
+        "extension.json",
+        "manifest.json",
+    )
+
+
+def find_backend_manifest_file(extension_dir: Path) -> Optional[Path]:
+    """Select an executable manifest without misclassifying a GUI manifest.
+
+    The legacy manifest.json fallback is intentionally narrow until the
+    remaining backend communication packages can be migrated separately.
+    GUI declarations are owned and validated by the GUI installation path.
+    """
+    for name in backend_manifest_names(extension_dir):
+        candidate = extension_dir / name
+        if candidate.is_symlink():
+            # Never bypass an unsafe preferred manifest with another file.
+            return None
+        if not candidate.is_file():
+            continue
+        if name == "manifest.json":
+            try:
+                data = json.loads(candidate.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                # Let the existing strict parser report malformed backend JSON.
+                return candidate
+            if not isinstance(data, dict):
+                return candidate
+            if GUI_ONLY_MANIFEST_FIELDS.intersection(data):
+                continue
+            if not isinstance(data.get("entrypoint"), str) or not data["entrypoint"]:
+                continue
+        return candidate
+    return None
 
 
 # Enums
@@ -85,6 +145,14 @@ class ExtensionRole(str, Enum):
     GUEST = "guest"
 
 
+class PromptMode(str, Enum):
+    """Prompt contract mode for extensions."""
+
+    DEFAULT = "default"
+    CUSTOM = "custom"
+    NONE = "none"
+
+
 # Prompt-First Models
 class PromptTemplateConfig(BaseModel):
     """Configuration for prompt templates."""
@@ -102,9 +170,132 @@ class ExtensionPromptFiles(BaseModel):
     templates: Dict[str, str] = Field(default_factory=dict)
     templates_config: Dict[str, PromptTemplateConfig] = Field(default_factory=dict)
     prompt_first: bool = True
+    mode: PromptMode = PromptMode.DEFAULT
+    contract_id: Optional[str] = None
+    action_contracts: Dict[str, Dict[str, str]] = Field(default_factory=dict)
+    allowed_overrides: List[str] = Field(default_factory=list)
 
 
 # Capability Models
+class CommunicationChannelDeclaration(BaseModel):
+    """Versioned transport declaration, not permission to execute or impersonate."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: str = Field(default="1.0.0", pattern=SEMVER_PATTERN)
+    transport: str = Field(min_length=1, max_length=80, pattern=r"^[a-z][a-z0-9_-]*$")
+    ingress: List[str] = Field(min_length=1)
+    inbound: List[str] = Field(min_length=1)
+    outbound: List[str] = Field(min_length=1)
+    authentication: str = Field(min_length=1)
+    supports_edits: bool = False
+    supports_streaming: bool = False
+    supports_media: bool = False
+    supports_delivery_receipts: bool = False
+    # Per-provider raw callback budget, validated by the canonical manifest.
+    max_native_body_bytes: StrictInt = Field(default=65_536, ge=1, le=10_485_760)
+
+    @field_validator("ingress")
+    @classmethod
+    def validate_ingress(cls, modes: List[str]) -> List[str]:
+        supported = {"webhook", "polling", "session"}
+        if len(modes) != len(set(modes)) or not set(modes) <= supported:
+            raise ValueError("Invalid communication channel ingress capability")
+        return modes
+
+    @field_validator("inbound", "outbound")
+    @classmethod
+    def validate_message_kinds(cls, kinds: List[str]) -> List[str]:
+        supported = {"text", "media", "command", "event"}
+        if len(kinds) != len(set(kinds)) or not set(kinds) <= supported:
+            raise ValueError("Invalid communication channel message capability")
+        return kinds
+
+    @field_validator("authentication")
+    @classmethod
+    def validate_authentication(cls, mode: str) -> str:
+        if mode not in {"hmac", "token", "oauth2", "session"}:
+            raise ValueError("Unsupported communication channel authentication")
+        return mode
+
+
+class VoiceModalityDeclaration(BaseModel):
+    """Versioned speech intent, never an execution grant or readiness claim.
+
+    The running VoiceRuntime derives availability from the governed executor
+    and real model health. Plugins may not declare arbitrary capability IDs.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: str = Field(default="1.0.0", pattern=SEMVER_PATTERN)
+    modalities: List[str] = Field(min_length=1, max_length=3)
+    languages: List[str] = Field(min_length=1, max_length=24)
+    streaming: bool = False
+    voice_cloning: bool = False
+
+    @field_validator("modalities")
+    @classmethod
+    def validate_modalities(cls, value: List[str]) -> List[str]:
+        if len(value) != len(set(value)) or not set(value) <= {"tts", "stt", "vad"}:
+            raise ValueError("Unsupported or repeated voice modality")
+        return value
+
+    @field_validator("languages")
+    @classmethod
+    def validate_languages(cls, value: List[str]) -> List[str]:
+        if len(value) != len(set(value)) or any(
+            not re.fullmatch(r"[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})?", language)
+            for language in value
+        ):
+            raise ValueError("Invalid or duplicate language codes")
+        return value
+
+
+class GenerativePresentationDeclaration(BaseModel):
+    """Bounded host-rendered presentation vocabulary; never an execution grant.
+
+    Existing canonical presentation contracts govern schemas and evidence.
+    This declaration cannot register arbitrary frontend code, grant tool
+    execution, or mark any renderer healthy or enabled for a particular user.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: str = Field(default="1.0.0", pattern=SEMVER_PATTERN)
+    component_types: List[str] = Field(min_length=1, max_length=8)
+    surfaces: List[str] = Field(default_factory=lambda: ["chat"], min_length=1, max_length=2)
+    interaction_mode: str = "read_only"
+
+    @field_validator("component_types")
+    @classmethod
+    def validate_component_types(cls, value: List[str]) -> List[str]:
+        # Match the existing canonical presentation contract. Future
+        # renderers must be admitted there first, not via a plugin manifest.
+        supported = {
+            "weather.observation", "weather.comparison", "planner.task_list",
+            "time.observation", "date.observation", "surface.composition",
+            "search.results", "data.table",
+        }
+        if len(value) != len(set(value)) or not set(value) <= supported:
+            raise ValueError("Unsupported or duplicate host presentation type")
+        return value
+
+    @field_validator("surfaces")
+    @classmethod
+    def validate_surfaces(cls, value: List[str]) -> List[str]:
+        if len(value) != len(set(value)) or not set(value) <= {"chat", "workspace"}:
+            raise ValueError("Unsupported or duplicate presentation surface")
+        return value
+
+    @field_validator("interaction_mode")
+    @classmethod
+    def validate_interaction_mode(cls, value: str) -> str:
+        if value != "read_only":
+            raise ValueError("Presentation declaration cannot grant interactions")
+        return value
+
+
 class ExtensionCapabilities(BaseModel):
     """Extension capability declarations."""
 
@@ -112,7 +303,11 @@ class ExtensionCapabilities(BaseModel):
     provides_api: bool = False
     provides_background_tasks: bool = False
     provides_webhooks: bool = False
+    communication_channel: Optional[CommunicationChannelDeclaration] = None
+    voice_modality: Optional[VoiceModalityDeclaration] = None
+    generative_presentations: Optional[GenerativePresentationDeclaration] = None
     prompt_first: bool = True
+    allowed_prompt_overrides: List[str] = Field(default_factory=list)
 
 
 class ExtensionDependencies(BaseModel):
@@ -213,13 +408,38 @@ class ExtensionManifest(BaseModel):
     All extensions should use this manifest format.
     """
 
-    model_config = ConfigDict(extra="allow")
+    # Canonical ExtensionManifest uses strict validation.
+    # Unknown fields must be rejected at the boundary; legacy normalization
+    # happens explicitly in from_dict() before model creation.
+    model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_channel_catalog_boundary(cls, value: Any) -> Any:
+        """Strict for new channel contracts without breaking ordinary legacy plugins."""
+        if not isinstance(value, dict):
+            return value
+        capabilities = value.get("capabilities")
+        category = value.get("category")
+        if not isinstance(capabilities, dict):
+            if category == "communication":
+                raise ValueError("communication channel capability declaration required")
+            return value
+        if category == "communication" and "communication_channel" not in capabilities:
+            raise ValueError("communication channel capability declaration required")
+        if "communication_channel" in capabilities:
+            known = set(ExtensionCapabilities.model_fields)
+            unexpected = set(capabilities) - known
+            if unexpected:
+                raise ValueError("Unknown communication channel capability fields")
+        return value
 
     # Basic metadata (from manifest.py)
     name: str = Field(pattern=NAME_PATTERN, min_length=1, max_length=50)
     version: str = Field(pattern=SEMVER_PATTERN)
     display_name: str
     description: str
+    purpose: Optional[str] = None
     author: str
     license: str
     category: str
@@ -233,11 +453,14 @@ class ExtensionManifest(BaseModel):
     entrypoint: Optional[str] = None
 
     # Capabilities and configuration
+    # Permissions and resources are REQUESTED declarations from the extension.
+    # They are not runtime grants. RuntimePolicy decides what is actually granted.
     capabilities: ExtensionCapabilities = Field(default_factory=ExtensionCapabilities)
     dependencies: ExtensionDependencies = Field(default_factory=ExtensionDependencies)
     permissions: ExtensionPermissions = Field(default_factory=ExtensionPermissions)
     resources: ExtensionResources = Field(default_factory=ExtensionResources)
     rbac: ExtensionRBAC = Field(default_factory=ExtensionRBAC)
+    governance: Dict[str, Any] = Field(default_factory=dict)
 
     # Hook points (from base.py)
     hook_points: List[HookPoint] = Field(default_factory=list)
@@ -247,6 +470,26 @@ class ExtensionManifest(BaseModel):
 
     # Configuration schema (from base.py)
     config_schema: Optional[ExtensionConfigSchema] = None
+
+    # Invocation parameters are a separate contract. A saved configuration
+    # schema must never implicitly authorize caller-provided action arguments.
+    execution_input_schema: Optional[ExtensionConfigSchema] = None
+
+    @model_validator(mode="after")
+    def validate_configuration_invocation_separation(self) -> "ExtensionManifest":
+        config = self.config_schema
+        invocation = self.execution_input_schema
+        if config is not None and invocation is not None:
+            collision = set(config.properties) & set(invocation.properties)
+            if collision:
+                raise ValueError(
+                    "Execution inputs must not reuse persistent configuration field names"
+                )
+            if invocation.additional_properties:
+                raise ValueError(
+                    "Plugins with configuration must declare closed execution input schemas"
+                )
+        return self
 
     # UI and API configuration (from manifest.py)
     ui: ExtensionUIConfig = Field(default_factory=ExtensionUIConfig)
@@ -276,47 +519,116 @@ class ExtensionManifest(BaseModel):
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ExtensionManifest":
         """
-        Create manifest from dictionary with normalization.
+        Create manifest from dictionary with explicit compatibility translation.
 
-        Handles legacy manifest formats from both base.py and manifest.py.
+        Legacy fields are normalized into the canonical schema before validation.
+        Unknown fields are stripped with a warning; the canonical schema is strict.
         """
-        # Normalize legacy formats
-        if "plugin_api_version" in data or "plugin_type" in data:
-            # Legacy format from manifest.py
-            normalized = {
-                "name": data.get("name", ""),
-                "version": data.get("version", "1.0.0"),
-                "display_name": data.get(
-                    "display_name", data.get("name", "").replace("-", " ").title()
-                ),
-                "description": data.get("description", ""),
-                "author": data.get("author", "Unknown"),
-                "license": data.get("license", "unknown"),
-                "category": data.get("category", data.get("plugin_type", "general")),
-                "tags": data.get("tags", []),
-                "api_version": data.get(
-                    "api_version", data.get("plugin_api_version", "1.0")
-                ),
-                "kari_min_version": data.get("kari_min_version", "0.4.0"),
-                "entrypoint": data.get("entry_point"),
-                "capabilities": {
-                    "provides_ui": bool(data.get("trusted_ui")),
-                    "provides_api": False,
-                    "provides_background_tasks": bool(
-                        data.get("enable_external_workflow")
-                    ),
-                    "provides_webhooks": False,
-                    "prompt_first": True,
-                },
-                "rbac": {
-                    "default_enabled": data.get("default_enabled", True),
-                },
-            }
-            # Merge in original data
-            normalized.update(data)
-            data = normalized
+        allowed_keys = {
+            "name",
+            "version",
+            "display_name",
+            "description",
+            "purpose",
+            "author",
+            "license",
+            "category",
+            "tags",
+            "api_version",
+            "kari_min_version",
+            "entrypoint",
+            "capabilities",
+            "dependencies",
+            "permissions",
+            "resources",
+            "rbac",
+            "governance",
+            "hook_points",
+            "prompt_files",
+            "config_schema",
+            "execution_input_schema",
+            "ui",
+            "api",
+            "background_tasks",
+            "marketplace",
+        }
 
-        return cls(**data)
+        legacy_keys = {
+            "plugin_api_version",
+            "plugin_type",
+            "entry_point",
+            "module",
+            "intent",
+            "required_roles",
+            "trusted_ui",
+            "enable_external_workflow",
+            "prompt_mode",
+            "prompt_contract_id",
+            "action_prompt_contracts",
+            "allowed_prompt_overrides",
+            "default_enabled",
+        }
+
+        if GUI_ONLY_MANIFEST_FIELDS.intersection(data):
+            raise ValueError(
+                "GUI entry metadata is not valid in executable extension manifests; "
+                "validate manifest.json through the GUI manifest authority"
+            )
+
+        declared_id = data.get("id")
+        if declared_id is not None and declared_id != data.get("name"):
+            raise ValueError("Extension manifest id must match canonical name")
+
+        normalized: Dict[str, Any] = {}
+        stripped: List[str] = []
+        for key, value in data.items():
+            if key in allowed_keys:
+                normalized[key] = value
+            elif key in legacy_keys or key == "id":
+                continue
+            else:
+                stripped.append(key)
+
+        if stripped:
+            logger.warning(
+                "Stripped unknown manifest fields: %s. "
+                "Legacy fields must be mapped before validation.",
+                stripped,
+            )
+
+        if "plugin_api_version" in data or "plugin_type" in data:
+            normalized.setdefault("name", data.get("name", ""))
+            normalized.setdefault("version", data.get("version", "1.0.0"))
+            normalized.setdefault("display_name", data.get("display_name", data.get("name", "").replace("-", " ").title()))
+            normalized.setdefault("description", data.get("description", ""))
+            normalized.setdefault("author", data.get("author", "Unknown"))
+            normalized.setdefault("license", data.get("license", "unknown"))
+            normalized.setdefault("category", data.get("category", data.get("plugin_type", "general")))
+            normalized.setdefault("tags", data.get("tags", []))
+            normalized.setdefault("api_version", data.get("api_version", data.get("plugin_api_version", "1.0")))
+            normalized.setdefault("kari_min_version", data.get("kari_min_version", "0.4.0"))
+            normalized.setdefault("entrypoint", data.get("entry_point"))
+            normalized.setdefault("capabilities", {
+                "provides_ui": bool(data.get("trusted_ui")),
+                "provides_api": False,
+                "provides_background_tasks": bool(data.get("enable_external_workflow")),
+                "provides_webhooks": False,
+                "prompt_first": True,
+                "allowed_prompt_overrides": data.get("allowed_prompt_overrides", []),
+            })
+            normalized.setdefault("prompt_files", {
+                "prompt_first": True,
+                "mode": data.get("prompt_mode", PromptMode.DEFAULT.value),
+                "contract_id": data.get("prompt_contract_id"),
+                "action_contracts": data.get("action_prompt_contracts", {}),
+                "allowed_overrides": data.get("allowed_prompt_overrides", []),
+            })
+            normalized.setdefault("rbac", {
+                "allowed_roles": data.get("required_roles", []),
+                "default_enabled": data.get("default_enabled", True),
+            })
+
+        return cls(**normalized)
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert manifest to dictionary."""
@@ -376,9 +688,10 @@ class ExtensionManifestAPI(BaseModel):
     api_version: str = "1.0"
     kari_min_version: str = "0.4.0"
     capabilities: Dict[str, Any] = {}
+    prompt_files: Dict[str, Any] = {}
     marketplace: Dict[str, Any] = {}
 
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
 
 class ExtensionStatusAPI(BaseModel):
@@ -430,6 +743,7 @@ __all__ = [
     "HookPoint",
     "Permission",
     "ExtensionRole",
+    "PromptMode",
     # Constants
     "SEMVER_PATTERN",
     "NAME_PATTERN",
@@ -443,6 +757,7 @@ __all__ = [
     "PromptTemplateConfig",
     "ExtensionPromptFiles",
     "ExtensionCapabilities",
+    "CommunicationChannelDeclaration",
     "ExtensionDependencies",
     "ExtensionPermissions",
     "ExtensionResources",

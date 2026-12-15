@@ -1,0 +1,30 @@
+"""Governed compatibility shims for cognitive contract convergence.
+
+A shim may exist only with a canonical replacement and a removal date. New code
+must import the canonical contract, never the legacy symbol.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date
+
+
+@dataclass(frozen=True, slots=True)
+class CompatibilityShim:
+    legacy_symbol: str
+    canonical_symbol: str
+    owner: str
+    reason: str
+    remove_after: date
+
+
+COGNITIVE_COMPATIBILITY_SHIMS: tuple[CompatibilityShim, ...] = ()
+
+
+def expired_shims(today: date | None = None) -> tuple[CompatibilityShim, ...]:
+    current = today or date.today()
+    return tuple(shim for shim in COGNITIVE_COMPATIBILITY_SHIMS if shim.remove_after < current)
+
+
+__all__ = ["COGNITIVE_COMPATIBILITY_SHIMS", "CompatibilityShim", "expired_shims"]

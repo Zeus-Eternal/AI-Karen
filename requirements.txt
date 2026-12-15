@@ -1,3 +1,26 @@
+# AI KAREN runtime dependencies
+# Keep this file aligned to live imports/runtime composition. Do not retain retired backends "just in case".
+#
+# Persistence / memory dependency policy:
+# - PostgreSQL/Supabase is the canonical durable memory substrate.
+# - SQLAlchemy is the canonical ORM/session/engine abstraction used by PostgresEngine and durable repositories.
+# - psycopg/psycopg2 are PostgreSQL drivers used by sync/runtime paths where configured.
+# - asyncpg is required by the canonical SQLAlchemy async URL (postgresql+asyncpg://).
+# - redis is an active runtime dependency for bounded STM/session/hot-context storage through platform/memory/redis.
+# - pgvector, pg_trgm, pg_cron, pgTAP, recursive CTE traversal, and RLS are PostgreSQL/Supabase
+#   capabilities/extensions and therefore are NOT Python packages to add here.
+# - Do not add NetworkX, pgmq clients, Neo4j, Memgraph, FalkorDB, Graphiti, Mem0, Apache AGE
+#   clients, or another graph/vector database dependency without a benchmark-backed ADR.
+# - Existing KAREN spreading activation must be integrated and benchmarked before considering
+#   an external graph-compute library.
+# - A graph accelerator, if ever approved, is derived compute/projection only; it never becomes
+#   authoritative durable memory.
+#
+# Retired backends/dependencies include: neo4j, kuzu, duckdb, hnswlib.
+# Redis and SQLAlchemy are NOT retired. Deprecated Redis import shims must converge on
+# ai_karen_engine.platform.memory.redis, while SQLAlchemy consumers must converge on the
+# canonical ai_karen_engine.persistence.postgres.PostgresEngine/session path.
+
 fastapi==0.136.1
 uvicorn
 pyautogui
@@ -5,19 +28,18 @@ urwid
 prompt_toolkit
 pydantic
 pydantic-settings
+python-dotenv
 pytest
 pytest-timeout
 wheel
 transformers
 sentence-transformers
-hnswlib
-duckdb
 huggingface_hub
 google-generativeai
 openai==2.32.0
 requests
 scikit-learn
-spacy
+-r requirements/spacy.txt
 nltk
 langdetect
 datasets
@@ -31,23 +53,21 @@ cryptography==47.0.0
 GPUtil
 psutil
 matplotlib
-neo4j
 PyJWT
+PyYAML
 markdown
-pymilvus
 pytesseract
-fitz
 bs4
 plotly
 seaborn
-redis
-fakeredis
-psycopg
+SQLAlchemy
+psycopg[binary]
 psycopg2-binary
 asyncpg
+supabase==2.32.0
+redis
 aiofiles
 aiohttp
-sqlalchemy
 alembic
 chardet
 httpx==0.28.1
@@ -57,7 +77,7 @@ slowapi
 pytest-asyncio
 bcrypt
 argon2-cffi
-copilotkit==0.1.87
+copilotkit>=0.1.87
 sse-starlette
 pre-commit
 httptools
@@ -67,14 +87,11 @@ langgraph==1.1.9
 langgraph-sdk==0.3.13
 langchain-core
 langchain-community
-cryptography==47.0.0
-duckdb
 watchdog
 jsonschema
-opentelemetry-sdk 
+opentelemetry-sdk
 opentelemetry-api
 tiktoken
-# Neuro-recall additional dependencies
 fastmcp
 colorlog
 retry
@@ -87,12 +104,7 @@ docx2markdown
 chunkr_ai
 xmltodict
 croniter
+tzdata
 mcp
 crawl4ai==0.8.6
-# Optional Playwright
 playwright==1.58.0
-# Optional: zvec is not published on PyPI for all platforms/interpreters.
-# Install manually only when enabling local Zvec features.
-# zvec
-
-kuzu>=0.11.0

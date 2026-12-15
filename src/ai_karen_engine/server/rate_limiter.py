@@ -11,6 +11,7 @@ This module provides a comprehensive rate limiting system with:
 
 import asyncio
 import logging
+import os
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
@@ -207,6 +208,39 @@ class RedisRateLimitStorage(RateLimitStorage):
         """Create a Redis key with prefix"""
         return f"{self._key_prefix}{key}{suffix}"
     
+    async def admit_sliding_window(self, key: str, limit: int, window_seconds: int, weight: int) -> tuple[bool, int, int]:
+        """Atomically reserve weighted requests across all API workers."""
+        script = """
+        local key = KEYS[1]
+        local now = tonumber(ARGV[1])
+        local window = tonumber(ARGV[2])
+        local limit = tonumber(ARGV[3])
+        local weight = tonumber(ARGV[4])
+        local nonce = ARGV[5]
+        redis.call('ZREMRANGEBYSCORE', key, '-inf', now - window)
+        local count = tonumber(redis.call('ZCARD', key))
+        if count + weight > limit then
+            local oldest = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')
+            local retry = window
+            if #oldest > 0 then
+                retry = math.max(1, math.ceil(tonumber(oldest[2]) + window - now))
+            end
+            return {0, count, retry}
+        end
+        for i = 1, weight do
+            redis.call('ZADD', key, now, nonce .. ':' .. tostring(i))
+        end
+        redis.call('EXPIRE', key, math.ceil(window * 2))
+        return {1, count, 0}
+        """
+        import uuid
+        now = time.time()
+        result = await self.redis.eval(
+            script, 1, self._make_key(key, ":timestamps"), now,
+            window_seconds, limit, weight, uuid.uuid4().hex,
+        )
+        return bool(int(result[0])), int(result[1]), int(result[2])
+
     async def get_count(self, key: str, window_seconds: int) -> int:
         redis_key = self._make_key(key, ":count")
         count = await self.redis.get(redis_key)
@@ -336,6 +370,22 @@ class EnhancedRateLimiter:
         # Generate rate limit key
         key = self._generate_key(rule, ip_address, endpoint, user_id)
         
+        if rule.algorithm == RateLimitAlgorithm.SLIDING_WINDOW and isinstance(self.storage, RedisRateLimitStorage):
+            allowed, count, retry = await self.storage.admit_sliding_window(
+                key, rule.limit, rule.window_seconds, request_size,
+            )
+            now = datetime.now(timezone.utc)
+            return RateLimitResult(
+                allowed=allowed,
+                rule_name=rule.name,
+                current_count=count,
+                limit=rule.limit,
+                window_seconds=rule.window_seconds,
+                reset_time=now + timedelta(seconds=retry or rule.window_seconds),
+                retry_after_seconds=retry,
+                details={"algorithm": rule.algorithm.value, "reserved": allowed},
+            )
+
         # Check rate limit based on algorithm
         if rule.algorithm == RateLimitAlgorithm.FIXED_WINDOW:
             return await self._check_fixed_window(rule, key, request_size)
@@ -366,6 +416,9 @@ class EnhancedRateLimiter:
             request_size: Request size/weight (default: 1)
         """
         rule = await self._find_applicable_rule(ip_address, endpoint, user_id, user_type)
+        # Redis sliding-window admission already reserved this request atomically.
+        if rule.algorithm == RateLimitAlgorithm.SLIDING_WINDOW and isinstance(self.storage, RedisRateLimitStorage):
+            return
         key = self._generate_key(rule, ip_address, endpoint, user_id)
         
         current_time = time.time()
@@ -706,18 +759,38 @@ class EnhancedRateLimiter:
             self._cache_timestamps.pop(key, None)
 
 
+STRICT_AUTH_ENDPOINTS = (
+    "/auth/first-run/setup",
+    "/auth/login",
+    "/auth/refresh",
+)
+
+
+def _int_env(name: str, default: int) -> int:
+    val = os.getenv(name)
+    if val:
+        try:
+            return int(val)
+        except ValueError:
+            pass
+    return default
+
+
 # Default rate limiting rules
 DEFAULT_RATE_LIMIT_RULES = [
-    # High priority rules for specific endpoints
+    # High priority rule for unauthenticated credential/session-minting edges.
     RateLimitRule(
         name="auth_strict",
         scope=RateLimitScope.IP_ENDPOINT,
         algorithm=RateLimitAlgorithm.SLIDING_WINDOW,
-        limit=10,
+        limit=_int_env("RATE_LIMIT_AUTH_STRICT", 10),
         window_seconds=60,
         priority=100,
-        endpoints=["/auth/login", "/auth/register", "/auth/reset-password"],
-        description="Strict rate limiting for authentication endpoints"
+        endpoints=list(STRICT_AUTH_ENDPOINTS),
+        description=(
+            "Strict IP and endpoint throttling for public authentication "
+            "credential/session-minting endpoints"
+        )
     ),
     
     # User-specific limits
@@ -725,9 +798,9 @@ DEFAULT_RATE_LIMIT_RULES = [
         name="user_general",
         scope=RateLimitScope.USER,
         algorithm=RateLimitAlgorithm.TOKEN_BUCKET,
-        limit=1000,
+        limit=_int_env("RATE_LIMIT_USER_LIMIT", 5000),
         window_seconds=3600,  # 1 hour
-        burst_limit=100,
+        burst_limit=_int_env("RATE_LIMIT_USER_BURST", 2000),
         priority=50,
         description="General rate limiting per user"
     ),
@@ -737,7 +810,7 @@ DEFAULT_RATE_LIMIT_RULES = [
         name="ip_general",
         scope=RateLimitScope.IP,
         algorithm=RateLimitAlgorithm.SLIDING_WINDOW,
-        limit=300,
+        limit=_int_env("RATE_LIMIT_IP_LIMIT", 1000),
         window_seconds=60,
         priority=25,
         description="General rate limiting per IP address"

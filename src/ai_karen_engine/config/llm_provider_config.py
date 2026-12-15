@@ -13,10 +13,13 @@ import os
 import json
 import logging
 import threading
+import re
+from copy import deepcopy
+from contextlib import contextmanager
 from dataclasses import dataclass, field, asdict
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Union, Callable
+from typing import Any, Dict, Iterator, List, Optional, Set, Union, Callable
 from datetime import datetime
 
 try:
@@ -49,8 +52,6 @@ DEFAULT_OLLAMA_BASE_URL = os.getenv(
 
 # Canonical provider identifier aliases (UI/API/runtime should all use these).
 PROVIDER_NAME_ALIASES: Dict[str, str] = {
-    "builtin-vllm": "builtin_vllm",
-    "vllm": "builtin_vllm",
 }
 
 # Canonical provider class names with module ownership.
@@ -74,7 +75,7 @@ PROVIDER_CLASS_ALIASES: Dict[str, str] = {
 # Shared settings UI order, centralized here to avoid route-level drift.
 MODEL_SETTINGS_PROVIDER_ORDER: List[str] = [
     "builtin_transformers",
-    "builtin_vllm",
+    "fallback",
     "openai",
     "anthropic",
     "gemini",
@@ -91,6 +92,7 @@ MODEL_SETTINGS_PROVIDER_ORDER: List[str] = [
     "together",
     "groq",
     "fireworks",
+    "nous",
     "deepinfra",
     "huggingface",
     "cohere",
@@ -152,6 +154,18 @@ OPENAI_COMPATIBLE_PROVIDER_DEFAULTS: Dict[str, Dict[str, Any]] = {
             "accounts/fireworks/models/qwen2p5-72b-instruct",
         ],
     },
+    "nous": {
+        "api_key_env": "NOUS_API_KEY",
+        "base_url": "https://inference-api.nousresearch.com/v1",
+        "display_name": "Nous Portal (Hermes)",
+        # Catalog hints only. Chat can offer a model only after live inventory
+        # and configured runtime health are verified.
+        "common_models": [
+            "Hermes-4.3-36B",
+            "Hermes-4-70B",
+            "Hermes-4-405B",
+        ],
+    },
     "deepinfra": {
         "api_key_env": "DEEPINFRA_API_KEY",
         "base_url": "https://api.deepinfra.com/v1/openai",
@@ -188,14 +202,24 @@ OPENAI_COMPATIBLE_PROVIDER_DEFAULTS: Dict[str, Dict[str, Any]] = {
             "Qwen/Qwen2.5-72B-Instruct",
         ],
     },
-    "builtin_vllm": {
-        "api_key_env": "VLLM_API_KEY",
-        "base_url": os.getenv("KAREN_BUILTIN_VLLM_BASE_URL", "http://vllm:8000/v1"),
-        "display_name": "vLLM",
-        "common_models": [
-            os.getenv("KAREN_BUILTIN_VLLM_SERVED_MODEL_NAME", "auto"),
-        ],
-    },
+}
+
+
+# Fixed vendor destinations are configuration-owned, not inferred from a
+# persisted endpoint override. Reuse the existing compatible catalog defaults.
+FIXED_VENDOR_BASE_URLS: Dict[str, str] = {
+    **{name: item["base_url"] for name, item in OPENAI_COMPATIBLE_PROVIDER_DEFAULTS.items()},
+    "gemini": "https://generativelanguage.googleapis.com/v1beta",
+    "deepseek": "https://api.deepseek.com",
+    "huggingface": "https://api-inference.huggingface.co",
+    "anthropic": "https://api.anthropic.com/v1",
+    "meta": "https://llama-api.meta.ai/v1",
+    "mistral": "https://api.mistral.ai/v1",
+    "groq": "https://api.groq.com/openai/v1",
+    "xai": "https://api.x.ai/v1",
+    "qwen": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+    "moonshot": "https://api.moonshot.ai/v1",
+    "cohere": "https://api.cohere.com/v1",
 }
 
 
@@ -347,6 +371,9 @@ class ProviderConfig:
     provider_type: ProviderType = ProviderType.REMOTE
     enabled: bool = True
     priority: int = 50
+    # Controls chat picker visibility, not RuntimePolicy execution grants.
+    chat_enabled: bool = True
+    chat_model_visibility: Dict[str, bool] = field(default_factory=dict)
 
     # Connection and authentication
     endpoint: Optional[ProviderEndpoint] = None
@@ -444,6 +471,24 @@ class ProviderConfig:
         return cls(**data)
 
 
+class ProviderConfigurationWriteConflict(RuntimeError):
+    """The provider record changed since the manager acquired its write baseline."""
+
+    def __init__(self) -> None:
+        super().__init__("provider_configuration_write_conflict")
+
+
+class ProviderCredentialConflict(ValueError):
+    """Credential ownership is ambiguous or controlled by deployment configuration."""
+
+
+def custom_provider_secret_name(provider_id: str) -> str:
+    """Encode the exact registered identifier in the reserved model-key namespace."""
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", provider_id):
+        raise ValueError("Invalid custom provider identifier")
+    return f"KAREN_MODEL_PROVIDER_{provider_id.encode('ascii').hex().upper()}_API_KEY"
+
+
 class LLMProviderConfigManager:
     """
     Manager for LLM provider configurations with comprehensive features:
@@ -460,6 +505,8 @@ class LLMProviderConfigManager:
 
         self._providers: Dict[str, ProviderConfig] = {}
         self._config_lock = threading.RLock()
+        # Optimistic write baseline, not an admission cache or a second store.
+        self._ollama_committed_bytes: Optional[bytes] = None
         self._change_listeners: List[Callable[[str, ProviderConfig], None]] = []
 
         # Load existing configurations
@@ -469,6 +516,7 @@ class LLMProviderConfigManager:
         if not self._providers:
             self._create_default_configurations()
         self._create_additional_default_configurations()
+        self._ensure_builtin_runtime_configurations()
 
     # ---------- Configuration Management ----------
 
@@ -481,11 +529,9 @@ class LLMProviderConfigManager:
             # Apply environment variable overrides
             self._apply_env_overrides(config)
 
-            # Store configuration
-            self._providers[config.name] = config
-
-            # Save to disk
+            # Save before publishing, including optimistic write conflicts.
             self._save_provider_config(config)
+            self._providers[config.name] = config
 
             # Notify listeners
             self._notify_change_listeners(config.name, config)
@@ -498,9 +544,17 @@ class LLMProviderConfigManager:
             if name not in self._providers:
                 raise ValueError(f"Provider {name} not found")
 
-            config = self._providers[name]
+            config = deepcopy(self._providers[name])
+            if name == "ollama" and (
+                updates.get("name", name) != name
+                or updates.get("provider_type", config.provider_type) == ProviderType.BUILTIN
+            ):
+                raise ValueError("Bound Ollama configuration identity cannot be changed")
 
-            # Apply updates
+            # Re-apply environment variable overrides first to ensure we have a baseline
+            self._apply_env_overrides(config)
+
+            # Apply manual updates (these should take precedence over env vars)
             for key, value in updates.items():
                 if hasattr(config, key):
                     setattr(config, key, value)
@@ -510,11 +564,9 @@ class LLMProviderConfigManager:
             # Re-validate configuration
             self._validate_provider_config(config)
 
-            # Apply environment variable overrides
-            self._apply_env_overrides(config)
-
-            # Save to disk
+            # Save before publication. A stale mutation is not a success.
             self._save_provider_config(config)
+            self._providers[name] = config
 
             # Notify listeners
             self._notify_change_listeners(name, config)
@@ -522,21 +574,93 @@ class LLMProviderConfigManager:
             logger.info(f"Updated LLM provider configuration: {name}")
             return config
 
+    def set_chat_controls(
+        self,
+        name: str,
+        *,
+        provider_enabled: Optional[bool] = None,
+        chat_enabled: Optional[bool] = None,
+        model_id: Optional[str] = None,
+        model_enabled: Optional[bool] = None,
+    ) -> ProviderConfig:
+        """Persist administrator-governed chat visibility in the provider registry.
+
+        Selection flags do not certify credentials, health, or live models.
+        Built-in runtimes and environment-managed enablement cannot be
+        changed through this console.
+        """
+        if (model_id is None) != (model_enabled is None):
+            raise ValueError("Model ID and model visibility must be supplied together")
+        if provider_enabled is None and chat_enabled is None and model_id is None:
+            raise ValueError("A provider or model control is required")
+        if provider_enabled is not None and type(provider_enabled) is not bool:
+            raise ValueError("Provider enablement must be a boolean")
+        if chat_enabled is not None and type(chat_enabled) is not bool:
+            raise ValueError("Chat visibility must be a boolean")
+        if model_enabled is not None and type(model_enabled) is not bool:
+            raise ValueError("Model visibility must be a boolean")
+        if model_id is not None and (
+            not isinstance(model_id, str)
+            or not model_id.strip()
+            or model_id != model_id.strip()
+            or len(model_id) > 256
+            or any(ord(character) < 32 for character in model_id)
+        ):
+            raise ValueError("Invalid model ID")
+
+        with self._config_lock:
+            existing = self._providers.get(name)
+            if existing is None:
+                raise ValueError("Unknown model provider")
+            if existing.provider_type == ProviderType.BUILTIN or name == "fallback":
+                raise ValueError("Built-in runtime controls are managed by the host")
+            if provider_enabled is not None and os.getenv(
+                f"KARI_{name.upper()}_ENABLED"
+            ) is not None:
+                raise ValueError("Provider enablement is managed by environment")
+
+            candidate = deepcopy(existing)
+            if provider_enabled is not None:
+                candidate.enabled = provider_enabled
+            if chat_enabled is not None:
+                candidate.chat_enabled = chat_enabled
+            if model_id is not None and model_enabled is not None:
+                visibility = dict(candidate.chat_model_visibility)
+                if len(visibility) >= 256 and model_id not in visibility:
+                    raise ValueError("Too many model visibility rules")
+                # Absent entries preserve legacy enabled-by-default behavior.
+                if model_enabled:
+                    visibility.pop(model_id, None)
+                else:
+                    visibility[model_id] = False
+                candidate.chat_model_visibility = visibility
+            candidate.updated_at = datetime.now()
+            self._validate_provider_config(candidate)
+            if not candidate.is_valid:
+                raise ValueError("Provider configuration is invalid")
+
+            # Save before publication: the in-memory registry must not claim a
+            # successful mutation that was lost on disk.
+            self._save_provider_config(candidate)
+            self._providers[name] = candidate
+            self._notify_change_listeners(name, candidate)
+            return candidate
+
     def remove_provider(self, name: str) -> bool:
         """Remove a provider configuration"""
         with self._config_lock:
             if name not in self._providers:
                 return False
 
-            config = self._providers[name]
-
-            # Remove from memory
-            del self._providers[name]
-
-            # Remove from disk
             config_file = self.config_dir / f"{name}.json"
-            if config_file.exists():
+            if name == "ollama":
+                with self._ollama_write_guard():
+                    config_file.unlink(missing_ok=True)
+                    self._ollama_committed_bytes = None
+            elif config_file.exists():
                 config_file.unlink()
+            # Only publish removal after the disk operation succeeds.
+            del self._providers[name]
 
             logger.info(f"Removed LLM provider configuration: {name}")
             return True
@@ -544,6 +668,204 @@ class LLMProviderConfigManager:
     def get_provider(self, name: str) -> Optional[ProviderConfig]:
         """Get a provider configuration"""
         return self._providers.get(name)
+
+    def read_persisted_provider(self, name: str) -> Optional[ProviderConfig]:
+        """Read one committed provider record, without reusing a worker cache.
+
+        Atomic replacement is owned by _save_provider_config. Missing records
+        stay missing; malformed records fail closed. This read neither creates
+        defaults nor publishes a change notification.
+        """
+        if not name or Path(name).name != name or name in {".", ".."} or "\\" in name:
+            raise ValueError("invalid_provider_configuration_identity")
+        with self._config_lock:
+            try:
+                with (self.config_dir / f"{name}.json").open("r", encoding="utf-8") as handle:
+                    data = json.load(handle)
+            except FileNotFoundError:
+                return None
+            if (
+                type(data) is not dict
+                or data.get("name") != name
+                or type(data.get("enabled")) is not bool
+            ):
+                raise ValueError("invalid_persisted_provider_configuration")
+            config = ProviderConfig.from_dict(data)
+            self._apply_env_overrides(config)
+            self._validate_provider_config(config)
+            if not config.is_valid:
+                raise ValueError("invalid_persisted_provider_configuration")
+            return config
+
+    def _normalize_default_model(
+        self, provider_name: str, model_name: Optional[str], model_ids: List[str]
+    ) -> Optional[str]:
+        """Map legacy default model names to an available model ID."""
+        if not model_name:
+            return None
+
+        normalized = model_name.strip()
+        if normalized in model_ids:
+            return normalized
+
+        legacy_aliases = {
+            "builtin_transformers": {
+                "gpt2": "auto",
+                "distilbert": "auto",
+                "sentence-transformers/all-mpnet-base-v2": "auto",
+                "models/transformers/gpt2": "auto",
+            },
+        }
+
+        alias = legacy_aliases.get(provider_name, {}).get(normalized.lower())
+        if alias in model_ids:
+            return alias
+
+        return None
+
+    def _build_builtin_runtime_configurations(self) -> List[ProviderConfig]:
+        """Build the built-in local runtime configurations used by Karen."""
+        return [
+            ProviderConfig(
+                name="builtin_transformers",
+                display_name="Transformers",
+                description="Built-in Transformers runtime for local embeddings and fallback text generation",
+                provider_type=ProviderType.BUILTIN,
+                priority=96,
+                models=[
+                    ProviderModel(
+                        id="auto",
+                        name="Auto",
+                        family="transformers",
+                        capabilities={"text", "embedding", "classification", "summarization"},
+                        context_length=32768,
+                        max_tokens=4096,
+                        supports_streaming=False,
+                    )
+                ],
+                default_model="auto",
+                capabilities={"embeddings", "text_generation"},
+                limits=ProviderLimits(
+                    concurrent_requests=4,
+                    max_context_length=32768,
+                    max_output_tokens=4096,
+                ),
+            ),
+            ProviderConfig(
+                name="fallback",
+                display_name="Fallback",
+                description="Deterministic emergency provider that keeps Karen responsive when all other engines fail",
+                provider_type=ProviderType.BUILTIN,
+                priority=1,
+                models=[
+                    ProviderModel(
+                        id="kari-fallback-v1",
+                        name="Kari Fallback",
+                        family="fallback",
+                        capabilities={"text", "embeddings"},
+                        context_length=8192,
+                        max_tokens=1024,
+                        supports_streaming=False,
+                    )
+                ],
+                default_model="kari-fallback-v1",
+                capabilities={"text_generation", "embeddings"},
+                limits=ProviderLimits(
+                    concurrent_requests=2,
+                    max_context_length=8192,
+                    max_output_tokens=1024,
+                ),
+            ),
+        ]
+
+    def _ensure_builtin_runtime_configurations(self) -> None:
+        """Ensure built-in runtime providers exist without overwriting user configs."""
+        for config in self._build_builtin_runtime_configurations():
+            if config.name not in self._providers:
+                self.add_provider(config)
+
+    def get_model(self, provider_name: str, model_name: Optional[str] = None) -> Optional[ProviderModel]:
+        """Get a provider model configuration by provider and model name."""
+        config = self.get_provider(provider_name)
+        if not config or not config.models:
+            return None
+
+        candidate_names = [
+            model_name,
+            config.default_model,
+        ]
+
+        for candidate in candidate_names:
+            if not candidate:
+                continue
+
+            for model in config.models:
+                if candidate in {model.id, model.name}:
+                    return model
+
+        if len(config.models) == 1:
+            return config.models[0]
+
+        return None
+
+    def get_effective_context_length(
+        self, provider_name: str, model_name: Optional[str] = None
+    ) -> Optional[int]:
+        """Return the best known context length for a provider/model pair."""
+        config = self.get_provider(provider_name)
+        model = self.get_model(provider_name, model_name)
+        candidates: List[int] = []
+
+        if model and isinstance(model.context_length, int) and model.context_length > 0:
+            candidates.append(model.context_length)
+
+        if config:
+            if (
+                isinstance(config.limits.max_context_length, int)
+                and config.limits.max_context_length > 0
+            ):
+                candidates.append(config.limits.max_context_length)
+
+        return min(candidates) if candidates else None
+
+    def get_effective_max_tokens(
+        self,
+        provider_name: str,
+        model_name: Optional[str] = None,
+        requested_max_tokens: Optional[int] = None,
+    ) -> Optional[int]:
+        """
+        Resolve the output token budget for a provider/model pair.
+
+        The resolver prefers model-specific limits, then provider limits, and only
+        uses the request value as a soft upper bound. This avoids the old global
+        ceiling behavior while still preventing requests from exceeding the
+        selected model's capabilities.
+        """
+        config = self.get_provider(provider_name)
+        model = self.get_model(provider_name, model_name)
+        candidates: List[int] = []
+
+        if model:
+            for value in (model.max_tokens, model.context_length):
+                if isinstance(value, int) and value > 0:
+                    candidates.append(value)
+
+        if config:
+            for value in (
+                config.limits.max_output_tokens,
+                config.limits.max_context_length,
+            ):
+                if isinstance(value, int) and value > 0:
+                    candidates.append(value)
+
+        if isinstance(requested_max_tokens, int) and requested_max_tokens > 0:
+            candidates.append(requested_max_tokens)
+
+        if candidates:
+            return min(candidates)
+
+        return requested_max_tokens if isinstance(requested_max_tokens, int) and requested_max_tokens > 0 else None
 
     def list_providers(self, enabled_only: bool = False) -> List[ProviderConfig]:
         """List all provider configurations"""
@@ -562,23 +884,17 @@ class LLMProviderConfigManager:
     def _apply_env_overrides(self, config: ProviderConfig) -> None:
         """Apply environment variable overrides to configuration"""
 
-        # API key override
-        if config.authentication.api_key_env_var:
-            api_key = os.getenv(config.authentication.api_key_env_var)
-            if api_key:
-                # Store API key securely (not in the config object)
-                self._store_api_key(config.name, api_key)
-
+        # Credentials are resolved at use time, never copied into a startup cache.
         # Provider-specific environment variables
         env_prefix = f"KARI_{config.name.upper()}"
 
         # Endpoint overrides
         if config.endpoint:
-            base_url = os.getenv(f"{env_prefix}_BASE_URL")
+            base_url = os.getenv(f"{env_prefix}_BASE_URL") or os.getenv(f"{config.name.upper()}_BASE_URL")
             if base_url:
                 config.endpoint.base_url = base_url
 
-            timeout = os.getenv(f"{env_prefix}_TIMEOUT")
+            timeout = os.getenv(f"{env_prefix}_TIMEOUT") or os.getenv(f"{config.name.upper()}_TIMEOUT")
             if timeout:
                 try:
                     config.endpoint.timeout = int(timeout)
@@ -591,6 +907,8 @@ class LLMProviderConfigManager:
         enabled = os.getenv(f"{env_prefix}_ENABLED")
         if enabled is not None:
             config.enabled = enabled.lower() in ("true", "1", "yes", "on")
+        # Z.ai's default configuration is opt-in. Do not overwrite an admin's
+        # persisted enablement just because no environment override exists.
 
         # Priority override
         priority = os.getenv(f"{env_prefix}_PRIORITY")
@@ -605,50 +923,86 @@ class LLMProviderConfigManager:
         if default_model:
             config.default_model = default_model
 
-    def _store_api_key(self, provider_name: str, api_key: str) -> None:
-        """Store API key securely (placeholder for secure storage)"""
-        # In a production system, this would use a secure key store
-        # For now, we'll store in memory with basic obfuscation
-        if not hasattr(self, "_api_keys"):
-            self._api_keys = {}
-        self._api_keys[provider_name] = api_key
+    def credential_secret_name(self, provider_name: str) -> Optional[str]:
+        """Resolve the exact registry-owned key name, denying ambiguous bindings."""
+        with self._config_lock:
+            config = self.get_provider(provider_name)
+            auth = config.authentication if config and config.name == provider_name else None
+            if not auth or auth.type not in {AuthenticationType.API_KEY, AuthenticationType.CUSTOM}:
+                return None
+            name = auth.api_key_env_var
+            if not isinstance(name, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,191}", name):
+                return None
+            # Include disabled registrations: a disabled owner is still an owner.
+            for other_id, other in self._providers.items():
+                if other_id == provider_name:
+                    continue
+                other_name = getattr(other.authentication, "api_key_env_var", None)
+                if isinstance(other_name, str) and other_name.casefold() == name.casefold():
+                    return None
+            return name
+
+    def require_mutable_credential(
+        self, provider_name: str, *, api_key: Optional[str], clear: bool,
+    ) -> str:
+        """Preflight shared credential changes before any companion writes."""
+        with self._config_lock:
+            if clear == (api_key is not None):
+                raise ValueError("Supply exactly one credential operation")
+            if api_key is not None and (
+                not api_key
+                or api_key != api_key.strip()
+                or len(api_key.encode("utf-8")) > 4096
+                or any(ord(char) < 32 or ord(char) == 127 for char in api_key)
+            ):
+                raise ValueError("Invalid API key format")
+            name = self.credential_secret_name(provider_name)
+            if not name:
+                raise ProviderCredentialConflict("Provider credential ownership is unavailable")
+            if os.getenv(name):
+                raise ProviderCredentialConflict("Provider credential is deployment-managed")
+            return name
+
+    def mutate_provider_api_key(
+        self, provider_name: str, *, api_key: Optional[str], clear: bool,
+        expected_secret_name: str,
+    ) -> bool:
+        """Use the existing encrypted secret owner and confirm exact local readback."""
+        with self._config_lock:
+            name = self.require_mutable_credential(provider_name, api_key=api_key, clear=clear)
+            if name != expected_secret_name:
+                raise ProviderCredentialConflict("Provider credential binding changed")
+            from ai_karen_engine.core.security.secrets.secrets import get_secret_manager
+
+            manager = get_secret_manager()
+            if clear:
+                persisted = manager.delete_secret(name)
+                confirmed = persisted and not manager.has_secret(name)
+            else:
+                persisted = manager.set_secret(name, api_key, description=f"{provider_name} API key")
+                confirmed = persisted and manager.get_secret(name) == api_key
+            # Deployment overrides cannot be silently substituted for a
+            # successful managed-key mutation.
+            return bool(confirmed and not os.getenv(name))
 
     def _read_secret_api_key(self, secret_name: str) -> Optional[str]:
-        """Read a stored API key from the secret manager or environment."""
-        try:
-            from ai_karen_engine.models.secret_manager import get_secret_manager
-        except Exception:
-            get_secret_manager = None  # type: ignore[assignment]
-
-        if get_secret_manager is not None:
-            try:
-                secret_manager = get_secret_manager()
-                secret_value = secret_manager.get_secret(secret_name)
-                if secret_value:
-                    return secret_value
-            except Exception:
-                logger.debug(
-                    "Secret manager lookup failed for %s", secret_name, exc_info=True
-                )
-
+        """Read the current deployment override, otherwise the encrypted owner."""
         env_value = os.getenv(secret_name)
         if env_value:
             return env_value
+        try:
+            from ai_karen_engine.core.security.secrets.secrets import get_secret_manager
 
-        return None
-
-    def get_api_key(self, provider_name: str) -> Optional[str]:
-        """Get API key for a provider"""
-        if hasattr(self, "_api_keys"):
-            stored_value = self._api_keys.get(provider_name)
-            if stored_value:
-                return stored_value
-
-        config = self.get_provider(provider_name)
-        if not config or not config.authentication.api_key_env_var:
+            return get_secret_manager().get_secret(secret_name) or None
+        except Exception:
+            logger.warning("Provider credential lookup unavailable")
             return None
 
-        return self._read_secret_api_key(config.authentication.api_key_env_var)
+    def get_api_key(self, provider_name: str) -> Optional[str]:
+        """Resolve the current credential, without a stale process-local copy."""
+        with self._config_lock:
+            name = self.credential_secret_name(provider_name)
+            return self._read_secret_api_key(name) if name else None
 
     def has_api_key(self, provider_name: str) -> bool:
         """Return ``True`` when a provider has a configured API key."""
@@ -660,13 +1014,15 @@ class LLMProviderConfigManager:
         if not config or not config.enabled:
             return False
 
+        if not config.authentication:
+            return False
         if config.authentication.type in {
             AuthenticationType.API_KEY,
             AuthenticationType.CUSTOM,
         }:
             return self.has_api_key(provider_name)
 
-        return True
+        return config.authentication.type == AuthenticationType.NONE
 
     # ---------- Configuration Validation ----------
 
@@ -686,7 +1042,8 @@ class LLMProviderConfigManager:
             if not config.endpoint:
                 errors.append("Endpoint configuration is required for remote providers")
             elif not config.endpoint.base_url:
-                errors.append("Base URL is required for remote providers")
+                if config.name != "custom":
+                    errors.append("Base URL is required for remote providers")
 
         # Authentication validation
         if config.authentication.type == AuthenticationType.API_KEY:
@@ -702,9 +1059,15 @@ class LLMProviderConfigManager:
                 errors.append("Duplicate model IDs found")
 
             if config.default_model and config.default_model not in model_ids:
-                errors.append(
-                    f"Default model '{config.default_model}' not found in model list"
+                normalized_default = self._normalize_default_model(
+                    config.name, config.default_model, model_ids
                 )
+                if normalized_default:
+                    config.default_model = normalized_default
+                else:
+                    errors.append(
+                        f"Default model '{config.default_model}' not found in model list"
+                    )
 
         # Update validation status
         config.is_valid = len(errors) == 0
@@ -746,14 +1109,19 @@ class LLMProviderConfigManager:
                 return False
 
             try:
-                with open(config_file, "r") as f:
-                    data = json.load(f)
-
+                raw = config_file.read_bytes()
+                data = json.loads(raw)
+                if name == "ollama":
+                    self._validate_ollama_record(data)
                 config = ProviderConfig.from_dict(data)
 
                 # Validate and apply environment overrides
                 self._validate_provider_config(config)
                 self._apply_env_overrides(config)
+                if name == "ollama":
+                    if not config.is_valid:
+                        raise ValueError("invalid_persisted_provider_configuration")
+                    self._ollama_committed_bytes = raw
 
                 # Update in memory
                 self._providers[name] = config
@@ -814,14 +1182,28 @@ class LLMProviderConfigManager:
 
         for config_file in self.config_dir.glob("*.json"):
             try:
-                with open(config_file, "r") as f:
-                    data = json.load(f)
-
+                raw = config_file.read_bytes()
+                data = json.loads(raw)
+                if config_file.stem == "ollama":
+                    self._validate_ollama_record(data)
                 config = ProviderConfig.from_dict(data)
+                if config.name == "ollama" and config_file.stem != "ollama":
+                    raise ValueError("invalid_persisted_provider_configuration")
 
                 # Validate and apply environment overrides
                 self._validate_provider_config(config)
                 self._apply_env_overrides(config)
+                if config.name == "ollama":
+                    if not config.is_valid:
+                        raise ValueError("invalid_persisted_provider_configuration")
+                    self._ollama_committed_bytes = raw
+                normalized_default_model = self._normalize_default_model(
+                    config.name,
+                    config.default_model,
+                    [model.id for model in config.models],
+                )
+                if normalized_default_model:
+                    config.default_model = normalized_default_model
 
                 self._providers[config.name] = config
 
@@ -832,29 +1214,86 @@ class LLMProviderConfigManager:
 
         logger.info(f"Loaded {len(self._providers)} provider configurations")
 
-    def _save_provider_config(self, config: ProviderConfig) -> None:
-        """Save a provider configuration to disk"""
-        if config.name.startswith("builtin_"):
-            return
+    @staticmethod
+    def _validate_ollama_record(data: Any) -> None:
+        if (
+            type(data) is not dict
+            or data.get("name") != "ollama"
+            or type(data.get("enabled")) is not bool
+        ):
+            raise ValueError("invalid_persisted_provider_configuration")
 
-        config_file = self.config_dir / f"{config.name}.json"
+    @contextmanager
+    def _ollama_write_guard(self) -> Iterator[None]:
+        """Serialize cooperating writers and reject an obsolete write baseline.
 
+        The lock file contains no configuration. Keep its inode stable: never
+        unlink it on release. Unsupported host locking fails closed.
+        """
         try:
-            with open(config_file, "w") as f:
-                json.dump(config.to_dict(), f, indent=2)
-        except Exception as e:
-            logger.error(f"Failed to save provider config {config.name}: {e}")
+            import fcntl
+        except ImportError:
+            raise RuntimeError("provider_configuration_lock_unavailable") from None
+        with self._config_lock:
+            lock_path = self.config_dir / ".ollama.write.lock"
+            descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            with os.fdopen(descriptor, "rb+") as lock:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+                try:
+                    try:
+                        current = (self.config_dir / "ollama.json").read_bytes()
+                    except FileNotFoundError:
+                        current = None
+                    if current != self._ollama_committed_bytes:
+                        raise ProviderConfigurationWriteConflict()
+                    yield
+                finally:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+    def _save_provider_config(self, config: ProviderConfig) -> None:
+        """Atomically persist provider settings; a failed save is never success."""
+        if config.name == "ollama":
+            if config.provider_type == ProviderType.BUILTIN or type(config.enabled) is not bool:
+                raise ValueError("invalid_persisted_provider_configuration")
+            with self._ollama_write_guard():
+                self._write_provider_config(config)
+                self._ollama_committed_bytes = (
+                    self.config_dir / "ollama.json"
+                ).read_bytes()
+            return
+        if config.provider_type == ProviderType.BUILTIN or config.name == "fallback":
+            return
+        self._write_provider_config(config)
+
+    def _write_provider_config(self, config: ProviderConfig) -> None:
+        """Write through the existing atomic replacement mechanism."""
+        config_file = self.config_dir / f"{config.name}.json"
+        temporary_file = self.config_dir / f".{config.name}.{os.getpid()}.tmp"
+        try:
+            with open(temporary_file, "w", encoding="utf-8") as handle:
+                json.dump(config.to_dict(), handle, indent=2)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary_file, config_file)
+        except Exception:
+            logger.exception("Provider configuration persistence failed for %s", config.name)
+            raise
+        finally:
+            temporary_file.unlink(missing_ok=True)
 
     def save_all_configs(self) -> int:
         """Save all provider configurations to disk"""
         saved_count = 0
 
-        for config in self._providers.values():
-            try:
-                self._save_provider_config(config)
-                saved_count += 1
-            except Exception as e:
-                logger.error(f"Failed to save config for {config.name}: {e}")
+        # Candidate selection and the optimistic baseline must belong to the
+        # same mutation critical section, even within one manager.
+        with self._config_lock:
+            for config in self._providers.values():
+                try:
+                    self._save_provider_config(config)
+                    saved_count += 1
+                except Exception as e:
+                    logger.error(f"Failed to save config for {config.name}: {e}")
 
         logger.info(f"Saved {saved_count} provider configurations")
         return saved_count
@@ -872,7 +1311,7 @@ class LLMProviderConfigManager:
             provider_type=ProviderType.EXTERNAL,
             priority=80,
             endpoint=ProviderEndpoint(
-                base_url="https://api.openai.com/v1",
+                base_url=FIXED_VENDOR_BASE_URLS["openai"],
                 chat_endpoint="/chat/completions",
                 models_endpoint="/models",
                 embeddings_endpoint="/embeddings",
@@ -940,7 +1379,7 @@ class LLMProviderConfigManager:
             provider_type=ProviderType.EXTERNAL,
             priority=75,
             endpoint=ProviderEndpoint(
-                base_url="https://generativelanguage.googleapis.com/v1beta",
+                base_url=FIXED_VENDOR_BASE_URLS["gemini"],
                 chat_endpoint="/models/{model}:generateContent",
                 models_endpoint="/models",
             ),
@@ -962,8 +1401,8 @@ class LLMProviderConfigManager:
                     cost_per_1k_tokens=0.0035,
                 ),
                 ProviderModel(
-                    id="gemini-1.5-flash",
-                    name="Gemini 1.5 Flash",
+                    id="gemini-2.5-flash",
+                    name="Gemini 2.5 Flash",
                     family="gemini",
                     capabilities={"text", "vision", "code"},
                     context_length=1048576,
@@ -973,7 +1412,7 @@ class LLMProviderConfigManager:
                     cost_per_1k_tokens=0.00075,
                 ),
             ],
-            default_model="gemini-1.5-flash",
+            default_model="gemini-2.5-flash",
             capabilities={"streaming", "vision", "code"},
             limits=ProviderLimits(
                 requests_per_minute=1500,
@@ -992,7 +1431,7 @@ class LLMProviderConfigManager:
             provider_type=ProviderType.EXTERNAL,
             priority=70,
             endpoint=ProviderEndpoint(
-                base_url="https://api.deepseek.com",
+                base_url=FIXED_VENDOR_BASE_URLS["deepseek"],
                 chat_endpoint="/chat/completions",
                 models_endpoint="/models",
             ),
@@ -1036,33 +1475,6 @@ class LLMProviderConfigManager:
         )
         self.add_provider(deepseek_config)
 
-        transformers_config = ProviderConfig(
-            name="builtin_transformers",
-            display_name="Transformers",
-            description="Built-in Transformers runtime for local embeddings and fallback text generation",
-            provider_type=ProviderType.BUILTIN,
-            priority=96,
-            models=[
-                ProviderModel(
-                    id="auto",
-                    name="Auto",
-                    family="transformers",
-                    capabilities={"text", "embedding", "classification", "summarization"},
-                    context_length=32768,
-                    max_tokens=4096,
-                    supports_streaming=False,
-                )
-            ],
-            default_model="auto",
-            capabilities={"embeddings", "text_generation"},
-            limits=ProviderLimits(
-                concurrent_requests=4,
-                max_context_length=32768,
-                max_output_tokens=4096,
-            ),
-        )
-        self.add_provider(transformers_config)
-
         # HuggingFace Provider
         huggingface_config = ProviderConfig(
             name="huggingface",
@@ -1071,7 +1483,7 @@ class LLMProviderConfigManager:
             provider_type=ProviderType.HYBRID,
             priority=65,
             endpoint=ProviderEndpoint(
-                base_url="https://api-inference.huggingface.co",
+                base_url=FIXED_VENDOR_BASE_URLS["huggingface"],
                 chat_endpoint="/models/{model}",
                 models_endpoint="/api/models",
             ),
@@ -1113,38 +1525,6 @@ class LLMProviderConfigManager:
         )
         self.add_provider(huggingface_config)
 
-        vllm_config = ProviderConfig(
-            name="builtin_vllm",
-            display_name="vLLM",
-            description="Primary built-in runtime for high-throughput text generation and streaming.",
-            provider_type=ProviderType.BUILTIN,
-            priority=95,
-            endpoint=ProviderEndpoint(
-                base_url=os.getenv("KAREN_BUILTIN_VLLM_BASE_URL", "http://vllm:8000/v1"),
-                health_endpoint=os.getenv("KAREN_BUILTIN_VLLM_HEALTH_URL", "http://vllm:8000/health"),
-                timeout=int(os.getenv("KAREN_BUILTIN_VLLM_TIMEOUT_SECONDS", "120")),
-            ),
-            models=[
-                ProviderModel(
-                    id="auto",
-                    name="Auto",
-                    family="vllm",
-                    capabilities={"chat_completion", "text_generation", "streaming"},
-                    context_length=int(os.getenv("KAREN_BUILTIN_VLLM_MAX_MODEL_LEN", "4096")),
-                    max_tokens=4096,
-                )
-            ],
-            default_model=os.getenv("KAREN_BUILTIN_VLLM_SERVED_MODEL_NAME", "auto"),
-            capabilities={"streaming", "chat_completion", "text_generation"},
-            limits=ProviderLimits(
-                concurrent_requests=12,
-                max_context_length=int(os.getenv("KAREN_BUILTIN_VLLM_MAX_MODEL_LEN", "4096")),
-                max_output_tokens=4096,
-            ),
-            enabled=os.getenv("KAREN_BUILTIN_VLLM_ENABLED", "true").lower() == "true",
-        )
-        self.add_provider(vllm_config)
-
         # Ollama remains a supported local runtime option.
 
         logger.info("Created default LLM provider configurations")
@@ -1154,68 +1534,13 @@ class LLMProviderConfigManager:
 
         additional_configs = [
             ProviderConfig(
-                name="builtin_transformers",
-                display_name="Transformers",
-                description="Built-in Transformers runtime for local embeddings and fallback text generation",
-                provider_type=ProviderType.LOCAL,
-                priority=96,
-                models=[
-                    ProviderModel(
-                        id="auto",
-                        name="Auto",
-                        family="transformers",
-                        capabilities={"text", "embedding", "classification", "summarization"},
-                        context_length=32768,
-                        max_tokens=4096,
-                        supports_streaming=False,
-                    )
-                ],
-                default_model="auto",
-                capabilities={"embeddings", "text_generation"},
-                limits=ProviderLimits(
-                    concurrent_requests=4,
-                    max_context_length=32768,
-                    max_output_tokens=4096,
-                ),
-            ),
-            ProviderConfig(
-                name="builtin_vllm",
-                display_name="vLLM",
-                description="Primary built-in runtime for high-throughput text generation and streaming.",
-                provider_type=ProviderType.LOCAL,
-                priority=95,
-                endpoint=ProviderEndpoint(
-                    base_url=os.getenv("KAREN_BUILTIN_VLLM_BASE_URL", "http://vllm:8000/v1"),
-                    health_endpoint=os.getenv("KAREN_BUILTIN_VLLM_HEALTH_URL", "http://vllm:8000/health"),
-                    timeout=int(os.getenv("KAREN_BUILTIN_VLLM_TIMEOUT_SECONDS", "120")),
-                ),
-                models=[
-                    ProviderModel(
-                        id="auto",
-                        name="Auto",
-                        family="vllm",
-                        capabilities={"chat_completion", "text_generation", "streaming"},
-                        context_length=int(os.getenv("KAREN_BUILTIN_VLLM_MAX_MODEL_LEN", "4096")),
-                        max_tokens=4096,
-                    )
-                ],
-                default_model=os.getenv("KAREN_BUILTIN_VLLM_SERVED_MODEL_NAME", "auto"),
-                capabilities={"streaming", "chat_completion", "text_generation"},
-                limits=ProviderLimits(
-                    concurrent_requests=12,
-                    max_context_length=int(os.getenv("KAREN_BUILTIN_VLLM_MAX_MODEL_LEN", "4096")),
-                    max_output_tokens=4096,
-                ),
-                enabled=os.getenv("KAREN_BUILTIN_VLLM_ENABLED", "true").lower() == "true",
-            ),
-            ProviderConfig(
                 name="anthropic",
                 display_name="Anthropic Claude",
                 description="Anthropic Claude models via the Messages API",
                 provider_type=ProviderType.EXTERNAL,
                 priority=78,
                 endpoint=ProviderEndpoint(
-                    base_url="https://api.anthropic.com/v1",
+                    base_url=FIXED_VENDOR_BASE_URLS["anthropic"],
                     chat_endpoint="/messages",
                     models_endpoint="/models",
                 ),
@@ -1276,7 +1601,7 @@ class LLMProviderConfigManager:
                 provider_type=ProviderType.EXTERNAL,
                 priority=76,
                 endpoint=ProviderEndpoint(
-                    base_url="https://llama-api.meta.ai/v1",
+                    base_url=FIXED_VENDOR_BASE_URLS["meta"],
                     chat_endpoint="/chat/completions",
                     models_endpoint="/models",
                 ),
@@ -1324,7 +1649,7 @@ class LLMProviderConfigManager:
                 provider_type=ProviderType.EXTERNAL,
                 priority=74,
                 endpoint=ProviderEndpoint(
-                    base_url="https://api.mistral.ai/v1",
+                    base_url=FIXED_VENDOR_BASE_URLS["mistral"],
                     chat_endpoint="/chat/completions",
                     models_endpoint="/models",
                     embeddings_endpoint="/embeddings",
@@ -1382,7 +1707,7 @@ class LLMProviderConfigManager:
                 provider_type=ProviderType.EXTERNAL,
                 priority=73,
                 endpoint=ProviderEndpoint(
-                    base_url="https://api.groq.com/openai/v1",
+                    base_url=FIXED_VENDOR_BASE_URLS["groq"],
                     chat_endpoint="/chat/completions",
                     models_endpoint="/models",
                 ),
@@ -1487,7 +1812,7 @@ class LLMProviderConfigManager:
                 provider_type=ProviderType.EXTERNAL,
                 priority=72,
                 endpoint=ProviderEndpoint(
-                    base_url="https://api.x.ai/v1",
+                    base_url=FIXED_VENDOR_BASE_URLS["xai"],
                     chat_endpoint="/chat/completions",
                     models_endpoint="/models",
                 ),
@@ -1591,7 +1916,7 @@ class LLMProviderConfigManager:
                 provider_type=ProviderType.EXTERNAL,
                 priority=71,
                 endpoint=ProviderEndpoint(
-                    base_url="https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+                    base_url=FIXED_VENDOR_BASE_URLS["qwen"],
                     chat_endpoint="/chat/completions",
                     models_endpoint="/models",
                 ),
@@ -1647,7 +1972,7 @@ class LLMProviderConfigManager:
                 provider_type=ProviderType.EXTERNAL,
                 priority=69,
                 endpoint=ProviderEndpoint(
-                    base_url="https://api.moonshot.ai/v1",
+                    base_url=FIXED_VENDOR_BASE_URLS["moonshot"],
                     chat_endpoint="/chat/completions",
                     models_endpoint="/models",
                 ),
@@ -1694,7 +2019,7 @@ class LLMProviderConfigManager:
                 provider_type=ProviderType.EXTERNAL,
                 priority=70,
                 endpoint=ProviderEndpoint(
-                    base_url="https://api.z.ai/api/paas/v4",
+                    base_url=FIXED_VENDOR_BASE_URLS["zai"],
                     chat_endpoint="/chat/completions",
                     models_endpoint="/models",
                 ),
@@ -1776,6 +2101,7 @@ class LLMProviderConfigManager:
                     max_context_length=131072,
                     max_output_tokens=131072,
                 ),
+                enabled=os.getenv("ZAI_ENABLED", "false").lower() == "true",
             ),
             ProviderConfig(
                 name="together",
@@ -1784,7 +2110,7 @@ class LLMProviderConfigManager:
                 provider_type=ProviderType.EXTERNAL,
                 priority=67,
                 endpoint=ProviderEndpoint(
-                    base_url="https://api.together.xyz/v1",
+                    base_url=FIXED_VENDOR_BASE_URLS["together"],
                     chat_endpoint="/chat/completions",
                     models_endpoint="/models",
                 ),
@@ -1831,7 +2157,7 @@ class LLMProviderConfigManager:
                 provider_type=ProviderType.EXTERNAL,
                 priority=66,
                 endpoint=ProviderEndpoint(
-                    base_url="https://api.fireworks.ai/inference/v1",
+                    base_url=FIXED_VENDOR_BASE_URLS["fireworks"],
                     chat_endpoint="/chat/completions",
                     models_endpoint="/models",
                 ),
@@ -1872,13 +2198,71 @@ class LLMProviderConfigManager:
                 ),
             ),
             ProviderConfig(
+                name="nous",
+                display_name="Nous Portal (Hermes)",
+                description=(
+                    "Nous Research Portal: OpenAI-compatible API for Hermes "
+                    "and other subscription models. Requires a Portal API key."
+                ),
+                provider_type=ProviderType.EXTERNAL,
+                priority=64,
+                endpoint=ProviderEndpoint(
+                    base_url=FIXED_VENDOR_BASE_URLS["nous"],
+                    chat_endpoint="/chat/completions",
+                    models_endpoint="/models",
+                ),
+                authentication=ProviderAuthentication(
+                    type=AuthenticationType.API_KEY,
+                    api_key_env_var="NOUS_API_KEY",
+                    api_key_header="Authorization",
+                    api_key_prefix="Bearer",
+                    validation_endpoint="/models",
+                ),
+                models=[
+                    ProviderModel(
+                        id="Hermes-4.3-36B",
+                        name="Hermes 4.3 36B",
+                        family="hermes",
+                        capabilities={"text", "reasoning"},
+                        context_length=131072,
+                        max_tokens=8192,
+                        supports_streaming=True,
+                    ),
+                    ProviderModel(
+                        id="Hermes-4-70B",
+                        name="Hermes 4 70B",
+                        family="hermes",
+                        capabilities={"text", "reasoning"},
+                        context_length=131072,
+                        max_tokens=8192,
+                        supports_streaming=True,
+                    ),
+                    ProviderModel(
+                        id="Hermes-4-405B",
+                        name="Hermes 4 405B",
+                        family="hermes",
+                        capabilities={"text", "reasoning"},
+                        context_length=131072,
+                        max_tokens=8192,
+                        supports_streaming=True,
+                    ),
+                ],
+                default_model="Hermes-4.3-36B",
+                capabilities={"streaming", "text_generation"},
+                limits=ProviderLimits(
+                    concurrent_requests=5,
+                    max_context_length=131072,
+                    max_output_tokens=8192,
+                ),
+            ),
+            ProviderConfig(
                 name="deepinfra",
                 display_name="DeepInfra",
                 description="Affordable hosted open-weight model inference",
                 provider_type=ProviderType.EXTERNAL,
                 priority=65,
                 endpoint=ProviderEndpoint(
-                    base_url="https://api.deepinfra.com/v1/openai",
+                    base_url=FIXED_VENDOR_BASE_URLS["deepinfra"],
                     chat_endpoint="/chat/completions",
                     models_endpoint="/models",
                 ),
@@ -1925,7 +2309,7 @@ class LLMProviderConfigManager:
                 provider_type=ProviderType.EXTERNAL,
                 priority=64,
                 endpoint=ProviderEndpoint(
-                    base_url="https://api.siliconflow.cn/v1",
+                    base_url=FIXED_VENDOR_BASE_URLS["siliconflow"],
                     chat_endpoint="/chat/completions",
                     models_endpoint="/models",
                 ),
@@ -1971,7 +2355,7 @@ class LLMProviderConfigManager:
                 provider_type=ProviderType.EXTERNAL,
                 priority=63,
                 endpoint=ProviderEndpoint(
-                    base_url="https://api.cohere.com/v1",
+                    base_url=FIXED_VENDOR_BASE_URLS["cohere"],
                     chat_endpoint="/chat",
                     models_endpoint="/models",
                 ),
@@ -2018,7 +2402,7 @@ class LLMProviderConfigManager:
                 provider_type=ProviderType.EXTERNAL,
                 priority=62,
                 endpoint=ProviderEndpoint(
-                    base_url="https://api.novita.ai/v3/openai",
+                    base_url=FIXED_VENDOR_BASE_URLS["novita"],
                     chat_endpoint="/chat/completions",
                     models_endpoint="/models",
                 ),
@@ -2065,7 +2449,7 @@ class LLMProviderConfigManager:
                 provider_type=ProviderType.EXTERNAL,
                 priority=61,
                 endpoint=ProviderEndpoint(
-                    base_url="https://api.gmi-serving.com/v1",
+                    base_url=FIXED_VENDOR_BASE_URLS["gmi-cloud"],
                     chat_endpoint="/chat/completions",
                     models_endpoint="/models",
                 ),
@@ -2173,8 +2557,9 @@ class LLMProviderConfigManager:
                 existing = self._providers[config.name]
                 if not existing.models and config.models:
                     logger.info("Restoring default models for existing provider: %s", config.name)
-                    existing.models = config.models
-                    self.add_provider(existing)
+                    candidate = deepcopy(existing)
+                    candidate.models = config.models
+                    self.add_provider(candidate)
                     updated += 1
                 continue
             self.add_provider(config)
@@ -2302,6 +2687,24 @@ def get_provider_config_manager() -> LLMProviderConfigManager:
     if _provider_config_manager is None:
         _provider_config_manager = LLMProviderConfigManager()
     return _provider_config_manager
+
+
+def get_provider_execution_spec(provider_name: str) -> Optional[Dict[str, Any]]:
+    """Return execution metadata for a configured provider."""
+    try:
+        from ai_karen_engine.config.provider_execution_resolver import (
+            resolve_provider_execution,
+        )
+
+        spec = resolve_provider_execution(provider_name)
+        return spec.to_dict() if spec else None
+    except Exception:
+        logger.debug(
+            "Failed to resolve provider execution metadata for %s",
+            provider_name,
+            exc_info=True,
+        )
+        return None
 
 
 def reset_provider_config_manager() -> None:

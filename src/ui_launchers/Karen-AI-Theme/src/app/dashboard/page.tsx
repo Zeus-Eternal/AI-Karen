@@ -9,37 +9,37 @@ import {
   useState,
 } from "react";
 import Image from "next/image";
+import dynamic from "next/dynamic";
 import {
-  Bell,
-  Binary,
-  Bot as BotIcon,
-  Brain,
-  LayoutGrid,
   Loader2,
   MessageSquare,
   PlugZap,
   RefreshCw,
-  ScrollText,
-  SettingsIcon as SettingsIconLucide,
   SlidersHorizontal,
-  UserCircle,
 } from "lucide-react";
 
 import { AuthWrapper } from "@/components/AuthWrapper";
+import { useAuth } from "@/lib/useAuth";
 import SettingsDialogComponent from "@/components/settings/SettingsDialog";
+import PersonaSettings from "@/components/settings/PersonaSettings";
 import { PluginHost } from "@/components/plugins/PluginHost";
+import { FileExplorerInventoryHost } from "@/components/plugins/FileExplorerInventoryHost";
 import { PluginErrorBoundary } from "@/plugin_host/PluginErrorBoundary";
 import PluginOverviewPage from "@/components/plugins/PluginOverviewPage";
+import PocketTTSWorkspace from "@/components/plugins/PocketTTSWorkspace";
 import AgentsOverviewPage from "@/components/automation/AgentsOverviewPage";
 import AgentsPage from "@/components/automation/AgentsPage";
 import TasksPage from "@/components/automation/TasksPage";
 import JobsPage from "@/components/automation/JobsPage";
 import CronJobsPage from "@/components/automation/CronJobsPage";
 import AccountPage from "@/components/account/AccountPage";
-import ChatInterface, {
-  SessionProvider,
-} from "@/components/chat/ChatInterface";
+import GrowthPage from "@/components/growth/GrowthPage";
+import { SessionProvider, useSession } from "@/components/chat/SessionProvider";
+import { useVerifiedConversationHandoff } from "@/components/chat/useVerifiedConversationHandoff";
+import { RuntimeApprovalProvider } from "@/components/approvals/RuntimeApprovalProvider";
+import { CardStudioWorkspace } from "@/components/card-studio/CardStudioWorkspace";
 import CommsCenterPage from "@/components/comms/CommsCenterPage";
+import { PersonalCommunicationsInboxProvider } from "@/components/comms/PersonalCommunicationsInbox";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -51,27 +51,49 @@ import {
 } from "@/components/ui/sheet";
 import {
   Sidebar,
-  SidebarContent as AppSidebarContent,
-  SidebarFooter as AppSidebarFooter,
-  SidebarGroup,
-  SidebarGroupLabel,
-  SidebarHeader as AppSidebarHeader,
   SidebarInset,
-  SidebarMenu,
-  SidebarMenuButton,
-  SidebarMenuItem,
   SidebarProvider,
   SidebarTrigger as AppSidebarTrigger,
 } from "@/components/ui/sidebar";
-import { Separator } from "@/components/ui/separator";
+import { KariWorkspaceNavigation } from "@/components/navigation/KariWorkspaceNavigation";
 
 import { usePluginRegistry } from "@/plugin_host/registry";
 import { usePluginRoutes } from "@/plugin_host/route-injector";
+import { isPocketTtsDashboardRoute, isVoiceStudioDashboardRoute } from "@/lib/voice-studio-navigation";
+
+/**
+ * Browser recovery keys are owned by the same authenticated identity as chat.
+ * AuthWrapper remounts the subtree on tenant or user changes.
+ */
+function PrincipalScopedSessionProvider({ children }: { children: React.ReactNode }) {
+  const { user, isAuthenticated } = useAuth();
+  if (!isAuthenticated || !user?.tenant_id?.trim() || !user?.user_id?.trim()) {
+    return <p role="status">Verifying account identity...</p>;
+  }
+  return (
+    <SessionProvider storagePrincipal={{
+      tenant_id: user.tenant_id,
+      user_id: user.user_id,
+    }}>
+      <PersonalCommunicationsInboxProvider tenantId={user.tenant_id} userId={user.user_id}>
+        <RuntimeApprovalProvider>{children}</RuntimeApprovalProvider>
+      </PersonalCommunicationsInboxProvider>
+    </SessionProvider>
+  );
+}
+
+const KarenCopilotConsumerChat = dynamic(
+  () => import("@/components/chat/copilotkit/KarenCopilotConsumerChat").then(
+    (module) => module.KarenCopilotConsumerChat,
+  ),
+  { ssr: false },
+);
 
 type ActiveView =
   | "chat"
   | "commsCenter"
   | "account"
+  | "growth"
   | "settings"
   | "agentsOverview"
   | "agents"
@@ -79,67 +101,89 @@ type ActiveView =
   | "jobs"
   | "cronJobs"
   | "pluginOverview"
+  | "pocketTts"
   | string;
 
 type BackendStatus = "checking" | "ready" | "failed";
 
-type NavItem = {
-  key: ActiveView;
-  label: string;
-  icon: React.ComponentType<{ className?: string }>;
-  className?: string;
-};
+function AgentWorkspaceView({ openChat }: { openChat: () => void }) {
+  const { setWorkspaceRunId, workspaceRunId } = useSession();
+  const { openConversation, handoffError } = useVerifiedConversationHandoff(openChat);
 
-type NavSubgroup = {
-  label: string;
-  icon: React.ComponentType<{ className?: string }>;
-  items: NavItem[];
-};
+  return (
+    <>
+      {handoffError && <p role="alert" className="mb-3 text-sm text-destructive">{handoffError}</p>}
+      {workspaceRunId && <div className="mb-3 flex items-center gap-2 rounded-lg border p-2 text-xs"><span>Context: execution {workspaceRunId.slice(0, 8)}</span><Button type="button" size="sm" variant="outline" onClick={() => setWorkspaceRunId(null)}>Clear context</Button></div>}
+      <AgentsPage onAskKaren={openChat} onOpenConversation={openConversation}
+        onDiscussRun={(runId) => { setWorkspaceRunId(runId); openChat(); }} />
+    </>
+  );
+}
+
+function CommsWorkspaceView({ onOpenChat, onOpenAgents, onOpenTasks }: {
+  onOpenChat: () => void;
+  onOpenAgents: () => void;
+  onOpenTasks: () => void;
+}) {
+  const { openConversation, handoffError } = useVerifiedConversationHandoff(onOpenChat);
+  return <>
+    {handoffError && <p role="alert" className="mb-3 text-sm text-destructive">{handoffError}</p>}
+    <CommsCenterPage onOpenChat={onOpenChat} onOpenAgents={onOpenAgents} onOpenTasks={onOpenTasks} onOpenConversation={openConversation} />
+  </>;
+}
 
 const MAX_BACKEND_RETRIES = 10;
 const BACKOFF_BASE_MS = 1000;
 const BACKOFF_MAX_MS = 30000;
 
-const PRIMARY_NAV: Array<{
-  section: string;
-  items: NavItem[];
-}> = [
-  {
-    section: "Assistant",
-    items: [
-      { key: "chat", label: "Chat", icon: MessageSquare },
-      { key: "commsCenter", label: "Comms Center", icon: Bell },
-    ],
-  },
-  {
-    section: "Personal",
-    items: [
-      { key: "account", label: "My Account", icon: UserCircle },
-      {
-        key: "settings",
-        label: "Application Settings",
-        icon: SettingsIconLucide,
-      },
-    ],
-  },
-];
-
-const RUNTIME_SUBGROUPS: NavSubgroup[] = [
-  {
-    label: "Agents & Workflows",
-    icon: Binary,
-    items: [
-      { key: "agentsOverview", label: "Agents Overview", icon: LayoutGrid },
-      { key: "agents", label: "Agents", icon: BotIcon },
-      { key: "tasks", label: "Tasks", icon: ScrollText },
-      { key: "jobs", label: "Jobs", icon: LayoutGrid },
-      { key: "cronJobs", label: "Cron Jobs", icon: Binary },
-    ],
-  },
-];
-
-export default function DashboardPage() {
+function DashboardWorkspace() {
+  const { isAdmin } = useAuth();
+  const canAdmin = isAdmin();
+  const { createNewSession } = useSession();
   const [activeMainView, setActiveMainView] = useState<ActiveView>("chat");
+  const [settingsInitialSection, setSettingsInitialSection] = useState<
+    'behavior' | 'model' | 'voice' | 'channels' | 'telegram-bot' | 'whatsapp-cloud'
+  >('behavior');
+  const [automationRefreshVersion, setAutomationRefreshVersion] = useState(0);
+  // A fixed, host-owned deep link from the Plugin Store opens the same
+  // settings panel as Plugins & Tools. No execution or provider decisions
+  // are inferred from URL parameters. Only this explicit route is accepted.
+  useEffect(() => {
+    if (isPocketTtsDashboardRoute(window.location.search)) {
+      setActiveMainView("pocketTts");
+    } else if (isVoiceStudioDashboardRoute(window.location.search)) {
+      setSettingsInitialSection('voice');
+      setActiveMainView('settings');
+    }
+  }, []);
+  const [karenPanelOpen, setKarenPanelOpen] = useState(false);
+  const karenLauncherRef = useRef<HTMLButtonElement | null>(null);
+  const karenPanelRef = useRef<HTMLDivElement | null>(null);
+
+  // Navigation follows the mounted canonical chat controller accepting a
+  // reviewable draft; a plugin dispatch alone cannot assert a successful save.
+  useEffect(() => {
+    const showPreparedDraft = () => {
+      setKarenPanelOpen(false);
+      setActiveMainView("chat");
+    };
+    window.addEventListener("karen:chat-draft-prepared", showPreparedDraft);
+    return () => window.removeEventListener("karen:chat-draft-prepared", showPreparedDraft);
+  }, []);
+
+  useEffect(() => {
+    if (!karenPanelOpen || activeMainView === "chat") return;
+    karenPanelRef.current?.focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setKarenPanelOpen(false);
+        karenLauncherRef.current?.focus();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [karenPanelOpen, activeMainView]);
   const [imgErrors, setImgErrors] = useState<Record<string, boolean>>({});
   const [backendStatus, setBackendStatus] = useState<BackendStatus>("checking");
   const [backendCheckRetries, setBackendCheckRetries] = useState(0);
@@ -148,7 +192,8 @@ export default function DashboardPage() {
   const mountedRef = useRef(true);
   const retryTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const { loading: pluginsLoading } = usePluginRegistry();
+  const { loading: pluginsLoading, getPluginsWithUI } = usePluginRegistry();
+  const fileExplorerPluginId = getPluginsWithUI().find(plugin => plugin.id === 'file-explorer')?.id;
   const { sidebarEntries, viewMap } = usePluginRoutes();
 
   const clearRetryTimeout = useCallback(() => {
@@ -220,7 +265,7 @@ export default function DashboardPage() {
 
     setBackendStatus("failed");
     setBackendErrorMessage(
-      "Karen AI could not connect to backend services after multiple attempts.",
+      "KAREN could not connect to backend services after multiple attempts.",
     );
   }, [clearRetryTimeout]);
 
@@ -275,22 +320,68 @@ export default function DashboardPage() {
 
   const staticViewMap = useMemo<Record<string, React.ReactNode>>(
     () => ({
-      chat: (
-        <SessionProvider>
-          <ChatInterface />
-        </SessionProvider>
+
+      settings: (
+        <SettingsDialogComponent
+          initialSection={settingsInitialSection}
+          adminMode={canAdmin}
+        />
       ),
-      settings: <SettingsDialogComponent />,
-      pluginOverview: <PluginOverviewPage />,
-      agentsOverview: <AgentsOverviewPage />,
-      agents: <AgentsPage />,
-      tasks: <TasksPage />,
+      cardStudio: <CardStudioWorkspace />,
+      personaStudio: (
+        <section data-testid="persona-studio-workspace" className="mx-auto w-full max-w-5xl space-y-5 overflow-y-auto p-4 md:p-7">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-xl font-semibold">Persona Studio</h2>
+              <p className="text-sm text-muted-foreground">Customize Karen’s presentation using your existing account and conversation.</p>
+            </div>
+            <Button type="button" variant="outline" onClick={() => setActiveMainView("chat")}>
+              <MessageSquare className="mr-2 h-4 w-4" aria-hidden="true" />Return to Karen
+            </Button>
+          </div>
+          <PersonaSettings />
+        </section>
+      ),
+      pluginOverview: (
+        <PluginOverviewPage
+          onOpenVoiceStudio={() => {
+            setSettingsInitialSection('voice');
+            setActiveMainView('settings');
+          }}
+          onOpenPocketTts={() => setActiveMainView("pocketTts")}
+          onOpenChannels={(pluginId) => {
+            if (pluginId === 'telegram-bot') {
+              setSettingsInitialSection(canAdmin ? 'telegram-bot' : 'channels');
+            } else if (pluginId === 'whatsapp-cloud') {
+              setSettingsInitialSection(canAdmin ? 'whatsapp-cloud' : 'channels');
+            } else {
+              setSettingsInitialSection('channels');
+            }
+            setActiveMainView('settings');
+          }}
+        />
+      ),
+      pocketTts: <PocketTTSWorkspace
+        onOpenVoiceStudio={() => {
+          setSettingsInitialSection("voice");
+          setActiveMainView("settings");
+        }}
+        onOpenPlugins={() => setActiveMainView("pluginOverview")}
+      />,
+      agentsOverview: <AgentsOverviewPage onManageTasks={() => setActiveMainView("tasks")} onManageSequences={() => setActiveMainView("jobs")} />,
+      agents: <AgentWorkspaceView openChat={() => setActiveMainView("chat")} />,
+      tasks: <TasksPage refreshVersion={automationRefreshVersion} />,
       jobs: <JobsPage />,
-      cronJobs: <CronJobsPage />,
-      commsCenter: <CommsCenterPage />,
+      cronJobs: <CronJobsPage refreshVersion={automationRefreshVersion} />,
+      commsCenter: <CommsWorkspaceView
+        onOpenAgents={() => setActiveMainView("agents")}
+        onOpenTasks={() => setActiveMainView("tasks")}
+        onOpenChat={() => setActiveMainView("chat")}
+      />,
       account: <AccountPage />,
+      growth: <GrowthPage />,
     }),
-    [],
+    [settingsInitialSection, automationRefreshVersion, canAdmin],
   );
 
   const currentViewContent = useMemo(() => {
@@ -308,7 +399,18 @@ export default function DashboardPage() {
           }
         >
           <PluginErrorBoundary pluginId={viewMap[activeMainView]}>
-            <PluginHost pluginId={viewMap[activeMainView]} />
+            {viewMap[activeMainView] === "file-explorer" ? (
+              <FileExplorerInventoryHost>
+                {(componentProps) => (
+                  <PluginHost
+                    pluginId={viewMap[activeMainView]}
+                    componentProps={componentProps}
+                  />
+                )}
+              </FileExplorerInventoryHost>
+            ) : (
+              <PluginHost pluginId={viewMap[activeMainView]} />
+            )}
           </PluginErrorBoundary>
         </Suspense>
       );
@@ -328,68 +430,92 @@ export default function DashboardPage() {
     );
   }, [activeMainView, staticViewMap, viewMap]);
 
-  if (backendStatus !== "ready") {
-    return (
-      <AuthWrapper>
-        <div className="flex h-screen w-full items-center justify-center bg-background px-6">
-          <div className="flex max-w-md flex-col items-center space-y-4 text-center">
-            <Loader2
-              className={`h-8 w-8 text-primary ${
-                backendStatus === "checking" ? "animate-spin" : ""
-              }`}
-            />
+  const backendGate =
+    backendStatus === "ready" ? null : (
+      <div
+        className="flex min-h-0 flex-1 items-center justify-center px-6"
+        data-testid="backend-health-gate"
+      >
+        <div className="karen-surface flex max-w-md flex-col items-center space-y-4 rounded-2xl p-6 text-center">
+          <Loader2
+            className={`h-7 w-7 text-primary ${
+              backendStatus === "checking" ? "animate-spin" : ""
+            }`}
+          />
 
-            <div>
-              <h2 className="text-lg font-semibold text-foreground">
-                {backendStatus === "failed"
-                  ? "Backend Connection Failed"
-                  : "Initializing Karen AI"}
-              </h2>
+          <div>
+            <h2 className="text-base font-semibold text-foreground">
+              {backendStatus === "failed"
+                ? "Backend Connection Failed"
+                : "Initializing KAREN"}
+            </h2>
 
-              <p className="mt-1 text-sm text-muted-foreground">
-                {backendStatus === "failed"
-                  ? backendErrorMessage
-                  : "Connecting to backend services..."}
+            <p className="mt-1 text-sm text-muted-foreground">
+              {backendStatus === "failed"
+                ? backendErrorMessage
+                : "The workspace will stay mounted while backend services become ready."}
+            </p>
+
+            {backendStatus === "checking" && backendCheckRetries > 0 && (
+              <p className="mt-2 text-xs text-muted-foreground">
+                Retrying connection ({backendCheckRetries}/{MAX_BACKEND_RETRIES})...
               </p>
-
-              {backendStatus === "checking" && backendCheckRetries > 0 && (
-                <p className="mt-2 text-xs text-muted-foreground">
-                  Retrying connection ({backendCheckRetries}/{MAX_BACKEND_RETRIES}
-                  )...
-                </p>
-              )}
-            </div>
-
-            {backendStatus === "failed" && (
-              <Button
-                type="button"
-                variant="outline"
-                onClick={handleRetryBackend}
-                className="gap-2"
-              >
-                <RefreshCw className="h-4 w-4" />
-                Retry Connection
-              </Button>
             )}
           </div>
+
+          {backendStatus === "failed" && (
+            <Button
+              type="button"
+              variant="outline"
+              onClick={handleRetryBackend}
+              className="gap-2"
+            >
+              <RefreshCw className="h-4 w-4" />
+              Retry Connection
+            </Button>
+          )}
         </div>
-      </AuthWrapper>
+      </div>
     );
-  }
 
   return (
-    <AuthWrapper>
       <SidebarProvider>
-        <div className="flex h-screen w-full flex-col bg-background text-foreground">
-          <header className="sticky top-0 z-30 flex items-center justify-between border-b border-border bg-background/90 p-3 shadow-sm backdrop-blur-md md:p-4">
+        <div className="karen-app-shell flex h-dvh min-h-0 w-full flex-col overflow-hidden bg-background text-foreground">
+          <header className="z-30 flex h-14 shrink-0 items-center justify-between border-b border-border/70 bg-background/80 px-3 backdrop-blur-xl md:px-4">
             <div className="flex items-center space-x-3">
               <AppSidebarTrigger className="mr-1 md:mr-2" />
-              <Brain className="h-7 w-7 shrink-0 text-primary md:h-8 md:w-8" />
-              <h1 className="text-xl font-semibold tracking-tight md:text-2xl">
-                Karen AI
-              </h1>
+              <Image
+                src="/brand/karen-mark.svg"
+                alt=""
+                width={32}
+                height={32}
+                className="h-7 w-7 shrink-0 md:h-8 md:w-8"
+                priority
+              />
+              <div className="flex items-baseline gap-2.5">
+                <h1 className="font-mono text-sm font-bold uppercase tracking-[0.18em] text-foreground md:text-[15px]">
+                  KAREN
+                </h1>
+                <span className="hidden font-mono text-[9px] font-semibold uppercase tracking-[0.16em] text-primary/80 sm:inline">
+                  Local-first runtime
+                </span>
+              </div>
             </div>
 
+            <div className="flex items-center gap-2">
+              {activeMainView !== "chat" && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setActiveMainView("chat")}
+                  aria-label="Return to your Karen conversation"
+                  className="gap-2"
+                >
+                  <MessageSquare className="h-4 w-4" />
+                  <span className="hidden sm:inline">Ask Karen</span>
+                </Button>
+              )}
             <Sheet>
               <SheetTrigger asChild>
                 <Button variant="ghost" size="icon" aria-label="Settings">
@@ -408,162 +534,107 @@ export default function DashboardPage() {
                 </div>
               </SheetContent>
             </Sheet>
+            </div>
           </header>
 
-          <div className="flex flex-1">
+          <div className="flex min-h-0 flex-1 overflow-hidden">
             <Sidebar
               variant="sidebar"
               collapsible="icon"
-              className="z-20 border-r"
+              className="z-20 border-r border-sidebar-border/80 bg-sidebar/90 backdrop-blur-xl"
             >
-              <AppSidebarHeader>
-                <h2 className="px-2 py-1 text-lg font-semibold tracking-tight">
-                  Navigation
-                </h2>
-              </AppSidebarHeader>
-
-              <Separator className="my-1" />
-
-              <AppSidebarContent className="space-y-4 p-2">
-                {PRIMARY_NAV.map((group, groupIndex) => (
-                  <div key={group.section}>
-                    <SidebarGroup>
-                      <SidebarGroupLabel className="mb-2 px-2 text-xs font-bold uppercase tracking-widest text-primary/70">
-                        {group.section}
-                      </SidebarGroupLabel>
-                      <SidebarMenu>
-                        {group.items.map((item) => {
-                          const Icon = item.icon;
-
-                          return (
-                            <SidebarMenuItem key={item.key}>
-                              <SidebarMenuButton
-                                onClick={() => setActiveMainView(item.key)}
-                                isActive={activeMainView === item.key}
-                                className={`w-full ${item.className ?? ""}`}
-                              >
-                                <Icon className="h-4 w-4" />
-                                <span>{item.label}</span>
-                              </SidebarMenuButton>
-                            </SidebarMenuItem>
-                          );
-                        })}
-                      </SidebarMenu>
-                    </SidebarGroup>
-
-                    {groupIndex < PRIMARY_NAV.length - 1 && (
-                      <Separator className="mx-2 bg-border/50" />
-                    )}
-                  </div>
-                ))}
-
-                <Separator className="mx-2 bg-border/50" />
-
-                <SidebarGroup>
-                  <SidebarGroupLabel className="mb-2 px-2 text-xs font-bold uppercase tracking-widest text-primary/70">
-                    Agents & Plugins
-                  </SidebarGroupLabel>
-
-                  <div className="mt-4 space-y-4 px-2">
-                    {RUNTIME_SUBGROUPS.map((subgroup) => {
-                      const SubgroupIcon = subgroup.icon;
-
-                      return (
-                        <div key={subgroup.label}>
-                          <p className="mb-2 flex items-center text-[10px] font-semibold uppercase text-muted-foreground/60">
-                            <SubgroupIcon className="mr-1.5 h-3 w-3" />
-                            {subgroup.label}
-                          </p>
-
-                          <SidebarMenu>
-                            {subgroup.items.map((item) => {
-                              const Icon = item.icon;
-
-                              return (
-                                <SidebarMenuItem key={item.key}>
-                                  <SidebarMenuButton
-                                    onClick={() => setActiveMainView(item.key)}
-                                    isActive={activeMainView === item.key}
-                                    className="h-8 w-full text-xs"
-                                  >
-                                    <Icon className="h-3.5 w-3.5" />
-                                    {item.label}
-                                  </SidebarMenuButton>
-                                </SidebarMenuItem>
-                              );
-                            })}
-                          </SidebarMenu>
-                        </div>
-                      );
-                    })}
-
-                    <div>
-                      <p className="mb-2 flex items-center text-[10px] font-semibold uppercase text-muted-foreground/60">
-                        <PlugZap className="mr-1.5 h-3 w-3" />
-                        Plugins
-                      </p>
-
-                      <SidebarMenu>
-                        <SidebarMenuItem>
-                          <SidebarMenuButton
-                            onClick={() => setActiveMainView("pluginOverview")}
-                            isActive={activeMainView === "pluginOverview"}
-                            className="h-8 w-full text-xs"
-                          >
-                            <LayoutGrid className="h-3.5 w-3.5" />
-                            Plugin Overview
-                          </SidebarMenuButton>
-                        </SidebarMenuItem>
-
-                        {!pluginsLoading &&
-                          sidebarEntries.map((entry) => (
-                            <SidebarMenuItem key={entry.viewKey}>
-                              <SidebarMenuButton
-                                onClick={() => setActiveMainView(entry.viewKey)}
-                                isActive={activeMainView === entry.viewKey}
-                                className="h-8 w-full text-xs"
-                              >
-                                {renderPluginMenuIcon(
-                                  entry.pluginId,
-                                  entry.iconPath,
-                                )}
-                                {entry.label}
-                              </SidebarMenuButton>
-                            </SidebarMenuItem>
-                          ))}
-
-                        {pluginsLoading && (
-                          <SidebarMenuItem>
-                            <div className="flex h-8 items-center gap-2 px-2 text-xs text-muted-foreground">
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                              Loading plugins...
-                            </div>
-                          </SidebarMenuItem>
-                        )}
-                      </SidebarMenu>
-                    </div>
-                  </div>
-                </SidebarGroup>
-              </AppSidebarContent>
-
-              <AppSidebarFooter className="relative overflow-visible border-t bg-muted/20 p-4">
-                <div className="flex flex-col items-center gap-1">
-                  <Brain className="h-4 w-4 text-primary/50" />
-                  <p className="text-[10px] font-medium uppercase tracking-tighter text-muted-foreground/60">
-                    Karen AI Unified Platform
-                  </p>
-                </div>
-              </AppSidebarFooter>
+              <KariWorkspaceNavigation
+                activeView={activeMainView}
+                onNavigate={(view) => {
+                  if (view === "settings") setSettingsInitialSection("behavior");
+                  setActiveMainView(view);
+                }}
+                onNewConversation={async () => {
+                  await createNewSession();
+                  setKarenPanelOpen(false);
+                  setActiveMainView("chat");
+                }}
+                isAdmin={isAdmin()}
+                pluginEntries={sidebarEntries}
+                pluginsLoading={pluginsLoading}
+                renderPluginIcon={renderPluginMenuIcon}
+              />
             </Sidebar>
 
-            <SidebarInset className="flex min-h-0 flex-1 flex-col">
-              <div className="container flex flex-1 flex-col overflow-y-auto p-4 md:p-6">
-                {currentViewContent}
+            <SidebarInset className="karen-workspace-grid flex min-h-0 min-w-0 flex-1 flex-col bg-transparent">
+              <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden p-2 md:p-3">
+                <div className="karen-surface flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-2xl">
+                  <div
+                    id="persistent-karen-panel"
+                    ref={karenPanelRef}
+                    tabIndex={-1}
+                    role={activeMainView !== "chat" && karenPanelOpen ? "dialog" : undefined}
+                    aria-label={activeMainView !== "chat" && karenPanelOpen ? "Karen conversation" : undefined}
+                    data-testid="persistent-karen-conversation"
+                    className={backendStatus === "ready" && (activeMainView === "chat" || karenPanelOpen)
+                      ? activeMainView === "chat" ? "flex min-h-0 flex-1 flex-col" : "fixed inset-x-2 top-16 bottom-20 z-50 flex flex-col overflow-hidden rounded-xl border border-border bg-background shadow-2xl sm:inset-x-auto sm:right-3 sm:bottom-20 sm:w-[min(440px,calc(100vw-24px))]"
+                      : "hidden"}
+                    aria-hidden={backendStatus !== "ready" || (activeMainView !== "chat" && !karenPanelOpen)}
+                  >
+                    <KarenCopilotConsumerChat
+                       onOpenAgents={() => setActiveMainView("agents")}
+                       onOpenPlugins={() => {
+                         setKarenPanelOpen(false);
+                         setActiveMainView("pluginOverview");
+                       }}
+                       fileExplorerPluginId={fileExplorerPluginId}
+                       onOpenTasks={() => {
+                         setKarenPanelOpen(false);
+                         setActiveMainView("tasks");
+                       }}
+                       onOpenCronJobs={() => {
+                         setKarenPanelOpen(false);
+                         setActiveMainView("cronJobs");
+                       }}
+                       onAutomationCommitted={() =>
+                         setAutomationRefreshVersion((version) => version + 1)
+                       }
+                       onOpenProviderSettings={() => {
+                         setSettingsInitialSection('model');
+                         setKarenPanelOpen(false);
+                         setActiveMainView("settings");
+                       }}
+                     />
+                  </div>
+                  <div
+                    key={activeMainView}
+                    data-testid="workspace-scroll-region"
+                    className={
+                      activeMainView === "chat" && backendStatus === "ready"
+                        ? "hidden"
+                        : "min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain"
+                    }
+                  >
+                    {backendGate ?? (activeMainView === "chat" ? null : currentViewContent)}
+                  </div>
+                </div>
               </div>
             </SidebarInset>
+            {activeMainView !== "chat" && backendStatus === "ready" && (
+              <div className="fixed bottom-4 right-4 z-[60] flex gap-2">
+                {karenPanelOpen && <Button type="button" variant="outline" onClick={() => setKarenPanelOpen(false)} aria-label="Collapse Karen conversation">Close panel</Button>}
+                <Button ref={karenLauncherRef} type="button" onClick={() => setKarenPanelOpen((open) => !open)} aria-expanded={karenPanelOpen} aria-controls="persistent-karen-panel">
+                  <MessageSquare className="mr-2 h-4 w-4" /> {karenPanelOpen ? "Hide Karen" : "Ask Karen"}
+                </Button>
+              </div>
+            )}
           </div>
         </div>
       </SidebarProvider>
+  );
+}
+
+export default function DashboardPage() {
+  return (
+    <AuthWrapper>
+      <PrincipalScopedSessionProvider>
+        <DashboardWorkspace />
+      </PrincipalScopedSessionProvider>
     </AuthWrapper>
   );
 }

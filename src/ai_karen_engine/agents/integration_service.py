@@ -1,15 +1,24 @@
 """
 Agent Integration Service
 
-This module provides the main integration service that connects the UI components
-with the backend agent orchestration system, handling all execution modes and
-providing a unified interface for agent interactions.
+.. deprecated::
+    The legacy integration service is deprecated. Multi-agent execution is now
+    handled by ``ai_karen_engine.agent_medusa``. Legacy UI modes may still use
+    this service via ``agents.adapters.medusa_adapter``.
 """
 
 import asyncio
 import logging
+import warnings
 from datetime import datetime
-from typing import Any, AsyncGenerator, Dict, List, Optional, Set
+from typing import Any, AsyncGenerator, Dict, List, Optional
+
+warnings.warn(
+    "ai_karen_engine.agents.integration_service is deprecated. "
+    "Use ai_karen_engine.agent_medusa instead.",
+    DeprecationWarning,
+    stacklevel=2,
+)
 
 from .models import (
     AgentRequest,
@@ -22,7 +31,7 @@ from .models import (
     AgentStatus,
     AgentError,
     StreamChunk,
-    AgentMetrics
+    AgentMetrics,
 )
 from .execution_handlers import get_execution_handler
 from .lifecycle_manager import get_lifecycle_manager
@@ -36,6 +45,13 @@ try:
 except Exception:  # pragma: no cover - optional dependency chain
     AgentRegistry = None
     HAS_AGENT_REGISTRY = False
+
+try:
+    from .adapters.medusa_adapter import MedusaAdapter
+    HAS_MEDUSA_ADAPTER = True
+except Exception:  # pragma: no cover - optional dependency chain
+    MedusaAdapter = None
+    HAS_MEDUSA_ADAPTER = False
 
 logger = logging.getLogger(__name__)
 
@@ -396,7 +412,21 @@ class AgentIntegrationService:
                 metadata={"request_id": request.request_id}
             )
             
-            # Get execution handler
+            # Get execution handler or delegate to Medusa for multi-agent
+            if selected_agent.execution_mode == AgentExecutionMode.DEEP_AGENTS and HAS_MEDUSA_ADAPTER:
+                medusa_adapter = MedusaAdapter()
+                response = await medusa_adapter.execute(request)
+                response.metadata.update({
+                    "routing": routing_metadata,
+                    "selected_agent": {
+                        "agent_id": selected_agent.agent_id,
+                        "name": selected_agent.name,
+                        "execution_mode": selected_agent.execution_mode.value,
+                        "delegated_to": "medusa",
+                    }
+                })
+                return response
+            
             handler = get_execution_handler(selected_agent.execution_mode)
             
             # Update request with selected agent info
@@ -534,7 +564,23 @@ class AgentIntegrationService:
                 metadata={"request_id": request.request_id}
             )
             
-            # Get execution handler
+            # Get execution handler or delegate to Medusa for multi-agent
+            if selected_agent.execution_mode == AgentExecutionMode.DEEP_AGENTS and HAS_MEDUSA_ADAPTER:
+                medusa_adapter = MedusaAdapter()
+                async for stream_response in medusa_adapter.execute_stream(request):
+                    stream_response.metadata = stream_response.metadata or {}
+                    stream_response.metadata.update({
+                        "routing": routing_metadata,
+                        "selected_agent": {
+                            "agent_id": selected_agent.agent_id,
+                            "name": selected_agent.name,
+                            "execution_mode": selected_agent.execution_mode.value,
+                            "delegated_to": "medusa",
+                        }
+                    })
+                    yield stream_response
+                return
+            
             handler = get_execution_handler(selected_agent.execution_mode)
             
             # Update request with selected agent info

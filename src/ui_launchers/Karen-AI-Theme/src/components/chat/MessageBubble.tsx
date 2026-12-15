@@ -1,9 +1,11 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import type { ChatMessage } from '@/lib/types';
+import type { ChatMessage, Citation } from '@/lib/types';
 import type { SuggestedAction } from '@/lib/agent-ui/service';
+import { apiClient } from '@/lib/api';
 import Image from 'next/image';
+import Link from 'next/link';
 import { format } from 'date-fns';
 import {
   AlertTriangle,
@@ -19,6 +21,7 @@ import {
   ThumbsDown,
   ThumbsUp,
   User,
+  X,
   Zap,
 } from 'lucide-react';
 
@@ -43,6 +46,7 @@ import { ChatRenderedContent } from '@/lib/chat-renderer';
 
 import CitationBadge from './CitationBadge';
 import SourceList from './SourceList';
+import { KarenPluginManagementPreflight } from './KarenPluginManagementPreflight';
 
 interface MessageBubbleProps {
   message: ChatMessage;
@@ -111,10 +115,6 @@ const copyTextFallback = (text: string): boolean => {
 };
 
 const getActionLabel = (action: SuggestedAction): string => {
-  if (action.type === 'routing.profile.list') {
-    return 'Show Available Profiles';
-  }
-
   return action.description || action.type || 'Perform Action';
 };
 
@@ -123,16 +123,22 @@ const renderMetadataPair = ({
   value,
   title,
   valueClassName = 'font-semibold',
+  testId,
 }: {
   label: string;
   value: string;
   title?: string;
   valueClassName?: string;
+  testId?: string;
 }) => {
   return (
     <div className="flex justify-between gap-2">
       <span className="text-muted-foreground">{label}:</span>
-      <span className={valueClassName} title={title || value}>
+      <span 
+        className={valueClassName} 
+        title={title || value}
+        data-testid={testId}
+      >
         {value}
       </span>
     </div>
@@ -148,8 +154,21 @@ export function MessageBubble({ message, onActionClick }: MessageBubbleProps) {
   const [showDetails, setShowDetails] = useState(false);
   const [feedback, setFeedback] = useState<FeedbackValue>(null);
   const [feedbackSubmitted, setFeedbackSubmitted] = useState(false);
+  const [feedbackError, setFeedbackError] = useState<string | null>(null);
 
   const responseDetailsId = `response-details-${message.id}`;
+  const feedbackTrajectoryId = String(message.metadata?.trajectory_id || '').trim();
+  const compositionStatus = isAssistant && typeof message.metadata?.answer_composition_status === 'string'
+    ? message.metadata.answer_composition_status : '';
+  const compositionLabel: Record<string, string> = {
+    grounded_model: 'Verified grounded answer',
+    retrieved_evidence: 'Retrieved evidence only',
+    source_observation: 'Provider observation',
+    capability_unavailable: 'Live capability unavailable',
+  };
+  const evidenceLabel = Object.prototype.hasOwnProperty.call(compositionLabel, compositionStatus)
+    ? compositionLabel[compositionStatus] : null;
+
   const normalizedContent = useMemo(
     () => sanitizeChatContent(message.content),
     [message.content],
@@ -187,8 +206,6 @@ export function MessageBubble({ message, onActionClick }: MessageBubbleProps) {
     statusLabel,
     showFallbackRow,
     fallbackLabel,
-    showReasonRow,
-    reasonLabel,
     showTokensRow,
     tokensLabel,
     memoryUsedLabel,
@@ -198,6 +215,7 @@ export function MessageBubble({ message, onActionClick }: MessageBubbleProps) {
     memoryLatencyLabel,
     memoryDegradedLabel,
     writebackStatusLabel,
+    providerAttempts,
   } = deriveResponseDetailsPresentation(message.metadata);
 
   const normalizedDegradedNotice = useMemo(
@@ -209,12 +227,38 @@ export function MessageBubble({ message, onActionClick }: MessageBubbleProps) {
     Boolean(normalizedDegradedNotice) &&
     normalizedDegradedNotice.toLowerCase() !== normalizedContent.toLowerCase();
 
-  const hasCitations =
-    !isUser && Array.isArray(message.citations) && message.citations.length > 0;
+  // Replay uses the canonical persisted metadata when the transport did not
+  // promote citations into the message view model. Never synthesize citations.
+  const restoredCitations = message.metadata?.citations;
+  const citations: Citation[] = Array.isArray(message.citations)
+    ? message.citations
+    : Array.isArray(restoredCitations)
+      ? restoredCitations.filter(
+          (item): item is Citation =>
+            Boolean(item) && typeof item === 'object' &&
+            typeof item.url === 'string' && /^https?:\/\//i.test(item.url),
+        )
+      : [];
+  const hasCitations = !isUser && citations.length > 0;
 
-  const hasStructuredContent =
-    Boolean(message.structuredContent) &&
-    Object.keys(message.structuredContent || {}).length > 0;
+  const managementPreflight = isAssistant
+    ? message.structuredContent?.plugin_management_preflight
+    : undefined;
+  const structuredEntries = Object.entries(message.structuredContent || {}).filter(
+    ([key]) => !isAssistant || key !== 'plugin_management_preflight',
+  );
+  const hasStructuredContent = structuredEntries.length > 0;
+
+  const isDocumentAuthorConsent = isAssistant && (
+    message.metadata?.intent === 'writing_style.document_consent.issue' ||
+    message.metadata?.approval_intent === 'writing_style.document_consent.issue'
+  );
+  const authorConsentApprovalId = String(message.metadata?.approval_id || '');
+  const canReviewAuthorConsent = isDocumentAuthorConsent &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(authorConsentApprovalId);
+  const hasApprovalActions = Boolean(
+    message.actions?.some((action) => action.type.startsWith('approval.')),
+  );
 
   const timestampLabel = useMemo(
     () => getSafeTimestampLabel(message.timestamp),
@@ -274,20 +318,40 @@ export function MessageBubble({ message, onActionClick }: MessageBubbleProps) {
 
   const handleFeedback = useCallback(
     async (type: Exclude<FeedbackValue, null>) => {
-      const nextFeedback = feedback === type ? null : type;
-      setFeedback(nextFeedback);
-
-      if (!nextFeedback || feedbackSubmitted) {
+      if (feedbackSubmitted || feedback === type) {
         return;
       }
 
-      /*
-       * Feedback remains UI-local until the backend feedback endpoint is wired.
-       * Do not fake provider/runtime metadata from this control.
-       */
+      if (!feedbackTrajectoryId) {
+        setFeedbackError('Feedback is unavailable for this response because runtime evidence is missing.');
+        return;
+      }
+
+      const previousFeedback = feedback;
+      setFeedback(type);
+      setFeedbackError(null);
       setFeedbackSubmitted(true);
+
+      try {
+        await apiClient.post('/api/progress/feedback', {
+          trajectory_id: feedbackTrajectoryId,
+          feedback_type: type === 'up' ? 'thumbs_up' : 'thumbs_down',
+          message_id: String(message.metadata?.assistant_message_id || message.id),
+        });
+      } catch (error) {
+        console.error('Failed to persist response feedback:', error);
+        setFeedback(previousFeedback);
+        setFeedbackSubmitted(false);
+        setFeedbackError('Feedback was not saved. Try again.');
+      }
     },
-    [feedback, feedbackSubmitted],
+    [
+      feedback,
+      feedbackSubmitted,
+      feedbackTrajectoryId,
+      message.id,
+      message.metadata?.assistant_message_id,
+    ],
   );
 
   return (
@@ -317,6 +381,7 @@ export function MessageBubble({ message, onActionClick }: MessageBubbleProps) {
             ? 'rounded-tr-none bg-primary text-primary-foreground'
             : 'w-full flex-1 rounded-tl-none bg-card ring-1 ring-border/5'
         }`}
+        data-testid={isUser ? 'chat-message-user' : 'chat-message-assistant'}
       >
         <CardContent className="p-2 sm:p-3 md:p-4">
           <div className="flex items-start justify-between gap-2">
@@ -331,10 +396,18 @@ export function MessageBubble({ message, onActionClick }: MessageBubbleProps) {
               )}
 
               {message.content && (
-                <ChatRenderedContent
-                  content={normalizedContent}
-                  emphasize={isSystemMessage}
-                />
+                <div data-testid="chat-message-content">
+                  <ChatRenderedContent
+                    content={normalizedContent}
+                    emphasize={isSystemMessage}
+                  />
+                </div>
+              )}
+
+              {evidenceLabel && (
+                <p data-testid="chat-evidence-status" className="mt-2 text-xs text-muted-foreground">
+                  {evidenceLabel}
+                </p>
               )}
 
               {/*
@@ -389,6 +462,7 @@ export function MessageBubble({ message, onActionClick }: MessageBubbleProps) {
                     aria-label={
                       showDetails ? 'Hide response details' : 'Show response details'
                     }
+                    data-testid="chat-response-details-toggle"
                     aria-expanded={showDetails}
                     aria-controls={responseDetailsId}
                   >
@@ -410,6 +484,7 @@ export function MessageBubble({ message, onActionClick }: MessageBubbleProps) {
                     <div
                       id={responseDetailsId}
                       className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1.5 rounded-xl border border-border/30 bg-muted/40 p-2.5 font-mono text-[10px] shadow-inner animate-in fade-in zoom-in-95 duration-200"
+                      data-testid="chat-response-details-panel"
                       role="region"
                       aria-label="Response details"
                     >
@@ -425,33 +500,40 @@ export function MessageBubble({ message, onActionClick }: MessageBubbleProps) {
                       {renderMetadataPair({
                         label: 'Requested Provider',
                         value: requestedProviderLabel,
+                        testId: 'chat-requested-provider',
                       })}
                       {renderMetadataPair({
                         label: 'Actual Provider',
                         value: providerLabel,
+                        testId: 'chat-actual-provider',
                       })}
                       {renderMetadataPair({
                         label: 'Requested Model',
                         value: requestedModelLabel,
                         valueClassName: 'max-w-[120px] truncate font-semibold',
+                        testId: 'chat-requested-model',
                       })}
                       {renderMetadataPair({
                         label: 'Actual Model',
                         value: modelLabel,
                         title: modelTitle,
                         valueClassName: 'max-w-[120px] truncate font-semibold',
+                        testId: 'chat-actual-model',
                       })}
                       {renderMetadataPair({
                         label: 'Response Source',
                         value: sourceLabel,
+                        testId: 'chat-response-source',
                       })}
                       {renderMetadataPair({
                         label: 'Fallback Level',
                         value: fallbackLevelLabel,
+                        testId: 'chat-fallback-level',
                       })}
                       {renderMetadataPair({
                         label: 'Runtime Engine',
                         value: runtimeEngineLabel,
+                        testId: 'chat-runtime-engine',
                       })}
                       {renderMetadataPair({
                         label: 'Speed',
@@ -467,7 +549,7 @@ export function MessageBubble({ message, onActionClick }: MessageBubbleProps) {
                       {showStatusRow && (
                         <div className="col-span-2 mt-1 flex justify-between border-t border-border/20 pt-1">
                           <span className="text-muted-foreground">Status:</span>
-                          <span className="flex items-center gap-1 font-semibold text-amber-500">
+                          <span className="flex items-center gap-1 font-semibold text-amber-500" data-testid="chat-degraded-status">
                             <AlertTriangle className="h-3 w-3" aria-hidden="true" />
                             {statusLabel}
                           </span>
@@ -483,14 +565,11 @@ export function MessageBubble({ message, onActionClick }: MessageBubbleProps) {
                         </div>
                       )}
 
-                      {showReasonRow && (
-                        <div className="col-span-2 mt-1 border-t border-border/20 pt-1">
-                          <span className="text-muted-foreground">Reason:</span>
-                          <span className="ml-2 break-all font-semibold text-rose-400">
-                            {reasonLabel}
-                          </span>
-                        </div>
-                      )}
+                      {renderMetadataPair({
+                        label: 'Correlation ID',
+                        value: String(message.metadata?.correlation_id || 'N/A'),
+                        testId: 'chat-correlation-id',
+                      })}
 
                       {showTokensRow && (
                         <div className="col-span-2 mt-1 flex justify-between border-t border-border/20 pt-1">
@@ -511,18 +590,38 @@ export function MessageBubble({ message, onActionClick }: MessageBubbleProps) {
                       {renderMetadataPair({ label: 'Memory Latency', value: memoryLatencyLabel })}
                       {renderMetadataPair({ label: 'Memory Degraded', value: memoryDegradedLabel })}
                       {renderMetadataPair({ label: 'Writeback Status', value: writebackStatusLabel })}
+
+                      {providerAttempts && providerAttempts.length > 0 && (
+                        <div className="col-span-2 mt-2 border-t border-border/20 pt-2">
+                          <div className="mb-1 text-[8px] font-bold uppercase tracking-wider text-muted-foreground">Provider Attempts</div>
+                          <div className="space-y-1" data-testid="chat-provider-attempts">
+                            {providerAttempts.map((attempt, idx) => (
+                              <div key={`${attempt.provider}-${attempt.model}-${idx}`} className="flex justify-between text-[9px]">
+                                <span className="truncate text-muted-foreground">{attempt.provider} / {attempt.model || 'auto'}</span>
+                                <span className={attempt.status === 'success' ? 'text-emerald-500' : 'text-rose-400'}>{attempt.status}</span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
               )}
 
+              {managementPreflight != null && (
+                <div className="mt-3 rounded-xl border border-border/60 bg-card/50 p-3">
+                  <KarenPluginManagementPreflight data={managementPreflight} />
+                </div>
+              )}
+
               {hasStructuredContent && (
-                <div className="mt-3 flex flex-col gap-2">
-                  {Object.entries(message.structuredContent || {}).map(
+                <div className="mt-3 flex flex-col gap-2 2xl:hidden">
+                  {structuredEntries.map(
                     ([key, value]) => (
                       <div
                         key={key}
-                        className="group rounded-xl border border-border/50 bg-muted/30 p-3 text-sm shadow-inner transition-all hover:bg-muted/40"
+                        className="group rounded-xl border border-border/60 bg-card/50 p-3 text-sm shadow-inner transition-all hover:border-primary/20 hover:bg-muted/50"
                       >
                         <span className="mb-1 block text-xs font-semibold capitalize tracking-tight text-primary transition-colors group-hover:text-blue-500">
                           {key.replace(/_/g, ' ')}
@@ -545,20 +644,36 @@ export function MessageBubble({ message, onActionClick }: MessageBubbleProps) {
 
               {hasCitations && (
                 <CitationBadge
-                  citations={message.citations}
+                  citations={citations}
                   onClick={() => setShowDetails((current) => !current)}
                 />
               )}
 
               {showDetails && hasCitations && (
-                <SourceList citations={message.citations || []} />
+                <SourceList citations={citations} />
               )}
 
-              {message.actions && message.actions.length > 0 && (
+              {isDocumentAuthorConsent && (
+                <div className="mt-3 space-y-2 rounded-lg border border-border p-3 text-sm">
+                  <p>Document author consent requires separate authenticated review.</p>
+                  {canReviewAuthorConsent ? (
+                    <Link
+                      href={'/approvals/document-consent/' + authorConsentApprovalId}
+                      className="inline-flex rounded-md border border-border px-3 py-2 font-medium text-primary"
+                    >
+                      Review document author consent
+                    </Link>
+                  ) : (
+                    <p role="status">Verified author review link is unavailable.</p>
+                  )}
+                </div>
+              )}
+
+              {!isDocumentAuthorConsent && message.actions && message.actions.length > 0 && (
                 <div className="mt-3 animate-in duration-500 fade-in slide-in-from-left-2 sm:mt-4">
                   <div className="mb-2 flex items-center gap-2">
                     <Badge variant="secondary" className="px-2 py-0.5 text-[10px]">
-                      Suggested Actions
+                      {hasApprovalActions ? 'Approval required' : 'Suggested Actions'}
                     </Badge>
                   </div>
 
@@ -578,10 +693,22 @@ export function MessageBubble({ message, onActionClick }: MessageBubbleProps) {
                                 className="group h-7 rounded-full bg-background/50 px-2 text-[10px] shadow-sm transition-all duration-300 hover:border-primary/30 hover:bg-primary/10 hover:text-primary sm:h-8 sm:px-3 sm:text-[11px]"
                                 aria-label={`Perform action: ${actionLabel}`}
                               >
-                                <PlusCircle
-                                  className="mr-1 h-2.5 w-2.5 text-primary/60 transition-colors group-hover:text-primary sm:mr-1.5 sm:h-3 sm:w-3"
-                                  aria-hidden="true"
-                                />
+                                {action.type === 'approval.approve' ? (
+                                  <Check
+                                    className="mr-1 h-2.5 w-2.5 text-emerald-500 sm:mr-1.5 sm:h-3 sm:w-3"
+                                    aria-hidden="true"
+                                  />
+                                ) : action.type === 'approval.reject' ? (
+                                  <X
+                                    className="mr-1 h-2.5 w-2.5 text-rose-500 sm:mr-1.5 sm:h-3 sm:w-3"
+                                    aria-hidden="true"
+                                  />
+                                ) : (
+                                  <PlusCircle
+                                    className="mr-1 h-2.5 w-2.5 text-primary/60 transition-colors group-hover:text-primary sm:mr-1.5 sm:h-3 sm:w-3"
+                                    aria-hidden="true"
+                                  />
+                                )}
                                 <span className="max-w-[120px] truncate sm:max-w-none">
                                   {actionLabel}
                                 </span>
@@ -660,7 +787,7 @@ export function MessageBubble({ message, onActionClick }: MessageBubbleProps) {
                   }
                   aria-pressed={feedback === 'up'}
                   title="Thumbs Up"
-                  disabled={feedbackSubmitted}
+                  disabled={feedbackSubmitted || !feedbackTrajectoryId}
                 >
                   <ThumbsUp
                     className={`h-3.5 w-3.5 ${
@@ -687,7 +814,7 @@ export function MessageBubble({ message, onActionClick }: MessageBubbleProps) {
                   }
                   aria-pressed={feedback === 'down'}
                   title="Thumbs Down"
-                  disabled={feedbackSubmitted}
+                  disabled={feedbackSubmitted || !feedbackTrajectoryId}
                 >
                   <ThumbsDown
                     className={`h-3.5 w-3.5 ${
@@ -696,6 +823,12 @@ export function MessageBubble({ message, onActionClick }: MessageBubbleProps) {
                     aria-hidden="true"
                   />
                 </button>
+
+                {feedbackError && (
+                  <span className="text-[10px] text-rose-500" role="status">
+                    {feedbackError}
+                  </span>
+                )}
 
                 <button
                   type="button"

@@ -192,8 +192,8 @@ describe('Degraded Runtime Fallback Presentation', () => {
       expect(normalizeProviderName('builtin-transformers')).toBe('builtin_transformers');
       expect(normalizeProviderName('builtin_transformers')).toBe('builtin_transformers');
       expect(normalizeProviderName('hf-transformers')).toBe('builtin_transformers');
-      expect(normalizeProviderName('hugging-face')).toBe('builtin_transformers');
-      expect(normalizeProviderName('huggingface')).toBe('builtin_transformers');
+      expect(normalizeProviderName('hugging-face')).toBe('hugging_face');
+      expect(normalizeProviderName('huggingface')).toBe('huggingface');
     });
 
     it('should normalize other providers correctly', () => {
@@ -414,7 +414,7 @@ describe('Degraded Runtime Fallback Presentation', () => {
       const result = deriveResponseDetailsPresentation(metadata);
 
       expect(result.requestedProviderLabel).toBe('vLLM');
-      expect(result.requestedModelLabel).toBe('GPT-2');
+      expect(result.requestedModelLabel).toBe('gpt2');
       expect(result.providerLabel).toBe('vLLM');
       expect(result.modelLabel).toBe('GPT-2');
       expect(result.degradedMode).toBe(false);
@@ -437,8 +437,8 @@ describe('Degraded Runtime Fallback Presentation', () => {
 
       const result = deriveResponseDetailsPresentation(metadata);
 
-      expect(result.requestedProviderLabel).toBe('Gemini');
-      expect(result.requestedModelLabel).toBe('Gemini-2.5-flash');
+      expect(result.requestedProviderLabel).toBe('gemini');
+      expect(result.requestedModelLabel).toBe('gemini-2.5-flash');
       expect(result.providerLabel).toBe('vLLM');
       expect(result.modelLabel).toBe('Qwen Local');
       expect(result.degradedMode).toBe(true);
@@ -467,3 +467,35 @@ describe('Degraded Runtime Fallback Presentation', () => {
     });
   });
 });
+
+
+describe('Ollama recovery truth', () => {
+  it('does not claim a provider switch between the same registered Ollama aliases', () => {
+    const actual = deriveDegradedPresentation({
+      requested_provider: 'ollama',
+      actual_provider: 'ollama-local',
+      requested_model: 'deepseek-r1:1.5b',
+      actual_model: 'deepseek-r1:1.5b',
+      degraded_mode: true,
+      degradation_reason: 'primary_failure:RuntimeError',
+      recovery: { provider_switched: false, same_registered_provider: true },
+    });
+    expect(normalizeProviderName('ollama-local')).toBe(normalizeProviderName('ollama'));
+    expect(actual.visibleDegradedNotice).not.toContain('switched to');
+    expect(actual.isDegraded).toBe(true);
+  });
+
+  it('reports a different model without falsely calling it a provider switch', () => {
+    const actual = deriveDegradedPresentation({
+      requested_provider: 'ollama',
+      actual_provider: 'ollama-local',
+      requested_model: 'deepseek-r1:1.5b',
+      actual_model: 'qwen-local:4b',
+      degraded_mode: true,
+      recovery: { provider_switched: false, same_registered_provider: true },
+    });
+    expect(actual.visibleDegradedNotice).toContain('Requested model deepseek-r1:1.5b was not used');
+    expect(actual.visibleDegradedNotice).not.toContain('ollama failed, switched');
+  });
+});
+

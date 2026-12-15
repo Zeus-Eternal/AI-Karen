@@ -350,34 +350,13 @@ class SecurityPolicyService(BaseService):
         priority: int = 0,
         created_by: Optional[str] = None
     ) -> Tuple[Optional[SecurityPolicy], Optional[str]]:
-        """
-        Create a new security policy.
-        
-        Args:
-            name: Policy name
-            description: Policy description
-            policy_type: Policy type
-            target_resource: Target resource
-            target_users: Target users
-            target_roles: Target roles
-            rules: Policy rules
-            priority: Policy priority
-            created_by: Creator
-            
-        Returns:
-            Tuple of (policy, error_message)
-        """
+        """Create a new security policy."""
         try:
-            # Validate inputs
             if not name or not description or not policy_type or not target_resource:
                 return None, "Missing required fields"
-            
-            # Check policy limit
             user_policies = len([p for p in self._policies.values() if p.created_by == created_by])
             if user_policies >= self.config.max_policies_per_user:
                 return None, f"Maximum policies per user ({self.config.max_policies_per_user}) reached"
-            
-            # Create policy
             policy = SecurityPolicy(
                 policy_id=secrets.token_urlsafe(32),
                 name=name,
@@ -390,16 +369,10 @@ class SecurityPolicyService(BaseService):
                 priority=priority,
                 created_by=created_by
             )
-            
-            # Store policy
             self._policies[policy.policy_id] = policy
-            
-            # Store rules
             if policy.rules:
                 for rule in policy.rules:
                     self._rules[rule.rule_id] = rule
-            
-            # Log policy creation
             self._audit_logger.log_audit_event({
                 "event_type": AuditEventType.SECURITY_EVENT,
                 "severity": AuditSeverity.INFO,
@@ -411,10 +384,8 @@ class SecurityPolicyService(BaseService):
                     "created_by": created_by
                 }
             })
-            
             logger.info(f"Security policy created: {policy.policy_id}")
             return policy, None
-            
         except Exception as e:
             logger.error(f"Error creating security policy: {e}")
             return None, str(e)
@@ -428,26 +399,11 @@ class SecurityPolicyService(BaseService):
         rules: Optional[List[PolicyRule]] = None,
         status: Optional[PolicyStatus] = None
     ) -> Tuple[Optional[SecurityPolicy], Optional[str]]:
-        """
-        Update an existing security policy.
-        
-        Args:
-            policy_id: Policy ID
-            name: New policy name
-            description: New policy description
-            rules: New policy rules
-            status: New policy status
-            
-        Returns:
-            Tuple of (policy, error_message)
-        """
+        """Update an existing security policy."""
         try:
-            # Get existing policy
             policy = self._policies.get(policy_id)
             if not policy:
                 return None, f"Policy not found: {policy_id}"
-            
-            # Update policy fields
             if name is not None:
                 policy.name = name
             if description is not None:
@@ -457,13 +413,9 @@ class SecurityPolicyService(BaseService):
             if rules is not None:
                 policy.rules = rules
                 policy.updated_at = datetime.utcnow()
-            
-            # Update rules
             if policy.rules:
                 for rule in policy.rules:
                     self._rules[rule.rule_id] = rule
-            
-            # Log policy update
             self._audit_logger.log_audit_event({
                 "event_type": AuditEventType.SECURITY_EVENT,
                 "severity": AuditSeverity.INFO,
@@ -475,46 +427,27 @@ class SecurityPolicyService(BaseService):
                     "updated_fields": [k for k in ["name", "description", "rules", "status"] if locals().get(k) is not None]
                 }
             })
-            
             logger.info(f"Security policy updated: {policy_id}")
             return policy, None
-            
         except Exception as e:
             logger.error(f"Error updating security policy: {e}")
             return None, str(e)
     
     async def delete_policy(self, policy_id: str) -> bool:
-        """
-        Delete a security policy.
-        
-        Args:
-            policy_id: Policy ID to delete
-            
-        Returns:
-            True if deletion was successful, False otherwise
-        """
+        """Delete a security policy."""
         try:
-            # Get policy
             policy = self._policies.get(policy_id)
             if not policy:
                 logger.warning(f"Policy not found: {policy_id}")
                 return False
-            
-            # Remove policy
             del self._policies[policy_id]
-            
-            # Remove associated rules
             rules_to_remove = [rule.rule_id for rule in policy.rules]
             for rule_id in rules_to_remove:
                 if rule_id in self._rules:
                     del self._rules[rule_id]
-            
-            # Clear policy cache
             cache_keys_to_remove = [k for k in self._policy_cache.keys() if k.startswith(f"{policy_id}:")]
             for key in cache_keys_to_remove:
                 del self._policy_cache[key]
-            
-            # Log policy deletion
             self._audit_logger.log_audit_event({
                 "event_type": AuditEventType.SECURITY_EVENT,
                 "severity": AuditSeverity.INFO,
@@ -525,10 +458,8 @@ class SecurityPolicyService(BaseService):
                     "policy_type": policy.policy_type.value
                 }
             })
-            
             logger.info(f"Security policy deleted: {policy_id}")
             return True
-            
         except Exception as e:
             logger.error(f"Error deleting security policy: {e}")
             return False
@@ -545,33 +476,13 @@ class SecurityPolicyService(BaseService):
         *,
         priority: int = 0
     ) -> Tuple[Optional[PolicyRule], Optional[str]]:
-        """
-        Add a rule to a security policy.
-        
-        Args:
-            policy_id: Policy ID
-            name: Rule name
-            description: Rule description
-            condition_field: Field to evaluate
-            condition_operator: Condition operator
-            condition_value: Condition value
-            action: Action to take
-            priority: Rule priority
-            
-        Returns:
-            Tuple of (rule, error_message)
-        """
+        """Add a rule to a security policy."""
         try:
-            # Get policy
             policy = self._policies.get(policy_id)
             if not policy:
                 return None, f"Policy not found: {policy_id}"
-            
-            # Check rule limit
             if len(policy.rules) >= self.config.max_rules_per_policy:
                 return None, f"Maximum rules per policy ({self.config.max_rules_per_policy}) reached"
-            
-            # Create rule
             rule = PolicyRule(
                 rule_id=secrets.token_urlsafe(32),
                 policy_id=policy_id,
@@ -583,20 +494,12 @@ class SecurityPolicyService(BaseService):
                 action=action,
                 priority=priority
             )
-            
-            # Add rule to policy
             policy.rules.append(rule)
             policy.updated_at = datetime.utcnow()
-            
-            # Store rule
             self._rules[rule.rule_id] = rule
-            
-            # Clear policy cache
             cache_keys_to_remove = [k for k in self._policy_cache.keys() if k.startswith(f"{policy_id}:")]
             for key in cache_keys_to_remove:
                 del self._policy_cache[key]
-            
-            # Log rule creation
             self._audit_logger.log_audit_event({
                 "event_type": AuditEventType.SECURITY_EVENT,
                 "severity": AuditSeverity.INFO,
@@ -608,10 +511,8 @@ class SecurityPolicyService(BaseService):
                     "rule_action": rule.action.value
                 }
             })
-            
             logger.info(f"Policy rule added: {rule.rule_id}")
             return rule, None
-            
         except Exception as e:
             logger.error(f"Error adding policy rule: {e}")
             return None, str(e)
@@ -622,53 +523,27 @@ class SecurityPolicyService(BaseService):
         resource: str,
         context: Dict[str, Any]
     ) -> PolicyEvaluation:
-        """
-        Evaluate security policies for a user and resource.
-        
-        Args:
-            user_id: User ID
-            resource: Resource being accessed
-            context: Context data for evaluation
-            
-        Returns:
-            Policy evaluation result
-        """
+        """Evaluate security policies for a user and resource."""
         try:
-            # Check cache first
             cache_key = f"{user_id}:{resource}"
             if cache_key in self._policy_cache:
                 cached_evaluations = self._policy_cache[cache_key]
-                # Return most recent evaluation
                 return cached_evaluations[0]
-            
-            # Get applicable policies
             applicable_policies = []
             for policy in self._policies.values():
                 if self._policy_applies(policy, user_id, resource, context):
                     applicable_policies.append(policy)
-            
-            # Sort by priority (higher first)
             applicable_policies.sort(key=lambda p: p.priority, reverse=True)
-            
-            # Evaluate policies
             evaluations = []
             for policy in applicable_policies:
                 evaluation = await self._evaluate_policy_rules(policy, user_id, resource, context)
                 evaluations.append(evaluation)
-            
-            # Cache evaluations
             self._policy_cache[cache_key] = evaluations
-            
-            # Return first evaluation that allows access
             for evaluation in evaluations:
                 if evaluation.action == PolicyAction.ALLOW:
                     return evaluation
-            
-            # If no policy allows access, return the highest priority denial
             if evaluations:
                 return evaluations[0]
-            
-            # Default to allow
             return PolicyEvaluation(
                 policy_id="default",
                 user_id=user_id,
@@ -678,7 +553,6 @@ class SecurityPolicyService(BaseService):
                 matched_rules=[],
                 evaluation_time=datetime.utcnow()
             )
-            
         except Exception as e:
             logger.error(f"Error evaluating policy: {e}")
             return PolicyEvaluation(
@@ -699,32 +573,14 @@ class SecurityPolicyService(BaseService):
         resource: str,
         context: Dict[str, Any]
     ) -> PolicyEvaluation:
-        """
-        Evaluate rules for a specific policy.
-        
-        Args:
-            policy: Security policy
-            user_id: User ID
-            resource: Resource being accessed
-            context: Context data for evaluation
-            
-        Returns:
-            Policy evaluation result
-        """
+        """Evaluate rules for a specific policy."""
         matched_rules = []
-        
-        # Sort rules by priority (higher first)
         sorted_rules = sorted(policy.rules, key=lambda r: r.priority, reverse=True)
-        
         for rule in sorted_rules:
             if not rule.is_active:
                 continue
-            
-            # Evaluate rule condition
             if self._evaluate_rule_condition(rule, context):
                 matched_rules.append(rule.rule_id)
-                
-                # If rule denies access, return immediately
                 if rule.action == PolicyAction.DENY:
                     return PolicyEvaluation(
                         policy_id=policy.policy_id,
@@ -736,8 +592,6 @@ class SecurityPolicyService(BaseService):
                         matched_rules=[rule.rule_id],
                         evaluation_time=datetime.utcnow()
                     )
-        
-        # If no rules deny access, allow by default
         return PolicyEvaluation(
             policy_id=policy.policy_id,
             user_id=user_id,
@@ -749,25 +603,11 @@ class SecurityPolicyService(BaseService):
         )
     
     def _evaluate_rule_condition(self, rule: PolicyRule, context: Dict[str, Any]) -> bool:
-        """
-        Evaluate a single rule condition.
-        
-        Args:
-            rule: Policy rule to evaluate
-            context: Context data for evaluation
-            
-        Returns:
-            True if condition is met, False otherwise
-        """
+        """Evaluate a single rule condition."""
         try:
-            # Get field value from context
             field_value = context.get(rule.condition_field)
-            
-            # Handle missing field
             if field_value is None:
                 return False
-            
-            # Evaluate based on operator
             if rule.condition_operator == PolicyCondition.EQUALS:
                 return field_value == rule.condition_value
             elif rule.condition_operator == PolicyCondition.NOT_EQUALS:
@@ -806,7 +646,6 @@ class SecurityPolicyService(BaseService):
             else:
                 logger.warning(f"Unsupported condition operator: {rule.condition_operator}")
                 return False
-            
         except Exception as e:
             logger.error(f"Error evaluating rule condition: {e}")
             return False
@@ -818,98 +657,48 @@ class SecurityPolicyService(BaseService):
         resource: str,
         context: Dict[str, Any]
     ) -> bool:
-        """
-        Check if a policy applies to a user and resource.
-        
-        Args:
-            policy: Security policy
-            user_id: User ID
-            resource: Resource being accessed
-            context: Context data for evaluation
-            
-        Returns:
-            True if policy applies, False otherwise
-        """
+        """Check if a policy applies to a user and resource."""
         try:
-            # Check if policy is active
             if policy.status != PolicyStatus.ACTIVE:
                 return False
-            
-            # Check resource match
             if policy.target_resource != "*" and resource != policy.target_resource:
                 return False
-            
-            # Check user match
             if policy.target_users != "*" and user_id not in policy.target_users:
                 return False
-            
-            # Check role match (would need user roles from context)
-            # For now, assume all users have basic role
             if policy.target_roles != "*" and "user" not in policy.target_roles:
                 return False
-            
             return True
-            
         except Exception as e:
             logger.error(f"Error checking policy applicability: {e}")
             return False
     
     async def get_policy(self, policy_id: str) -> Optional[SecurityPolicy]:
-        """
-        Get a security policy by ID.
-        
-        Args:
-            policy_id: Policy ID
-            
-        Returns:
-            Security policy or None if not found
-        """
+        """Get a security policy by ID."""
         return self._policies.get(policy_id)
     
     async def get_user_policies(self, user_id: str) -> List[SecurityPolicy]:
-        """
-        Get all policies applicable to a user.
-        
-        Args:
-            user_id: User ID
-            
-        Returns:
-            List of applicable security policies
-        """
+        """Get all policies applicable to a user."""
         user_policies = []
-        
         for policy in self._policies.values():
             if policy.status == PolicyStatus.ACTIVE:
                 if policy.target_users == "*" or user_id in policy.target_users:
                     user_policies.append(policy)
-        
         return user_policies
     
     async def get_policy_statistics(self) -> Dict[str, Any]:
-        """
-        Get security policy statistics.
-        
-        Returns:
-            Dictionary with policy statistics
-        """
+        """Get security policy statistics."""
         try:
-            # Count policies by type
             type_counts = {}
             for policy in self._policies.values():
                 policy_type = policy.policy_type.value
                 type_counts[policy_type] = type_counts.get(policy_type, 0) + 1
-            
-            # Count rules by policy
             rule_counts = {}
             for policy in self._policies.values():
                 rule_counts[policy.policy_id] = len(policy.rules)
-            
-            # Count policies by status
             status_counts = {}
             for policy in self._policies.values():
                 status = policy.status.value
                 status_counts[status] = status_counts.get(status, 0) + 1
-            
             return {
                 "total_policies": len(self._policies),
                 "policies_by_type": type_counts,
@@ -920,7 +709,6 @@ class SecurityPolicyService(BaseService):
                 "policy_caching_enabled": self.config.enable_policy_caching,
                 "compliance_monitoring_enabled": self.config.enable_compliance_monitoring,
             }
-            
         except Exception as e:
             logger.error(f"Error getting policy statistics: {e}")
             return {}
@@ -929,21 +717,16 @@ class SecurityPolicyService(BaseService):
         """Check the health of the Security Policy Service."""
         if not self._initialized:
             return False
-        
         try:
-            # Test policy creation
             test_policy, error = await self.create_policy(
                 name="Test Policy",
                 description="Test policy for health check",
                 policy_type=PolicyType.ACCESS_CONTROL,
-                target_resource="test_resource"
+                target_resource="test_resource",
                 created_by="health_check"
             )
-            
             if error or not test_policy:
                 return False
-            
-            # Test rule addition
             test_rule, error = await self.add_policy_rule(
                 policy_id=test_policy.policy_id,
                 name="Test Rule",
@@ -953,23 +736,16 @@ class SecurityPolicyService(BaseService):
                 condition_value="test_value",
                 action=PolicyAction.ALLOW
             )
-            
             if error or not test_rule:
                 return False
-            
-            # Test policy evaluation
             evaluation = await self.evaluate_policy(
                 user_id="test_user",
                 resource="test_resource",
                 context={"test_field": "test_value"}
             )
-            
             if not evaluation.allowed:
                 return False
-            
-            # Clean up test data
             await self.delete_policy(test_policy.policy_id)
-            
             return True
         except Exception as e:
             logger.error(f"Security Policy Service health check failed: {e}")
@@ -979,23 +755,17 @@ class SecurityPolicyService(BaseService):
         """Start the Security Policy Service."""
         if not self._initialized:
             await self.initialize()
-        
         logger.info("Security Policy Service started successfully")
     
     async def stop(self) -> None:
         """Stop the Security Policy Service."""
         if not self._initialized:
             return
-        
-        # Clear data structures
         self._policies.clear()
         self._rules.clear()
         self._policy_cache.clear()
         self._compliance_data.clear()
-        
-        # Reset initialization state
         self._initialized = False
-        
         logger.info("Security Policy Service stopped successfully")
 
 

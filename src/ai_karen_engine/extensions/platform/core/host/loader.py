@@ -5,15 +5,22 @@ This module handles the discovery, validation, and loading of extensions from th
 unified extensions directory structure.
 """
 
+import hashlib
 import importlib.util
 import sys
+from importlib.machinery import ModuleSpec
+from types import ModuleType
 from pathlib import Path
 from typing import Dict, List, Optional
 import json
 import logging
 
 from ai_karen_engine.extensions.platform.core.host.base import ExtensionBase, ExtensionContext
-from ai_karen_engine.extensions.platform.core.manifest import ExtensionManifest
+from ai_karen_engine.extensions.platform.core.manifest import (
+    ExtensionManifest,
+    backend_manifest_names,
+    find_backend_manifest_file,
+)
 from .config import ExtensionConfigManager
 from .dependency_resolver import DependencyResolver
 from .errors import (
@@ -56,12 +63,12 @@ class ExtensionLoader:
         self._discovered_paths: Dict[str, Path] = {}
         self.dependency_resolver = DependencyResolver()
 
-        # Ensure the extensions directory exists
-        if not self.extensions_dir.exists():
-            logger.warning(
-                f"Extensions directory {self.extensions_dir} does not exist, creating it"
+        # Loading and discovery are read-only. Missing configured plugin roots
+        # must be visible, not silently turned into an empty shadow directory.
+        if not self.extensions_dir.is_dir():
+            raise FileNotFoundError(
+                f"Configured extensions directory unavailable: {self.extensions_dir}"
             )
-            self.extensions_dir.mkdir(parents=True, exist_ok=True)
 
     def discover_extensions(self) -> List[str]:
         """
@@ -166,27 +173,11 @@ class ExtensionLoader:
         return manifest
 
     def _find_manifest_file(self, extension_dir: Path) -> Optional[Path]:
-        for manifest_name in self._manifest_name_candidates(extension_dir):
-            manifest_file = extension_dir / manifest_name
-            if manifest_file.exists():
-                return manifest_file
-        return None
+        """Use the shared runtime manifest selector, never a GUI manifest."""
+        return find_backend_manifest_file(extension_dir)
 
     def _manifest_name_candidates(self, extension_dir: Path) -> List[str]:
-        path_parts = set(extension_dir.parts)
-        if "sys_extensions" in path_parts:
-            return [
-                "extension_manifest.json",
-                "plugin_manifest.json",
-                "extension.json",
-                "manifest.json",
-            ]
-        return [
-            "plugin_manifest.json",
-            "extension_manifest.json",
-            "extension.json",
-            "manifest.json",
-        ]
+        return list(backend_manifest_names(extension_dir))
 
     def _resolve_extension_dir(self, extension_name: str) -> Optional[Path]:
         if extension_name in self._discovered_paths:
@@ -223,6 +214,58 @@ class ExtensionLoader:
                 "plugin_type",
             )
         )
+
+    @staticmethod
+    def _import_handler(extension_dir: Path) -> ModuleType:
+        """Import a filesystem extension as a real isolated Python package.
+
+        Extension folders may contain hyphens and can be absolute paths. Neither
+        can safely be translated into a normal dotted source-tree import. A
+        stable path-derived namespace gives relative imports a real parent
+        package without adding plugin directories to sys.path or executing
+        plugin __init__.py before the authorized handler is requested.
+        """
+        resolved_dir = extension_dir.resolve(strict=True)
+        package_name = "_karen_extension_" + hashlib.sha256(
+            str(resolved_dir).encode("utf-8")
+        ).hexdigest()
+        handler_file = resolved_dir / "handler.py"
+        module_name = f"{package_name}.handler"
+
+        package = sys.modules.get(package_name)
+        created_package = package is None
+        if package is None:
+            package = ModuleType(package_name)
+            package.__package__ = package_name
+            package.__path__ = [str(resolved_dir)]
+            package.__spec__ = ModuleSpec(package_name, loader=None, is_package=True)
+            package.__spec__.submodule_search_locations = [str(resolved_dir)]
+            sys.modules[package_name] = package
+        elif list(getattr(package, "__path__", [])) != [str(resolved_dir)]:
+            raise ExtensionLoadError("Extension package namespace collision")
+
+        spec = importlib.util.spec_from_file_location(module_name, handler_file)
+        if spec is None or spec.loader is None:
+            if created_package:
+                sys.modules.pop(package_name, None)
+            raise ExtensionLoadError("Could not load extension handler spec")
+
+        previous = sys.modules.get(module_name)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            if previous is None:
+                sys.modules.pop(module_name, None)
+            else:
+                sys.modules[module_name] = previous
+            if created_package:
+                for name in tuple(sys.modules):
+                    if name == package_name or name.startswith(package_name + "."):
+                        sys.modules.pop(name, None)
+            raise
+        return module
 
     def load_extension(self, extension_name: str) -> ExtensionBase:
         """
@@ -263,32 +306,7 @@ class ExtensionLoader:
             )
 
         try:
-            # Calculate the package name if possible
-            # Extensions are expected to be in src/ai_karen_engine/extensions/plugins/<name>
-            # which maps to package ai_karen_engine.extensions.plugins.<name>
-            
-            try:
-                rel_path = handler_file.relative_to(Path("src").absolute() if Path("src").is_absolute() else Path("src"))
-                package_parts = list(rel_path.parent.parts)
-                package_name = ".".join(package_parts)
-                module_fullname = f"{package_name}.handler"
-            except ValueError:
-                # Fallback if not in src/
-                module_fullname = f"{extension_name}_handler"
-
-            # Load the module
-            spec = importlib.util.spec_from_file_location(
-                module_fullname, handler_file
-            )
-            if spec is None or spec.loader is None:
-                raise ExtensionLoadError(
-                    f"Could not load module spec for extension {extension_name}"
-                )
-
-            module = importlib.util.module_from_spec(spec)
-            # Ensure __package__ is set for relative imports
-            module.__package__ = ".".join(module_fullname.split(".")[:-1])
-            spec.loader.exec_module(module)
+            module = self._import_handler(extension_dir)
 
             # Get the extension class
             if not manifest.entrypoint:
@@ -345,10 +363,6 @@ class ExtensionLoader:
             if isinstance(e, ExtensionLoadError):
                 raise
             raise ExtensionLoadError(f"Error loading extension {extension_name}: {e}")
-        finally:
-            # Remove the extension directory from Python path
-            if str(extension_dir) in sys.path:
-                sys.path.remove(str(extension_dir))
 
     def load_all_extensions(self) -> Dict[str, ExtensionBase]:
         """
@@ -416,22 +430,40 @@ class ExtensionLoader:
             logger.error(f"Failed to check version compatibility: {e}")
 
     def reload_extension(self, extension_name: str) -> ExtensionBase:
+        """Reject the retired synchronous reload bypass.
+
+        This loader cannot authorize a plugin, await asynchronous shutdown,
+        or fence active executions. PluginKernel owns retirement and the
+        application must use PluginService.refresh_plugins().
         """
-        Reload an extension that was previously loaded.
+        del extension_name
+        raise ExtensionLoadError(
+            "Direct extension reload is unavailable; use "
+            "PluginService.refresh_plugins() through the canonical lifecycle"
+        )
 
-        Args:
-            extension_name: Name of the extension to reload
+    def forget_loaded_extension(self, extension_name: str) -> None:
+        """Discard a retired instance and its isolated Python import namespace.
 
-        Returns:
-            ExtensionBase instance
-
-        Raises:
-            ExtensionLoadError: If extension cannot be reloaded
+        The canonical PluginKernel owns shutdown and guarantees no active
+        execution before calling this. Clearing both caches avoids reusing
+        handler code or relative-imported helpers after uninstall/reinstall.
         """
-        if extension_name in self._loaded_extensions:
-            del self._loaded_extensions[extension_name]
-
-        return self.load_extension(extension_name)
+        instance = self._loaded_extensions.pop(extension_name, None)
+        directory = getattr(getattr(instance, "context", None), "extension_dir", None)
+        if directory is None:
+            directory = self._discovered_paths.get(extension_name)
+        if directory is None:
+            return
+        package_prefix = "_karen_extension_" + hashlib.sha256(
+            str(Path(directory).resolve()).encode("utf-8")
+        ).hexdigest()
+        for module_name in tuple(sys.modules):
+            if module_name == package_prefix or module_name.startswith(
+                package_prefix + "."
+            ):
+                sys.modules.pop(module_name, None)
+        self._discovered_paths.pop(extension_name, None)
 
     def get_loaded_extensions(self) -> Dict[str, ExtensionBase]:
         """

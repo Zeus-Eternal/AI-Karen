@@ -22,18 +22,25 @@ This service does NOT:
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Protocol, Sequence
-from urllib.parse import parse_qs, unquote, urlparse
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Protocol, Sequence, Tuple
+from urllib.parse import parse_qs, unquote, urldefrag, urljoin, urlparse
 
 from prometheus_client import Counter, Histogram
 
 from ..search.search_query_planner import SearchQueryPlanner
 from ..search.search_result_processor import SearchResultProcessor
+from ..search.web_search_provider_registry import WebSearchProviderRegistry
+from ..search.web_search_client import WebSearchClient
+from ...config.config_manager import get_config_value
+from ...core.runtime.contracts import ActionExecutionGate, AuthorizedExecutionPlan, ExecutionBudget, ExecutionBudgetMeter, ExecutionContext
+from ...core.runtime.policy.runtime_policy import PolicyEvaluationRequest, RuntimePolicyEnforcer
 from ...integrations.web.crawl4ai_integration import Crawl4AIIntegration
 
 logger = logging.getLogger(__name__)
@@ -96,6 +103,8 @@ class InternetSearchRequest:
     depth: Optional[int] = None
     freshness_bias: Optional[float] = None
     query_strategy: Optional[str] = None
+    max_subqueries: Optional[int] = None
+    docs_query_terms: Tuple[str, ...] = ()
     prefer_recent: Optional[bool] = None
     prefer_official_sources: Optional[bool] = None
     allow_forum_results: Optional[bool] = None
@@ -107,6 +116,13 @@ class InternetSearchRequest:
     bypass_cache: bool = False
     timeout_seconds: float = 30.0
     crawl_concurrency: int = 5
+    crawl_enabled: bool = False
+    crawl_max_pages: Optional[int] = None
+    crawl_max_depth: Optional[int] = None
+    crawl_allowed_domains: Optional[List[str]] = None
+    crawl_blocked_domains: Optional[List[str]] = None
+    sources: Optional[List[str]] = None
+    content_limits: Optional[Dict[str, Any]] = None
     extraction: Optional[Dict[str, Any]] = None
 
     @classmethod
@@ -131,6 +147,74 @@ class InternetSearchRequest:
         timeout_seconds = safe_payload.get("timeout_seconds", 30.0)
         timeout_seconds = max(3.0, min(float(timeout_seconds), 90.0))
 
+        # Mode handlers have always emitted these structured policies. Read
+        # them here, at the canonical request-normalization boundary, rather
+        # than adding another runtime strategy adapter or trusting UI hints
+        # as user, tenant, or capability authority.
+        def nested_policy(name: str) -> Mapping[str, Any]:
+            value = safe_payload.get(name)
+            return value if isinstance(value, Mapping) else {}
+
+        search_profile = nested_policy("search_profile")
+        domain_policy = nested_policy("domain_policy")
+        time_policy = nested_policy("time_policy")
+        crawl_policy = nested_policy("crawl")
+        research_plan = nested_policy("research_plan")
+        docs_hints = nested_policy("docs_hints")
+        raw_subqueries = safe_payload.get("max_subqueries", research_plan.get("max_subqueries"))
+        if raw_subqueries is not None and (
+            isinstance(raw_subqueries, bool) or not isinstance(raw_subqueries, int)
+            or not 1 <= raw_subqueries <= 5
+        ):
+            raise ValueError("max_subqueries must be an integer between 1 and 5.")
+
+        # Product/version/document types are explicit retrieval hints, not
+        # domain restrictions, identity claims, or authorization.
+        raw_doc_types = docs_hints.get("target_doc_types") or []
+        if not isinstance(raw_doc_types, (list, tuple)):
+            raise ValueError("Documentation type hints must be a list.")
+        doc_terms: List[str] = []
+        for hint in (docs_hints.get("product"), docs_hints.get("version"), *raw_doc_types[:5]):
+            if hint is None:
+                continue
+            if not isinstance(hint, str) or len(hint) > 160:
+                raise ValueError("Documentation query hints must be bounded strings.")
+            normalized_hint = " ".join(hint.split())
+            if normalized_hint and normalized_hint not in doc_terms:
+                doc_terms.append(normalized_hint)
+        crawl_enabled = bool(crawl_policy.get("enabled", safe_payload.get("crawl_enabled", False)))
+        raw_pages = crawl_policy.get("max_pages", safe_payload.get("crawl_max_pages"))
+        raw_depth = crawl_policy.get("max_depth", safe_payload.get("crawl_max_depth"))
+        # The authorized external-request budget remains the final limit.
+        crawl_pages = max(1, min(int(raw_pages), 25)) if raw_pages is not None else None
+        crawl_depth = max(0, min(int(raw_depth), 5)) if raw_depth is not None else (
+            1 if crawl_enabled else 0
+        )
+        extraction = safe_payload.get("extraction")
+        if isinstance(extraction, Mapping):
+            extraction = dict(extraction)
+            schema = extraction.get("schema")
+            if isinstance(schema, str) and schema.strip():
+                if len(schema) > 16_384:
+                    raise ValueError("Extraction schema exceeds the supported size.")
+                try:
+                    parsed_schema = json.loads(schema)
+                except json.JSONDecodeError as exc:
+                    raise ValueError("Extraction schema must be valid JSON.") from exc
+                if not isinstance(parsed_schema, (dict, list)):
+                    raise ValueError("Extraction schema must be an object or field list.")
+                extraction["schema"] = parsed_schema
+            elif isinstance(schema, str):
+                extraction["schema"] = None
+
+        cache_enabled = crawl_policy.get("use_cache")
+        bypass_cache = (not cache_enabled) if isinstance(cache_enabled, bool) else bool(
+            safe_payload.get("bypass_cache", False)
+        )
+
+        def policy_option(key: str, policy: Mapping[str, Any]) -> Any:
+            return safe_payload.get(key, policy.get(key))
+
         return cls(
             query=normalized_query,
             mode=safe_payload.get("mode"),
@@ -139,18 +223,27 @@ class InternetSearchRequest:
             depth=safe_payload.get("depth"),
             freshness_bias=safe_payload.get("freshness_bias"),
             query_strategy=safe_payload.get("query_strategy"),
-            prefer_recent=safe_payload.get("prefer_recent"),
-            prefer_official_sources=safe_payload.get("prefer_official_sources"),
-            allow_forum_results=safe_payload.get("allow_forum_results"),
-            allowed_domains=_normalize_domain_list(safe_payload.get("allowed_domains")),
-            blocked_domains=_normalize_domain_list(safe_payload.get("blocked_domains")),
-            time_range=safe_payload.get("time_range"),
-            published_after=safe_payload.get("published_after"),
-            published_before=safe_payload.get("published_before"),
-            bypass_cache=bool(safe_payload.get("bypass_cache", False)),
+            max_subqueries=raw_subqueries,
+            docs_query_terms=tuple(doc_terms),
+            prefer_recent=policy_option("prefer_recent", search_profile),
+            prefer_official_sources=policy_option("prefer_official_sources", search_profile),
+            allow_forum_results=policy_option("allow_forum_results", search_profile),
+            allowed_domains=_normalize_domain_list(policy_option("allowed_domains", domain_policy)),
+            blocked_domains=_normalize_domain_list(policy_option("blocked_domains", domain_policy)),
+            time_range=policy_option("time_range", time_policy),
+            published_after=policy_option("published_after", time_policy),
+            published_before=policy_option("published_before", time_policy),
+            bypass_cache=bypass_cache,
             timeout_seconds=timeout_seconds,
             crawl_concurrency=crawl_concurrency,
-            extraction=safe_payload.get("extraction"),
+            crawl_enabled=crawl_enabled,
+            crawl_max_pages=crawl_pages,
+            crawl_max_depth=crawl_depth,
+            crawl_allowed_domains=_normalize_domain_list(crawl_policy.get("include_domains")),
+            crawl_blocked_domains=_normalize_domain_list(crawl_policy.get("exclude_domains")),
+            sources=safe_payload.get("sources"),
+            content_limits=safe_payload.get("content_limits"),
+            extraction=extraction,
         )
 
     def strategy_overrides(self) -> Dict[str, Any]:
@@ -167,6 +260,11 @@ class InternetSearchRequest:
             "time_range": self.time_range,
             "published_after": self.published_after,
             "published_before": self.published_before,
+            "crawl_enabled": self.crawl_enabled,
+            "crawl_max_pages": self.crawl_max_pages,
+            "crawl_max_depth": self.crawl_max_depth,
+            "sources": self.sources,
+            "content_limits": self.content_limits,
         }
         return {key: value for key, value in values.items() if value is not None}
 
@@ -218,14 +316,48 @@ class InternetCapabilityService:
         processor: Optional[SearchResultProcessor] = None,
         search_client: Optional[AsyncSearchClient] = None,
         search_client_factory: Optional[Any] = None,
+        provider_registry: Optional[WebSearchProviderRegistry] = None,
+        search_settings: Optional[Mapping[str, Any]] = None,
+        policy_enforcer: Optional[RuntimePolicyEnforcer] = None,
+        action_gate: Optional[ActionExecutionGate] = None,
         default_max_urls: int = 5,
         max_expanded_queries: int = 2,
+        article_service: Optional[Any] = None,
     ) -> None:
         self.planner = planner or SearchQueryPlanner()
         self.crawler = crawler or Crawl4AIIntegration()
         self.processor = processor or SearchResultProcessor()
+        self.article_service = article_service
         self.search_client = search_client
         self.search_client_factory = search_client_factory
+        if provider_registry is not None:
+            self.provider_registry = provider_registry
+        else:
+            manifest_search = dict(search_settings or {})
+            runtime_search = get_config_value("search", {})
+            runtime_search = (
+                dict(runtime_search)
+                if isinstance(runtime_search, Mapping)
+                else {}
+            )
+
+            # Manifest settings are plugin bootstrap defaults. Central runtime
+            # config is the operator authority and overrides them per provider.
+            configured_search: Dict[str, Any] = {
+                name: dict(value)
+                for name, value in manifest_search.items()
+                if isinstance(value, Mapping)
+            }
+            for name, value in runtime_search.items():
+                if not isinstance(value, Mapping):
+                    continue
+                configured_search.setdefault(name, {}).update(dict(value))
+
+            self.provider_registry = WebSearchProviderRegistry(
+                settings={"search": configured_search}
+            )
+        self.policy_enforcer = policy_enforcer
+        self.action_gate = action_gate
         self.default_max_urls = max(1, min(int(default_max_urls), 25))
         self.max_expanded_queries = max(1, min(int(max_expanded_queries), 5))
 
@@ -233,7 +365,10 @@ class InternetCapabilityService:
         self,
         query: str,
         config_override: Optional[Dict[str, Any]] = None,
-        context: Optional[InternetExecutionContext] = None,
+        context: Optional[ExecutionContext] = None,
+        authorized_plan: Optional[AuthorizedExecutionPlan] = None,
+        *,
+        execution_meter: Optional[ExecutionBudgetMeter] = None,
     ) -> Dict[str, Any]:
         """
         Execute a full live internet intelligence cycle.
@@ -241,23 +376,28 @@ class InternetCapabilityService:
         This method intentionally preserves the old signature:
             execute(query, config_override=None)
 
-        It adds optional context for RBAC/audit/telemetry integration without
+        It adds optional context/plan for RBAC/audit/telemetry integration without
         breaking existing plugin callers.
         """
 
         start_time = time.perf_counter()
         request = InternetSearchRequest.from_payload(query, config_override)
-        execution_context = context or InternetExecutionContext()
+        execution_context = self._normalize_context(context)
 
         mode = self._resolve_mode(request)
         strategy = self._resolve_strategy(mode, request)
-        expanded_queries = self._generate_queries(request.query)
+        expanded_queries = self._plan_discovery_queries(request, mode)
 
         degraded = False
         warnings: List[str] = []
         urls: List[str] = []
         crawl_results: List[Dict[str, Any]] = []
         processed_chunks: List[Dict[str, Any]] = []
+        search_providers: List[str] = []
+        discovered_sources: List[Dict[str, Any]] = []
+        crawl_attempts: List[str] = []
+        crawl_elapsed_ms = 0
+        effective_timeout = request.timeout_seconds
 
         logger.info(
             "internet_capability.started",
@@ -272,11 +412,108 @@ class InternetCapabilityService:
         )
 
         try:
-            self._authorize(execution_context)
+            await self._authorize(execution_context, authorized_plan)
+            if execution_meter is not None and (
+                not isinstance(execution_meter, ExecutionBudgetMeter)
+                or authorized_plan is None
+                or execution_meter.budget is not authorized_plan.budget
+                or not execution_meter.retains_initial_budget_limits()
+                or not authorized_plan.matches_execution_scope(
+                    user_id=execution_context.user_id,
+                    tenant_id=execution_context.tenant_id,
+                    session_id=execution_context.session_id,
+                    policy_decision_id=execution_context.policy_decision_id,
+                )
+            ):
+                raise PermissionError("Invalid search execution meter.")
+            budget = execution_context.budget or (authorized_plan.budget if authorized_plan else None)
+            if budget is not None and budget.max_external_requests <= 0:
+                raise PermissionError("External request budget exhausted.")
 
-            urls = await asyncio.wait_for(
-                self._get_relevant_urls(expanded_queries, strategy, request),
-                timeout=request.timeout_seconds,
+            if mode == "weather":
+                from ..search.weather_observation_provider import fetch_weather_observation
+                try:
+                    observation = await fetch_weather_observation(
+                        request.query,
+                        **({"execution_meter": execution_meter} if execution_meter is not None else {}),
+                    )
+                    return {
+                        "query": request.query,
+                        "mode": "weather",
+                        "status": "ok",
+                        "extractedData": observation,
+                        "sources": [{"url": observation["source_url"], "title": "Open-Meteo forecast",
+                                     "snippet": "Live forecast data for " + observation["location"]}],
+                        "results": [],
+                        "citations": [{"url": observation["source_url"], "title": "Open-Meteo"}],
+                        "provider": "open_meteo",
+                        "metadata": {
+                            "provider": "open_meteo",
+                            "degraded": False,
+                            "correlation_id": execution_context.correlation_id,
+                            "request_id": execution_context.request_id,
+                        },
+                    }
+                except PermissionError:
+                    # Preserve canonical execution denial, not provider failure.
+                    raise
+                except ValueError as exc:
+                    # Missing or invalid place is an input requirement, not a
+                    # failed weather observation. Never retry through web search.
+                    return {
+                        "query": request.query, "mode": "weather",
+                        "status": "needs_location", "success": False,
+                        "can_execute": False,
+                        "reason": str(exc),
+                        "missing_requirements": ["location.current"],
+                        "results": [], "sources": [], "citations": [],
+                        "extractedData": None, "provider": "open_meteo",
+                        "metadata": {
+                            "provider": "open_meteo", "degraded": False,
+                            "correlation_id": execution_context.correlation_id,
+                            "request_id": execution_context.request_id,
+                        },
+                    }
+                except Exception as exc:
+                    logger.warning(
+                        "internet_capability.weather_unavailable",
+                        extra={
+                            "correlation_id": execution_context.correlation_id,
+                            "request_id": execution_context.request_id,
+                            "error_type": type(exc).__name__,
+                        },
+                    )
+                    return {
+                        "query": request.query, "mode": "weather", "status": "error",
+                        "results": [], "sources": [], "citations": [],
+                        "extractedData": None, "provider": "open_meteo",
+                        "error": "Live weather provider did not return a usable forecast",
+                        "metadata": {
+                            "provider": "open_meteo", "degraded": True,
+                            "error_type": type(exc).__name__,
+                            "correlation_id": execution_context.correlation_id,
+                            "request_id": execution_context.request_id,
+                        },
+                    }
+
+            effective_timeout = self._effective_timeout(request, budget)
+            acquisition_deadline = start_time + effective_timeout
+            discovery_timeout = await self._remaining_acquisition_timeout(
+                acquisition_deadline, execution_meter,
+            )
+            effective_max_urls = self._effective_max_urls(strategy, request, budget)
+
+            urls, search_providers = await asyncio.wait_for(
+                self._get_relevant_urls(
+                    expanded_queries,
+                    strategy,
+                    request,
+                    effective_max_urls,
+                    provider_sink=search_providers,
+                    discovery_sink=discovered_sources,
+                    **({"execution_meter": execution_meter} if execution_meter is not None else {}),
+                ),
+                timeout=discovery_timeout,
             )
 
             if not urls:
@@ -294,12 +531,36 @@ class InternetCapabilityService:
                     degraded=True,
                     warnings=warnings,
                     execution_context=execution_context,
+                    search_providers=search_providers,
+                    discovered_sources=discovered_sources,
+                    crawl_attempts=crawl_attempts,
+                    crawl_elapsed_ms=crawl_elapsed_ms,
+                    status="no_results",
                 )
 
-            crawl_results = await asyncio.wait_for(
-                self._crawl_many(urls, request),
-                timeout=request.timeout_seconds,
+            crawl_timeout = await self._remaining_acquisition_timeout(
+                acquisition_deadline, execution_meter,
             )
+            crawl_started = time.perf_counter()
+            try:
+                crawl_results = await asyncio.wait_for(
+                    self._crawl_many(
+                        urls, request, page_budget=effective_max_urls,
+                        attempt_sink=crawl_attempts,
+                        **({"execution_meter": execution_meter} if execution_meter is not None else {}),
+                    ),
+                    timeout=crawl_timeout,
+                )
+            finally:
+                crawl_elapsed_ms = int((time.perf_counter() - crawl_started) * 1000)
+
+            await self._remaining_acquisition_timeout(acquisition_deadline, execution_meter)
+
+            if len(crawl_attempts) > len(crawl_results):
+                degraded = True
+                warnings.append(
+                    f"{len(crawl_attempts) - len(crawl_results)} crawl attempts did not return usable pages."
+                )
 
             if not crawl_results:
                 degraded = True
@@ -312,13 +573,14 @@ class InternetCapabilityService:
                     "Crawl4AI is not installed or unavailable; content fetch is degraded."
                 )
             else:
-                # If Crawler is available, we can perform deeper extraction for specific modes
-                if mode == "weather" and crawl_results:
-                    logger.info("Performing structured weather extraction via Crawl4AI")
-                    # Future: Implement schema-based extraction here if needed
-                    pass
+                if mode == "structured_extract" and crawl_results:
+                    crawl_results = await self._apply_extraction(crawl_results, request)
+                    if not any(page.get("extracted_content") for page in crawl_results):
+                        degraded = True
+                        warnings.append("No structured fields were extracted. Use a matching schema or selectors; model-based extraction requires a separately authorized runtime path.")
 
             processed_chunks = self.processor.process(crawl_results, request.query)
+            await self._persist_article_documents(crawl_results, execution_context)
 
             return self._build_response(
                 request=request,
@@ -332,12 +594,16 @@ class InternetCapabilityService:
                 degraded=degraded,
                 warnings=warnings,
                 execution_context=execution_context,
+                search_providers=search_providers,
+                discovered_sources=discovered_sources,
+                crawl_attempts=crawl_attempts,
+                crawl_elapsed_ms=crawl_elapsed_ms,
             )
 
         except asyncio.TimeoutError:
             degraded = True
             warnings.append(
-                f"Internet capability timed out after {request.timeout_seconds:.1f}s."
+                "Internet acquisition stopped at its original time or execution budget limit."
             )
             logger.warning(
                 "internet_capability.timeout",
@@ -360,6 +626,10 @@ class InternetCapabilityService:
                 degraded=True,
                 warnings=warnings,
                 execution_context=execution_context,
+                search_providers=search_providers,
+                discovered_sources=discovered_sources,
+                crawl_attempts=crawl_attempts,
+                crawl_elapsed_ms=crawl_elapsed_ms,
             )
 
         except PermissionError as exc:
@@ -386,6 +656,10 @@ class InternetCapabilityService:
                 degraded=True,
                 warnings=warnings,
                 execution_context=execution_context,
+                search_providers=search_providers,
+                discovered_sources=discovered_sources,
+                crawl_attempts=crawl_attempts,
+                crawl_elapsed_ms=crawl_elapsed_ms,
                 status="permission_denied",
             )
 
@@ -414,6 +688,10 @@ class InternetCapabilityService:
                 degraded=True,
                 warnings=warnings,
                 execution_context=execution_context,
+                search_providers=search_providers,
+                discovered_sources=discovered_sources,
+                crawl_attempts=crawl_attempts,
+                crawl_elapsed_ms=crawl_elapsed_ms,
                 status="error",
             )
 
@@ -422,7 +700,11 @@ class InternetCapabilityService:
         queries: Sequence[str],
         strategy: Mapping[str, Any],
         request: InternetSearchRequest,
-    ) -> List[str]:
+        max_urls: int,
+        provider_sink: Optional[List[str]] = None,
+        discovery_sink: Optional[List[Dict[str, Any]]] = None,
+        execution_meter: Optional[ExecutionBudgetMeter] = None,
+    ) -> Tuple[List[str], List[str]]:
         """
         Fetch unique URLs from the configured search provider.
 
@@ -430,20 +712,31 @@ class InternetCapabilityService:
         first-class search client/factory from Karen config/bootstrap.
         """
 
+        if max_urls <= 0:
+            return [], []
+
         client = self._resolve_search_client()
-        max_urls = int(strategy.get("max_urls") or request.max_urls or self.default_max_urls)
-        max_urls = max(1, min(max_urls, 25))
-
         all_urls: List[str] = []
+        providers = provider_sink if provider_sink is not None else []
 
-        for search_query in list(queries)[: self.max_expanded_queries]:
+        query_limit = min(self.max_expanded_queries, request.max_subqueries or self.max_expanded_queries)
+        for search_query in list(queries)[:query_limit]:
             try:
                 async with client as active_client:
                     response = await active_client.search(
                         query=search_query,
                         max_results=max_urls,
                         time_range=strategy.get("time_range"),
+                        **({"execution_meter": execution_meter} if execution_meter is not None else {}),
                     )
+
+                provider = str(getattr(response, "provider", "") or "").strip()
+                if (
+                    provider
+                    and provider not in {"none", "unknown"}
+                    and provider not in providers
+                ):
+                    providers.append(provider)
 
                 for result in getattr(response, "results", []) or []:
                     url = self._normalize_url(getattr(result, "url", None))
@@ -452,6 +745,15 @@ class InternetCapabilityService:
 
                     if self._is_url_allowed(url, strategy):
                         all_urls.append(url)
+                        if discovery_sink is not None and not any(item["url"] == url for item in discovery_sink):
+                            discovery_sink.append({
+                                "url": url,
+                                "title": str(getattr(result, "title", "") or urlparse(url).netloc),
+                                "snippet": str(getattr(result, "snippet", "") or ""),
+                                "publishedDate": getattr(result, "published_date", None),
+                                "evidence_level": "search_snippet",
+                                "search_provider": provider or "unknown",
+                            })
 
             except Exception as exc:
                 logger.warning(
@@ -463,56 +765,174 @@ class InternetCapabilityService:
                 )
 
         unique_urls = list(dict.fromkeys(all_urls))
-        return unique_urls[:max_urls]
+        unique_providers = list(dict.fromkeys(providers))
+        return self._select_domain_diverse_urls(unique_urls, max_urls), unique_providers
+
+    @staticmethod
+    def _select_domain_diverse_urls(urls: Sequence[str], limit: int) -> List[str]:
+        """Prefer distinct source hosts before repeating any host.
+
+        Keep provider-ranked order within each pass. The second pass fills
+        remaining slots from the original ranking, so scarce-domain queries
+        retain useful results rather than losing evidence.
+        """
+        if limit <= 0:
+            return []
+        selected: List[str] = []
+        seen: set[str] = set()
+        for url in urls:
+            hostname = (urlparse(url).hostname or "").lower().removeprefix("www.")
+            if hostname and hostname not in seen:
+                selected.append(url)
+                seen.add(hostname)
+                if len(selected) == limit:
+                    return selected
+        selected_set = set(selected)
+        for url in urls:
+            if url not in selected_set:
+                selected.append(url)
+                if len(selected) == limit:
+                    break
+        return selected
 
     async def _crawl_many(
         self,
         urls: Sequence[str],
         request: InternetSearchRequest,
+        *,
+        page_budget: Optional[int] = None,
+        attempt_sink: Optional[List[str]] = None,
+        execution_meter: Optional[ExecutionBudgetMeter] = None,
     ) -> List[Dict[str, Any]]:
-        """
-        Crawl URLs using the configured crawler.
+        """Bounded same-site traversal using the canonical Crawl4AI acquisition path.
 
-        Uses crawler.fetch_many when available. Falls back to bounded single-URL
-        fetches for crawler implementations that only expose fetch_url.
+        Normal search fetches every authorized seed as before. Explicit deep
+        crawl reserves some capacity for links. Every URL is still revalidated
+        by Crawl4AI against its network, redirect, and robots protections.
         """
-
         if not urls:
             return []
-            
-        extraction_strategy = None
-        if request.extraction and hasattr(self.crawler, "_build_extraction_strategy"):
-            extraction_strategy = self.crawler._build_extraction_strategy(request.extraction)
 
-        # Optimization: use fetch_many if available and no specialized extraction requested
-        if not extraction_strategy and hasattr(self.crawler, "fetch_many"):
-            results = await self.crawler.fetch_many(
-                list(urls),
-                bypass_cache=request.bypass_cache,
+        limit = max(0, min(25 if page_budget is None else page_budget, 25))
+        if limit == 0:
+            return []
+        if request.crawl_enabled:
+            limit = min(limit, request.crawl_max_pages or 5)
+        max_depth = (request.crawl_max_depth or 0) if request.crawl_enabled else 0
+        search_policy = request.strategy_overrides()
+        crawl_policy = {
+            "allowed_domains": request.crawl_allowed_domains,
+            "blocked_domains": request.crawl_blocked_domains,
+        }
+
+        def allowed(url: str) -> bool:
+            return self._is_url_allowed(url, search_policy) and (
+                not request.crawl_enabled or self._is_url_allowed(url, crawl_policy)
             )
-            return self._normalize_crawl_results(results)
 
-        semaphore = asyncio.Semaphore(request.crawl_concurrency)
+        seeds = list(dict.fromkeys(
+            canonical for url in urls
+            if (canonical := self._normalize_url(url)) and allowed(canonical)
+        ))
+        if not seeds:
+            return []
 
-        async def fetch_one(url: str) -> Optional[Dict[str, Any]]:
-            async with semaphore:
-                try:
-                    result = await self.crawler.fetch_url(
-                        url,
-                        bypass_cache=request.bypass_cache,
-                        extraction_strategy=extraction_strategy,
-                    )
-                    if isinstance(result, dict):
-                        return result
-                except Exception as exc:
-                    logger.warning(
-                        "internet_capability.crawl_url_failed",
-                        extra={"url": url, "error": str(exc)},
-                    )
-                return None
+        seed_limit = min(len(seeds), (limit + 1) // 2) if max_depth else limit
+        pending = seeds[:seed_limit]
+        seen = set(pending)
+        seed_hosts = {(urlparse(url).hostname or "").lower() for url in pending}
+        succeeded: List[Dict[str, Any]] = []
+        attempts = 0
+        extraction_strategy = (
+            self.crawler._build_extraction_strategy(request.extraction)
+            if request.extraction and request.extraction.get("type") in {"css", "xpath"}
+            and hasattr(self.crawler, "_build_extraction_strategy")
+            else None
+        )
 
-        fetched = await asyncio.gather(*(fetch_one(url) for url in urls))
-        return [item for item in fetched if item]
+        for depth in range(max_depth + 1):
+            batch = pending[:limit - attempts]
+            if not batch:
+                break
+            if execution_meter is not None and not isinstance(self.crawler, Crawl4AIIntegration):
+                raise PermissionError("Crawler cannot enforce the original execution meter.")
+            attempts += len(batch)
+            if attempt_sink is not None:
+                attempt_sink.extend(batch)
+
+            if not extraction_strategy and hasattr(self.crawler, "fetch_many"):
+                fetched = await self.crawler.fetch_many(
+                    batch, bypass_cache=request.bypass_cache, depth=depth,
+                    **({"execution_meter": execution_meter} if execution_meter is not None else {}),
+                )
+            else:
+                semaphore = asyncio.Semaphore(request.crawl_concurrency)
+
+                async def fetch_one(url: str) -> Any:
+                    async with semaphore:
+                        try:
+                            return await self.crawler.fetch_url(
+                                url,
+                                bypass_cache=request.bypass_cache,
+                                extraction_strategy=extraction_strategy,
+                                **({"execution_meter": execution_meter} if execution_meter is not None else {}),
+                            )
+                        except Exception as exc:
+                            logger.warning(
+                                "internet_capability.crawl_url_failed",
+                                extra={"url": url, "error_type": type(exc).__name__},
+                            )
+                            return None
+
+                fetched = await asyncio.gather(*(fetch_one(url) for url in batch))
+
+            successful = []
+            for page in self._normalize_crawl_results(fetched):
+                destination = self._normalize_url(
+                    str(page.get("final_url") or page.get("url") or "")
+                )
+                # Redirects are followed inside the crawler. Never promote a
+                # redirected page to evidence or link discovery unless the
+                # final destination passes the caller's restrictions.
+                if not destination or not allowed(destination):
+                    continue
+                if request.crawl_enabled and (
+                    (urlparse(destination).hostname or "").lower() not in seed_hosts
+                ):
+                    continue
+                page["depth"] = depth
+                successful.append(page)
+            succeeded.extend(successful)
+
+            if depth >= max_depth or attempts >= limit:
+                break
+
+            pending = []
+            for page in successful:
+                links = page.get("links") or []
+                if not isinstance(links, list):
+                    continue
+                for link in links[:100]:
+                    if not isinstance(link, dict):
+                        continue
+                    href = link.get("url") or link.get("href")
+                    if not isinstance(href, str):
+                        continue
+                    absolute = self._normalize_url(urldefrag(urljoin(
+                        str(page.get("final_url") or page.get("url") or ""), href
+                    )).url)
+                    if not absolute or absolute in seen or not allowed(absolute):
+                        continue
+                    parsed = urlparse(absolute)
+                    if parsed.username or (parsed.hostname or "").lower() not in seed_hosts:
+                        continue
+                    seen.add(absolute)
+                    pending.append(absolute)
+                    if len(pending) + attempts >= limit:
+                        break
+                if len(pending) + attempts >= limit:
+                    break
+        return succeeded
 
     def _build_response(
         self,
@@ -527,13 +947,56 @@ class InternetCapabilityService:
         start_time: float,
         degraded: bool,
         warnings: Sequence[str],
-        execution_context: InternetExecutionContext,
+        execution_context: ExecutionContext,
+        search_providers: Sequence[str] = (),
+        discovered_sources: Sequence[Dict[str, Any]] = (),
         status: str = "ok",
+        crawl_attempts: Sequence[str] = (),
+        crawl_elapsed_ms: int = 0,
     ) -> Dict[str, Any]:
         execution_time_ms = int((time.perf_counter() - start_time) * 1000)
 
         sources = self._build_sources(crawl_results)
+        fetched_urls = {item["url"] for item in sources}
+        if status != "permission_denied":
+            for discovered in discovered_sources:
+                if discovered["url"] not in fetched_urls:
+                    snippet_text = self.processor.clean_excerpt(str(discovered.get("snippet") or ""), 1000)
+                    sources.append({
+                        "id": f"source_{len(sources)}",
+                        **discovered,
+                        "domain": urlparse(discovered["url"]).netloc,
+                        "content": snippet_text,
+                        "full_content": snippet_text,
+                        "markdown": snippet_text,
+                    })
+                    fetched_urls.add(discovered["url"])
         results = self._build_results(processed_chunks)
+        if not results and sources:
+            # When crawl yields no chunks, preserve discovered search snippets as evidence cards
+            results = self._build_results([
+                {
+                    "chunk_id": f"chunk_snippet_{idx}",
+                    "content": s.get("snippet") or s.get("title") or "",
+                    "url": s.get("url") or "",
+                    "score": 0.5,
+                    "metadata": {
+                        "evidence_level": s.get("evidence_level", "search_snippet"),
+                        "provider": s.get("search_provider", "unknown"),
+                    },
+                }
+                for idx, s in enumerate(sources)
+                if s.get("snippet") or s.get("title")
+            ])
+        if not sources and not results and status == "ok":
+            status = "no_results"
+        # Read-only provenance projection over this already-authorized response.
+        # Never treat the resulting graph as persisted memory or inferred claims.
+        from ai_karen_engine.services.search.evidence_graph_projection import (
+            project_search_evidence_graph,
+        )
+
+        evidence_graph = project_search_evidence_graph(sources, results)
         citations = self._generate_citations(crawl_results, processed_chunks)
         diagnostics = self._build_diagnostics(
             mode=mode,
@@ -589,6 +1052,7 @@ class InternetCapabilityService:
                 warnings=list(warnings),
             ),
             "sources": sources or [],
+            "evidenceGraph": evidence_graph,
             "citations": citations or [],
             "results": results or [],
             "extractedData": aggregated_extracted_data or None,
@@ -601,6 +1065,20 @@ class InternetCapabilityService:
                 degraded=degraded,
             ),
             "diagnostics": diagnostics,
+            "crawl": {
+                "enabled": bool(crawl_attempts) or request.crawl_enabled,
+                "engine": "crawl4ai" if getattr(self.crawler, "available", False) else "unavailable",
+                "status": "degraded" if degraded else "ok",
+                "pages_requested": len(crawl_attempts),
+                "pages_succeeded": len(crawl_results),
+                "pages_failed": max(0, len(crawl_attempts) - len(crawl_results)),
+                "latency_ms": crawl_elapsed_ms,
+                "capabilities": {
+                    "deep_traversal": any(page.get("depth", 0) > 0 for page in crawl_results),
+                },
+                "degraded": degraded,
+                "degradation_reason": "; ".join(warnings[:2]) if degraded else None,
+            },
             "metadata": {
                 "execution_time_ms": execution_time_ms,
                 "urls_found": len(urls),
@@ -611,26 +1089,31 @@ class InternetCapabilityService:
                 "expanded_queries": list(expanded_queries)[:5],
                 "source_count": len(sources),
                 "degraded": degraded,
-                "provider": self._provider_name(),
+                "provider": self._provider_name(search_providers),
+                "search_providers": list(search_providers),
+                "crawl_provider": "crawl4ai",
                 "correlation_id": execution_context.correlation_id,
                 "request_id": execution_context.request_id,
             },
-            "provider": self._provider_name(),
-            "liveSearch": { # NextJS UI prefers liveSearch camelCase often, keep both for compatibility
+            "provider": self._provider_name(search_providers),
+            # Keep legacy response keys, but never embed full crawler HTML/markdown
+            # or duplicate large processed passages into the public API response.
+            # Evidence is already available through bounded sources and results.
+            "liveSearch": {
                 "mode": mode,
                 "query": request.query,
                 "expanded_queries": list(expanded_queries)[:5],
-                "urls": list(urls),
-                "crawl_results": list(crawl_results),
-                "processed_chunks": list(processed_chunks),
+                "urls": list(urls)[:25],
+                "crawl_results": [],
+                "processed_chunks": [],
             },
             "live_search": {
                 "mode": mode,
                 "query": request.query,
                 "expanded_queries": list(expanded_queries)[:5],
-                "urls": list(urls),
-                "crawl_results": list(crawl_results),
-                "processed_chunks": list(processed_chunks),
+                "urls": list(urls)[:25],
+                "crawl_results": [],
+                "processed_chunks": [],
             },
             "execution_time_ms": execution_time_ms,
         }
@@ -667,8 +1150,17 @@ class InternetCapabilityService:
 
     def _resolve_mode(self, request: InternetSearchRequest) -> str:
         requested = request.mode or request.requested_mode
-        if requested:
+        if requested and str(requested).strip().lower() != "auto":
             return str(requested).strip().lower()
+
+        # CORTEX owns automatic capability decisions for every entry point.
+        # Calling the InternetCapabilityService directly must not downgrade
+        # a live weather question to the older generic keyword planner.
+        from ai_karen_engine.core.cortex.routing_intents import resolve_capability_decision
+
+        decision = resolve_capability_decision(request.query)
+        if decision.intent == "search.weather":
+            return "weather"
         return str(self.planner.classify_mode(request.query)).strip().lower()
 
     def _resolve_strategy(
@@ -684,6 +1176,21 @@ class InternetCapabilityService:
 
         strategy["max_urls"] = max(1, min(int(strategy["max_urls"]), 25))
         return strategy
+
+    def _plan_discovery_queries(self, request: InternetSearchRequest, mode: str) -> List[str]:
+        """Apply user-selected hints and caps before the existing discovery path.
+
+        Preserve the original question in the response. The configured host
+        cap remains authoritative even if a mode requests more subqueries.
+        This is deterministic query planning, not a claim of model reasoning.
+        """
+        query = request.query
+        if mode == "docs":
+            for term in request.docs_query_terms:
+                if term.casefold() not in query.casefold():
+                    query = f"{query} {term}"
+        limit = min(self.max_expanded_queries, request.max_subqueries or self.max_expanded_queries)
+        return self._generate_queries(query)[:limit]
 
     def _generate_queries(self, query: str) -> List[str]:
         generated = self.planner.generate_queries(query) or [query]
@@ -704,32 +1211,42 @@ class InternetCapabilityService:
                 raise RuntimeError("Configured search_client_factory returned None.")
             return client
 
-        try:
-            from ...clients.web_search.client import WebSearchClient
+        if self.provider_registry is not None:
+            return WebSearchClient(registry=self.provider_registry)
 
-            return WebSearchClient()
-        except Exception as exc:
-            raise RuntimeError(
-                "No internet search client is configured. "
-                "Inject search_client/search_client_factory or provide "
-                "src/ai_karen_engine/clients/web_search/client.py::WebSearchClient."
-            ) from exc
+        # Canonical production default. The client owns a fresh canonical
+        # registry only when the runtime did not inject one explicitly.
+        return WebSearchClient()
 
-    def _authorize(self, context: InternetExecutionContext) -> None:
-        """
-        Capability-level RBAC guard.
-
-        This is intentionally light because full RBAC belongs in the caller.
-        Still, this protects direct service use.
-        """
-
-        permissions = set(context.permissions or [])
-        role = (context.role or "user").lower()
-
-        if role in {"admin", "system", "service"}:
+    async def _authorize(
+        self,
+        context: ExecutionContext,
+        plan: Optional[AuthorizedExecutionPlan] = None,
+    ) -> None:
+        if self.policy_enforcer is not None:
+            request = PolicyEvaluationRequest(
+                user_id=context.user_id,
+                tenant_id=context.tenant_id,
+                session_id=context.session_id,
+                correlation_id=context.correlation_id,
+                roles=[],
+                permissions=list(context.allowed_capabilities),
+                action="web_search",
+                requested_capabilities=["web.search"],
+                forbidden_capabilities=[],
+                risk_signals={},
+            )
+            decision = await self.policy_enforcer.evaluate(request)
+            if not decision.allowed:
+                raise PermissionError(
+                    f"Web capability denied by runtime policy: {decision.reason_codes}"
+                )
             return
 
-        if not permissions:
+        if plan is not None and not plan.degraded_allowed and plan.degradation_state and plan.degradation_state.degraded:
+            raise PermissionError("Execution plan does not allow degraded web capability.")
+
+        if not context.allowed_capabilities:
             return
 
         allowed = {
@@ -737,10 +1254,268 @@ class InternetCapabilityService:
             "web:search",
             "capability:internet",
             "plugin:intelligent-search",
+            "intelligent-search",
+            "web.search",
+            "web_search",
+            "search",
+            "web.fetch.public",
+            "web.scrape.public",
+            "web.crawl.public",
+            "web.extract.structured",
+            "web.screenshot",
         }
 
-        if permissions.isdisjoint(allowed):
-            raise PermissionError("Internet search is not permitted for this context.")
+        if not any(cap in allowed for cap in context.allowed_capabilities):
+            raise PermissionError("Web capability is not permitted for this context.")
+
+    def _normalize_context(self, context: Optional[ExecutionContext]) -> ExecutionContext:
+        if isinstance(context, ExecutionContext):
+            return context
+        if isinstance(context, InternetExecutionContext):
+            return ExecutionContext(
+                request_id=context.request_id,
+                correlation_id=context.correlation_id,
+                user_id=context.user_id or "anonymous",
+                tenant_id=context.tenant_id or "default",
+                session_id=context.session_id,
+                conversation_id=context.conversation_id,
+                allowed_capabilities=list(context.permissions),
+                audit_context=dict(context.metadata),
+            )
+        return ExecutionContext(
+            request_id=str(uuid.uuid4()),
+            correlation_id=str(uuid.uuid4()),
+            user_id="anonymous",
+            tenant_id="default",
+        )
+
+    def _effective_timeout(
+        self,
+        request: InternetSearchRequest,
+        budget: Optional[ExecutionBudget],
+    ) -> float:
+        requested = max(3.0, min(float(request.timeout_seconds), 90.0))
+        if budget is None:
+            return requested
+        remaining_ms = budget.max_duration_ms
+        remaining_seconds = max(0.0, remaining_ms / 1000.0)
+        return min(requested, remaining_seconds)
+
+    @staticmethod
+    async def _remaining_acquisition_timeout(
+        deadline: float, meter: Optional[ExecutionBudgetMeter],
+    ) -> float:
+        """Bound each new acquisition stage by the same original deadlines."""
+        remaining = deadline - time.perf_counter()
+        if meter is not None:
+            if not meter.retains_initial_budget_limits():
+                raise PermissionError("External execution budget changed.")
+            meter_remaining = await meter.remaining_duration_ms()
+            remaining = min(deadline - time.perf_counter(), meter_remaining / 1000.0)
+        if remaining <= 0:
+            raise asyncio.TimeoutError("Internet acquisition budget exhausted.")
+        return remaining
+
+    def _effective_max_urls(
+        self,
+        strategy: Mapping[str, Any],
+        request: InternetSearchRequest,
+        budget: Optional[ExecutionBudget],
+    ) -> int:
+        requested = int(strategy.get("max_urls") or request.max_urls or self.default_max_urls)
+        requested = max(1, min(requested, 25))
+        if budget is None:
+            return requested
+        return min(requested, max(0, budget.max_external_requests))
+
+    async def _apply_extraction(
+        self,
+        crawl_results: List[Dict[str, Any]],
+        request: InternetSearchRequest,
+    ) -> List[Dict[str, Any]]:
+        if not request.extraction:
+            return crawl_results
+
+        extraction = dict(request.extraction or {})
+        extraction_type = extraction.get("type")
+        schema = extraction.get("schema")
+        instruction = extraction.get("instruction")
+        target_selectors = extraction.get("target_selectors") or {}
+
+        extracted_results = []
+        for result in crawl_results:
+            html = result.get("html") or result.get("cleaned_html") or ""
+            markdown = result.get("markdown") or ""
+            text = result.get("text") or ""
+
+            # Crawling is data acquisition, not an inference authorization.
+            # Preserve deterministic native extraction if it actually ran.
+            extracted = result.get("extracted_content")
+            if extraction_type == "llm":
+                extracted = None
+            elif not extracted:
+                if extraction_type == "xpath":
+                    extracted = self._extract_xpath(html, target_selectors)
+                elif extraction_type == "css":
+                    extracted = self._extract_css(html, target_selectors)
+                elif schema:
+                    extracted = self._extract_schema(markdown, text, html, schema)
+                elif target_selectors:
+                    extracted = self._extract_css(html, target_selectors)
+                elif instruction:
+                    extracted = self._extract_instruction(text, instruction)
+
+            if extracted:
+                result = dict(result)
+                result["extracted_content"] = extracted
+                result["extraction_type"] = "structured"
+            elif extraction_type == "llm":
+                result = dict(result)
+                result.pop("extracted_content", None)
+
+            extracted_results.append(result)
+
+        return extracted_results
+
+    def _extract_jsonld(self, html: str) -> List[Dict[str, Any]]:
+        import re
+        import json
+
+        if not html:
+            return []
+
+        matches = re.findall(r'<script[^>]+type="application/ld\+json"[^>]*>(.*?)</script>', html, re.DOTALL | re.IGNORECASE)
+        results = []
+        for match in matches:
+            try:
+                data = json.loads(match)
+                if isinstance(data, dict):
+                    results.append(data)
+                elif isinstance(data, list):
+                    results.extend([item for item in data if isinstance(item, dict)])
+            except json.JSONDecodeError:
+                continue
+        return results
+
+    def _extract_css(self, html: str, selectors: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        from bs4 import BeautifulSoup
+
+        if not html or not selectors:
+            return None
+
+        soup = BeautifulSoup(html, "html.parser")
+        extracted: Dict[str, Any] = {}
+
+        for field, selector in selectors.items():
+            if isinstance(selector, str):
+                elements = soup.select(selector)
+                if elements:
+                    extracted[field] = elements[0].get_text(strip=True)
+            elif isinstance(selector, dict):
+                css = selector.get("css") or selector.get("selector")
+                attr = selector.get("attr")
+                if css:
+                    elements = soup.select(css)
+                    if elements:
+                        if attr:
+                            extracted[field] = elements[0].get(attr, "")
+                        else:
+                            extracted[field] = elements[0].get_text(strip=True)
+
+        return extracted or None
+
+    def _extract_xpath(self, html: str, selectors: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        try:
+            from lxml import etree
+
+            if not html or not selectors:
+                return None
+
+            tree = etree.HTML(html)
+            extracted: Dict[str, Any] = {}
+
+            for field, selector in selectors.items():
+                if isinstance(selector, str):
+                    nodes = tree.xpath(selector)
+                    if nodes:
+                        text = nodes[0].text_content() if hasattr(nodes[0], "text_content") else str(nodes[0])
+                        extracted[field] = text.strip()
+                elif isinstance(selector, dict):
+                    xpath = selector.get("xpath") or selector.get("selector")
+                    attr = selector.get("attr")
+                    if xpath:
+                        nodes = tree.xpath(xpath)
+                        if nodes:
+                            if attr:
+                                extracted[field] = nodes[0].get(attr, "")
+                            else:
+                                text = nodes[0].text_content() if hasattr(nodes[0], "text_content") else str(nodes[0])
+                                extracted[field] = text.strip()
+
+            return extracted or None
+        except ImportError:
+            logger.debug("lxml not available for XPath extraction")
+            return None
+
+    def _extract_schema(
+        self,
+        markdown: str,
+        text: str,
+        html: str,
+        schema: Any,
+    ) -> Optional[Dict[str, Any]]:
+        if not schema:
+            return None
+
+        if isinstance(schema, dict):
+            fields = schema.get("fields", schema)
+        elif isinstance(schema, list):
+            fields = {item: "" for item in schema}
+        else:
+            return None
+
+        source = markdown or text or html
+        if not source:
+            return None
+
+        extracted: Dict[str, Any] = {}
+        for field, pattern in fields.items() if isinstance(fields, dict) else []:
+            if isinstance(pattern, str):
+                import re
+                match = re.search(pattern, source, re.IGNORECASE)
+                if match:
+                    extracted[field] = match.group(1) if match.groups() else match.group(0)
+            elif callable(pattern):
+                try:
+                    extracted[field] = pattern(source)
+                except Exception:
+                    continue
+
+        return extracted or None
+
+    def _extract_instruction(self, text: str, instruction: str) -> Optional[Dict[str, Any]]:
+        if not text or not instruction:
+            return None
+
+        instruction_lower = instruction.lower()
+        if "list" in instruction_lower or "extract all" in instruction_lower:
+            lines = [line.strip() for line in text.splitlines() if line.strip()]
+            return {"items": lines[:50], "count": len(lines[:50])}
+
+        if "summary" in instruction_lower or "summarize" in instruction_lower:
+            return {"summary": self._summarize_text(text, 500)}
+
+        return {"text": self._summarize_text(text, 1000)}
+
+    async def _extract_llm_fallback(
+        self,
+        text: str,
+        schema: Any,
+        instruction: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Compatibility fence: acquisition cannot authorize model execution."""
+        logger.info("Structured model extraction requires the governed ChatRuntime.")
+        return None
 
     def _normalize_crawl_results(
         self,
@@ -752,8 +1527,15 @@ class InternetCapabilityService:
         normalized: List[Dict[str, Any]] = []
 
         for item in results:
+            if item is None:
+                continue
             if isinstance(item, dict):
+                if item.get("success") is False:
+                    continue
                 normalized.append(item)
+                continue
+
+            if getattr(item, "success", True) is False:
                 continue
 
             value = {
@@ -771,6 +1553,7 @@ class InternetCapabilityService:
                 "success": getattr(item, "success", True),
                 "status_code": getattr(item, "status_code", None),
                 "elapsed_ms": getattr(item, "elapsed_ms", 0.0),
+                "depth": getattr(item, "depth", 0),
             }
             normalized.append(value)
 
@@ -804,6 +1587,7 @@ class InternetCapabilityService:
             citations.append(
                 {
                     "id": f"citation_{len(citations)}",
+                    "evidence_id": f"evidence_{len(citations)}_{hashlib.md5(normalized_url.encode()).hexdigest()[:8]}",
                     "url": normalized_url,
                     "title": title,
                     "snippet": self._summarize_text(preview, 240),
@@ -829,6 +1613,7 @@ class InternetCapabilityService:
             citations.append(
                 {
                     "id": f"citation_{idx}",
+                    "evidence_id": f"evidence_{idx}_{hashlib.md5(url.encode()).hexdigest()[:8]}",
                     "url": url,
                     "title": self._chunk_title(content, url, idx),
                     "snippet": self._summarize_text(content, 240),
@@ -841,6 +1626,37 @@ class InternetCapabilityService:
             )
 
         return citations
+
+    async def _persist_article_documents(
+        self,
+        crawl_results: Sequence[Dict[str, Any]],
+        context: ExecutionContext,
+    ) -> None:
+        """Attach a real ID only after tenant-governed persistence succeeds."""
+        if self.article_service is None:
+            return
+        tenant_id = str(context.tenant_id or "")
+        user_id = str(context.user_id or "")
+        if not tenant_id or tenant_id == "default" or not user_id or user_id == "anonymous":
+            return
+        for result in list(crawl_results)[:10]:
+            document = str(result.get("markdown") or result.get("text") or "")
+            url = self._normalize_url(result.get("url"))
+            if not url or not document:
+                continue
+            metadata = result.get("metadata") or {}
+            title = str(metadata.get("title") or result.get("title") or url)
+            try:
+                saved = await self.article_service.save(
+                    tenant_id=tenant_id, user_id=user_id,
+                    source_url=url, title=title, document=document,
+                )
+                result["article_id"] = saved.artifact_id
+            except Exception:
+                logger.exception(
+                    "internet_capability.article_persistence_failed",
+                    extra={"correlation_id": context.correlation_id, "url": url},
+                )
 
     def _build_sources(
         self,
@@ -857,33 +1673,52 @@ class InternetCapabilityService:
             seen_urls.add(url)
 
             metadata = result.get("metadata", {}) or {}
-            markdown = result.get("markdown", "") or ""
-            text = result.get("text", "") or ""
             title = (
                 metadata.get("title")
                 or metadata.get("og:title")
                 or result.get("title")
                 or urlparse(url).netloc
             )
-            preview_source = text or markdown
+            clean_passages = self.processor._chunk([result])
+            if not clean_passages:
+                continue
+            preview_source = clean_passages[0]["content"]
+            readable_content = self.processor.readable_preview(result)
+            # Keep the actual document separate from the ranked excerpt. Bounded
+            # inline content is a preview, never silently described as complete.
+            document = str(result.get("markdown") or result.get("text") or "")
+            max_inline_chars = 32000
+            article_complete = len(document) <= max_inline_chars
+            article_body = document[:max_inline_chars]
+            bounded_markdown = article_body if article_complete else None
+            content_hash = hashlib.sha256(document.encode()).hexdigest()
 
             sources.append(
                 {
                     "id": f"source_{len(sources)}",
+                    "evidence_id": f"evidence_{len(sources)}_{hashlib.md5(url.encode()).hexdigest()[:8]}",
                     "url": url,
+                    "canonical_url": url,
+                    "evidence_level": "fetched_page",
                     "title": title,
                     "domain": urlparse(url).netloc,
                     "snippet": self._summarize_text(preview_source, 220),
                     "content": self._summarize_text(preview_source, 1000),
-                    "full_content": markdown,
-                    "markdown": markdown,
-                    "extracted_data": result.get("extracted_content"),
+                    "readable_content": readable_content,
+                    "full_content": bounded_markdown,
+                    "markdown": bounded_markdown,
+                    "article_preview": article_body if not article_complete else None,
+                    "article_complete": article_complete,
+                    "article_char_count": len(document),
+                    "content_ref": f"content:{content_hash[:16]}",
+                    "article_id": result.get("article_id"),
+                    "content_hash": content_hash[:16],
+                    "extracted_data": None,  # Raw structured output is not a consumer-safe unbounded field.
                     "publishedDate": metadata.get("published_date")
                     or metadata.get("date")
                     or metadata.get("article:published_time"),
-                    "relevanceScore": round(max(0.0, 1.0 - (len(sources) * 0.08)), 2),
-                    "links": result.get("links", []),
-                    "media": result.get("media", {}),
+                    "links": [],
+                    "media": {},
                 }
             )
 
@@ -906,7 +1741,7 @@ class InternetCapabilityService:
                     "url": url,
                     "domain": urlparse(url).netloc if url else "",
                     "snippet": self._summarize_text(content, 280),
-                    "content": content,
+                    "content": content[:1500],
                     "score": float(chunk.get("score", 0.0) or 0.0),
                     "metadata": chunk.get("metadata", {}) or {},
                 }
@@ -933,30 +1768,23 @@ class InternetCapabilityService:
                 )
             return f"No live sources were found for '{query}'."
 
-        top_domains = ", ".join(
-            list(
-                dict.fromkeys(
-                    [
-                        source.get("domain") or source.get("title", "")
-                        for source in list(sources)[:3]
-                        if source.get("domain") or source.get("title")
-                    ]
-                )
-            )[:3]
+        # A retrieval response MUST NOT impersonate the runtime's sourced
+        # synthesis. Display sources separately and keep these user-facing
+        # status words free of repeated snippets, raw markdown and URLs.
+        fetched_count = sum(
+            item.get("evidence_level") == "fetched_page" for item in sources
         )
-
-        base = (
-            f"Live crawl for '{query}' completed in {execution_time_ms}ms using {mode} mode. "
-            f"Collected {len(sources)} sources and ranked {len(results)} candidate passages."
+        if fetched_count:
+            return (
+                f"Found {fetched_count} fetched source"
+                f"{'s' if fetched_count != 1 else ''} for this search. "
+                "Research evidence is ready, but Karen has not generated an answer."
+            )
+        return (
+            f"Found {len(sources)} discovery link"
+            f"{'s' if len(sources) != 1 else ''}, but no fetched passages. "
+            "These links are not a generated or verified answer."
         )
-
-        if top_domains:
-            base += f" Top domains: {top_domains}."
-
-        if degraded and warnings:
-            base += f" Degraded warning: {warnings[0]}"
-
-        return base
 
     def _build_insights(
         self,
@@ -1018,9 +1846,11 @@ class InternetCapabilityService:
         strategy: Mapping[str, Any],
     ) -> bool:
         parsed = urlparse(url)
-        domain = parsed.netloc.lower().removeprefix("www.")
+        # netloc includes ports and userinfo; domain restrictions apply to the
+        # actual hostname, regardless of those URL decorations.
+        domain = (parsed.hostname or "").lower().removeprefix("www.")
 
-        if parsed.scheme not in {"http", "https"}:
+        if parsed.scheme not in {"http", "https"} or not domain:
             return False
 
         blocked_domains = {
@@ -1076,8 +1906,13 @@ class InternetCapabilityService:
 
         return normalized
 
-    def _provider_name(self) -> str:
-        return "crawl4ai"
+    def _provider_name(self, search_providers: Sequence[str] = ()) -> str:
+        providers = list(dict.fromkeys(search_providers))
+        if not providers:
+            return "none"
+        if len(providers) == 1:
+            return providers[0]
+        return "multi_search"
 
 
 def _normalize_domain_list(value: Any) -> Optional[List[str]]:

@@ -1,0 +1,678 @@
+name: Main Quality Gate
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review]
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: main-quality-gate-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  classifier-burn:
+    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ci:merge-gate'))
+    name: classifier-burn
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PYTHONPATH: src
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements/ci/*.txt
+
+      - name: Install classifier proof dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements/ci/runtime-contract.txt
+
+      - name: Compile classifier surfaces
+        run: |
+          python -m compileall -q \
+            src/ai_karen_engine/core/intelligence \
+            src/ai_karen_engine/core/cortex
+
+      - name: Run classifier architecture contract
+        run: pytest tests/architecture/test_classifier_authority_contract.py -q
+
+      - name: Run adversarial predictor burn
+        run: pytest tests/core/intelligence/test_intent_classifier_burn.py -q
+
+      - name: Run public runtime classify burn
+        run: pytest tests/core/intelligence/test_intelligence_runtime_classify_burn.py -q
+
+  backend-quality:
+    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ci:merge-gate'))
+    name: backend-quality
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      PYTHONPATH: src
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Require canonical CopilotKit convergence ledger update
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          changed_files="$(mktemp)"
+          git diff --name-only "origin/${{ github.base_ref }}...HEAD" > "$changed_files"
+          ledger="docs/capabilities/copilotkit-execution-plan.md"
+          # Enforce documentation on edits to this initiative's execution owners.
+          # Do not require unrelated feature PRs to edit the Karen ledger.
+          affected='^(src/ui_launchers/Karen-AI-Theme/src/components/chat/copilotkit/|src/ui_launchers/Karen-AI-Theme/src/app/api/copilotkit/|src/ui_launchers/Karen-AI-Theme/src/components/chat/(KarenPresentationRegistry|KarenPersonaSelector|SessionProvider|KarenComposerRuntimeCatalog)\.tsx$|src/ai_karen_engine/core/runtime/(chat_runtime|decision_pipeline|workflow_runtime|owned_history_projection|presentation_contract|ag_ui_event_projection|chat_run_lifecycle)\.py$|src/ai_karen_engine/core/runtime/prompt/|src/ai_karen_engine/agent_medusa/|src/ai_karen_engine/services/persona/|src/ai_karen_engine/core/persona/|src/ai_karen_engine/api_routes/users/persona\.py$)'
+          if grep -Eq "$affected" "$changed_files"; then
+            if ! grep -Fxq "$ledger" "$changed_files"; then
+              echo "::error::CopilotKit/Persona/Agent changes must update $ledger with KCON task IDs, status, and proof. Do not add a parallel plan."
+              exit 1
+            fi
+            if ! git diff --unified=0 "origin/${{ github.base_ref }}...HEAD" -- "$ledger" |
+                 awk '/^\+[^+]/ && /KCON-[0-9][0-9][0-9]/ {found=1} END {exit !found}'; then
+              echo "::error::$ledger must update at least one affected KCON task or its progress evidence."
+              exit 1
+            fi
+          fi
+          python - <<'PY'
+          import re
+          from pathlib import Path
+
+          ledger = Path("docs/capabilities/copilotkit-execution-plan.md").read_text()
+          tasks = re.findall(r"^- \[[ x]\] \*\*(KCON-\d{3})\*\*", ledger, re.MULTILINE)
+          if len(tasks) < 80 or len(tasks) != len(set(tasks)):
+              raise SystemExit("Living convergence ledger has missing/duplicate task IDs")
+          referenced = set(re.findall(r"\bKCON-\d{3}\b", ledger))
+          unknown = sorted(referenced - set(tasks))
+          if unknown:
+              raise SystemExit(f"Living convergence ledger references undefined tasks: {unknown}")
+          headers = [line for line in ledger.splitlines() if line.startswith("## ")]
+          required = ("## 2. Feature-by-feature adoption, preservation and truth matrix",
+                      "## 4. Dependency-ordered execution checklist",
+                      "## 8. Progress change log")
+          if not all(any(header.startswith(prefix) for header in headers) for prefix in required):
+              raise SystemExit("Living convergence ledger is missing canonical sections")
+          print(f"Validated {len(tasks)} stable convergence task IDs.")
+          PY
+          echo "Living convergence ledger contract satisfied."
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements/ci/*.txt
+
+      - name: Capture tracked cache reference candidates
+        run: bash scripts/ci/kapi_cache_reference_census.sh HEAD
+
+      - name: Verify presentation activation contract
+        run: python scripts/ci/verify_presentation_assets.py --require-assets
+
+      - name: Install quality and runtime contract dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements/ci/quality.txt
+
+      - name: Mounted API contract census fixtures
+        run: pytest tests/architecture/test_api_route_inventory.py tests/architecture/test_openapi_baseline.py -q
+
+      - name: Legacy cache quarantine regression
+        run: pytest tests/architecture/test_legacy_cache_quarantine.py -q
+
+      - name: Tool route precedence and diagnostic authorization
+        run: pytest tests/architecture/test_tool_route_dispatch.py tests/services/test_governed_tool_cache_contract.py -q
+
+      - name: Compile Python sources
+        run: python -m compileall -q src server scripts
+
+      - name: KariSignature consent-gated sample proposal contract
+        run: pytest tests/services/test_karisignature_sample_analysis.py -q
+
+      - name: Voice Runtime STT and engine-neutral synthesis contracts
+        run: pytest tests/core/voice -q
+
+      - name: Legacy event queue tenant isolation and atomic removal
+        run: pytest tests/unit/test_event_bus_isolation.py -q
+
+      - name: Verify authentication and training route imports
+        run: |
+          python -m py_compile src/ai_karen_engine/auth/models.py src/ai_karen_engine/auth/rbac_middleware.py src/ai_karen_engine/auth/session.py src/ai_karen_engine/api_routes/admin/training.py
+          python -c 'from ai_karen_engine.auth.rbac_middleware import RBACManager, Permission; from ai_karen_engine.api_routes.admin.training import router; assert any(route.path == "/admin/training/control-plane" for route in router.routes)'
+
+      - name: Prove admin user route imports and canonical authorization enums
+        run: pytest tests/unit/api_routes/test_admin_user_route_imports.py -q
+
+      - name: Consumer ownership and Communications scope security contracts
+        run: pytest tests/api_routes/test_consumer_my_account_contract.py tests/api_routes/test_communications_center_scope.py -q
+
+      - name: Enforce durable account session revocation
+        run: pytest tests/auth/test_live_session_enforcement.py tests/architecture/test_auth_session_validation_contract.py tests/architecture/test_account_beta_recovery_contract.py -q
+
+      - name: Realtime topic isolation and fail-closed subscription authorization
+        run: pytest tests/unit/core/realtime/test_topics.py tests/unit/core/realtime/test_subscriptions.py tests/unit/core/realtime/test_inbox_invalidation.py -q
+
+      - name: Ruff correctness baseline
+        run: |
+          # Historical formatting/style debt is retired in contained slices.
+          # Keep this gate fail-closed on syntax/control-flow correctness instead
+          # of making Main Quality permanently red for unrelated legacy style.
+          ruff check --select E9,F63,F7 src tests
+
+      - name: Mypy canonical authority contracts
+        run: |
+          # Type-check the canonical contracts/decision boundary without pulling
+          # the entire legacy runtime estate and optional ML/GPU dependencies
+          # into a permanently-red gate.
+          mypy --follow-imports=skip --ignore-missing-imports \
+            src/ai_karen_engine/core/runtime/contracts.py \
+            src/ai_karen_engine/core/runtime/chat_runtime_contract.py \
+            src/ai_karen_engine/core/runtime/execution_decision.py \
+            src/ai_karen_engine/core/runtime/decision_pipeline.py \
+            src/ai_karen_engine/core/cortex/contracts.py \
+            src/ai_karen_engine/core/model_runtime/provider_contracts.py \
+            src/ai_karen_engine/core/model_runtime/inference_target.py \
+            src/ai_karen_engine/core/model_runtime/runtime_contracts.py \
+            src/ai_karen_engine/core/memory/contracts.py
+
+      - name: KCOG authorized cognitive state and conflict verification
+        run: |
+          pytest \
+            tests/core/test_cognitive_state_conflict_handoff.py \
+            tests/core/test_runtime_decision_pipeline.py \
+            -q --timeout=300 --tb=short
+
+      - name: KCON-211 explicit model / authorized reasoning parity
+        run: |
+          pytest \
+            tests/core/runtime/test_authorized_reasoning_selection.py \
+            tests/core/runtime/test_reasoning_model_attribution_truth.py \
+            tests/core/runtime/test_reasoning_provider_synthesis.py \
+            -q --timeout=300 --tb=short
+
+      - name: Architecture authority contracts
+        run: |
+          pytest tests/architecture/test_ci_dependency_authority.py -q
+          pytest tests/architecture/test_repository_root_contract.py -q
+          pytest tests/architecture/test_application_lifecycle_authority.py -q
+          pytest tests/persistence/test_database_recovery_hold.py -q
+          pytest tests/platform/observability/test_metrics_labels.py tests/platform/observability/test_prometheus_exposition.py tests/platform/observability/test_contracts_and_events.py::TestMetricsCollectorIncrements tests/architecture/test_metrics_authority.py -q
+          pytest tests/architecture/test_free_plugin_release_mirrors.py -q
+          pytest tests/architecture/test_main_quality_presentation_contract.py -q
+          pytest tests/architecture/test_core_ai_machine_isolation.py -q
+          pytest tests/architecture/test_provider_chat_authority.py -q
+          pytest tests/architecture/test_cortex_intelligence_authority.py -q
+          pytest tests/architecture/test_classifier_authority_contract.py -q
+          pytest tests/architecture/test_context_authority_convergence.py -q
+          pytest tests/architecture/test_memory_consumer_domain_migration.py -q
+          pytest tests/architecture/test_memory_stm_boundaries.py -q
+          pytest tests/architecture/test_memory_formation_authority.py -q
+          pytest tests/architecture/test_semantic_memory_formation_authority.py -q
+          pytest tests/architecture/test_memory_temporal_evolution.py -q
+          pytest tests/architecture/test_memory_claim_store_scope.py -q
+          pytest tests/architecture/test_memory_temporal_graph_persistence.py -q
+          pytest tests/architecture/test_memory_temporal_graph_projection.py -q
+          pytest tests/architecture/test_beta_conversation_reload_contract.py -q
+          pytest tests/architecture/test_authenticated_tenant_context_contract.py -q
+          pytest tests/architecture/test_chat_transport_authority_closure.py -q
+          python scripts/architecture/verify_capability_baseline.py
+          pytest tests/architecture/test_capability_baseline_contract.py -q
+          python scripts/architecture/audit_copilotkit_wiring.py
+          pytest tests/architecture/test_copilotkit_migration_wiring.py -q
+          pytest tests/architecture/test_browser_acceptance_dispatch_security.py -q
+          # Exercise the local browser runner guards and shared provenance/report validators
+          # without provisioning a stack, sending credentials or dispatching live browser tests.
+          python -m pytest tests/architecture/test_file_explorer_protected_browser_dispatch.py tests/architecture/test_kcard_local_acceptance_contract.py -q
+          pytest tests/architecture/test_deployment_revision_acceptance.py -q
+          # Existing Render beta API is reconciled without provisioning or
+          # implicit deployment; keep this exact owner and its secret-free
+          # environment preflight in the required release architecture gate.
+          pytest tests/architecture/test_render_beta_service_reconcile.py -q
+          pytest tests/architecture/test_render_beta_environment_preflight.py -q
+          # Read-only migration inspection must fail closed on unknown/duplicate history.
+          pytest tests/services/database/test_migration_validator.py -q
+          pytest tests/architecture/test_render_beta_blueprint_contract.py -q
+          # Local startup must not inject credentials, tear down services,
+          # or report readiness without canonical first-run ingress.
+          pytest tests/architecture/test_local_compose_launcher.py -q
+          pytest tests/architecture/test_local_supabase_config.py -q
+          # Legacy platform keys remain usable while operators migrate their .env.
+          pytest tests/integrations/test_supabase_current_environment.py -q
+          # Startup must accurately report packaged spaCy recovery vs fallback.
+          # These tests mock the optional spaCy dependency but exercise real
+          # PEP 440 version constraints and the canonical analyzer itself.
+          pytest tests/core/intelligence/test_spacy_model_load_fail_closed.py -q
+          pytest tests/architecture/test_local_runtime_status.py -q
+          pytest tests/architecture/test_local_chat_acceptance_contract.py -q
+          # KCON-772 only accepts verified, non-duplicate real browser timing artifacts.
+          pytest tests/architecture/test_kcon772_latency_evidence.py -q
+          pytest tests/architecture/test_local_approved_login_contract.py -q
+          # Production /ready must actively check canonical Redis connectivity,
+          # accept only secured targets, and match the frontend health contract.
+          pytest tests/architecture/test_operational_health_authority.py tests/architecture/test_health_error_transport_authority.py tests/architecture/test_performance_error_transport_authority.py -q
+          pytest tests/architecture/test_performance_config_validation.py -q
+          # Readiness is anonymously reachable, but real DB gating and all
+          # private-route auth remain mandatory for consumer boot.
+          pytest tests/architecture/test_public_readiness_auth_boundary.py -q
+          # Canonical ASGI lifespan owns Redis start/stop and must not claim
+          # a healthy memory backend before connecting or after failed startup.
+          pytest tests/architecture/test_application_redis_lifecycle.py -q
+          # Full-runtime probe: uninitialized/stale Redis must not pass /ready.
+          pytest tests/platform/memory/test_redis_connection_health.py -q
+          pytest tests/architecture/test_vercel_deployment_attestation.py -q
+          pytest tests/architecture/test_http_transport_authority.py -q
+          pytest tests/architecture/test_error_analysis_identity_boundary.py -q
+          pytest tests/architecture/test_rate_limit_identity_authority.py -q
+          # Probes must remain observable through Redis DNS failures;
+          # private rate-limited requests continue to fail closed.
+          pytest tests/test_rate_limit_storage_outage.py -q
+          pytest tests/architecture/test_public_scheme_authority.py -q
+          pytest tests/architecture/test_reward_progress_authority.py -q
+
+      - name: Model orchestration and LLM ingress authority contracts
+        run: |
+          python -m compileall -q src/ai_karen_engine/api_routes/models src/ai_karen_engine/core/model_runtime/management/model_orchestrator_service.py src/ai_karen_engine/server/routers.py
+          pytest tests/architecture/test_model_flow_route_authority.py -q
+          pytest tests/architecture/test_model_orchestrator_route_authority.py -q
+          pytest tests/core/model_runtime/test_model_orchestrator_remote_listing.py -q
+          pytest tests/core/model_runtime/test_model_registry_writer.py -q
+          pytest tests/architecture/test_llm_control_plane_authority.py -q
+
+      - name: Reject retired memory consumer implementations
+        shell: bash
+        run: |
+          set -euo pipefail
+          test ! -e src/ai_karen_engine/core/memory/memory_service.py
+          refs=$(grep -R --line-number --include='*.py' 'WebUIMemoryService\|MemoryContextBuilder\|store_web_ui_memory' src/ai_karen_engine || true)
+          test -z "$refs" || { echo "$refs"; exit 1; }
+          ! grep -R --line-number --include='*.py' 'UnifiedMemoryService(' src/ai_karen_engine/agents
+
+      - name: Runtime evidence authority proofs
+        run: |
+          pytest tests/core/runtime/test_context_evidence_contracts.py -q
+          # Execute the complete allowlist suite, including reserved host-only capabilities.
+          pytest tests/core/runtime/test_governed_execution_allowlists.py -v
+          pytest tests/core/runtime/test_runtime_evidence_resolution.py -q
+          pytest tests/core/runtime/test_persona_execution_snapshot.py -q
+          pytest tests/core/runtime/test_conversation_runtime_gateway.py -q
+          pytest src/ai_karen_engine/api_routes/chat/tests/test_execution_identity_principal.py -q
+          pytest tests/core/runtime/test_authorized_semantic_context_handoff.py -q
+          pytest tests/core/runtime/test_direct_live_capabilities.py -q
+          # Self-inspection must use observed, tenant-scoped capability state,
+          # preserve independent plugin catalog authorization, and never
+          # manufacture an action or delivery receipt.
+          pytest tests/core/runtime/test_runtime_self_capability_truth.py -q
+          # Personal planner chat mutations must be executed as actual
+          # tests, not merely committed as source files. Preserve the
+          # existing CORTEX, RuntimePolicy and service-level authorities.
+          pytest tests/core/runtime/test_planner_direct_capability_route.py -q
+          pytest tests/core/runtime/test_planner_direct_executor_authorization.py -q
+          pytest tests/core/runtime/test_planner_policy_authorization.py -q
+          pytest tests/core/runtime/test_chat_personal_planner_create.py -q
+          pytest tests/core/runtime/test_conversational_plugin_inspection.py -q
+          pytest tests/core/cortex/test_plugin_capability_precedence.py -q
+          pytest tests/core/runtime/test_conversational_plugin_action.py -q
+          pytest tests/core/runtime/test_plugin_management_preflight_projection.py -q
+          pytest tests/core/runtime/test_plugin_lifecycle_policy_gate.py tests/services/test_approval_service.py -q
+          # Source observations need an attested surface but must not invent
+          # an LLM receipt. This invariant is part of release quality.
+          pytest tests/core/runtime/test_direct_capability_provenance.py -q
+          pytest tests/core/runtime/test_direct_stream_grounded_search_parity.py -q
+          pytest tests/core/runtime/test_verified_search_presentation.py -q
+          pytest tests/core/runtime/test_search_results_capability_routing.py -q
+          pytest tests/core/runtime/test_verified_weather_presentation.py -q
+          pytest tests/core/runtime/test_ag_ui_event_projection.py -q
+          # KCON-770: execute existing fault matrix owners, not documentation alone.
+          pytest tests/core/runtime/test_chat_runtime_stream_contract.py -k "test_empty_model_output_is_not_success or test_partial_content_then_error_never_persists_failed_assistant_turn or test_execute_stream_transcript_failure_is_separate_from_memory_truth" -q
+          pytest tests/core/runtime/test_chat_sse_error_contract.py -q
+          # Durable lease finality must reject malformed transcript receipts
+          # without raising TypeError or fabricating RUN_FINISHED.
+          pytest tests/api_routes/test_chat_run_lifecycle.py -q
+          # Replayed observations must never claim a terminal without a
+          # committed run marker; include the canonical scoped SQL owner.
+          pytest tests/api_routes/test_chat_run_event_journal.py -q
+          pytest tests/api_routes/test_chat_run_repository.py -q
+          pytest tests/core/runtime/test_presentation_contract.py -q
+          pytest tests/core/runtime/test_authorized_time_tool_fallback.py -q
+          pytest tests/core/runtime/test_outcome_store_contract.py -q
+          pytest tests/core/intelligence/test_reward_progress.py -q
+          pytest tests/services/test_reward_progress.py -q
+
+      - name: Governed history and explicit continuation proofs
+        run: |
+          pytest tests/api_routes/test_ag_ui_governed_history.py tests/api_routes/test_owned_history_projection.py tests/api_routes/test_presentation_pin_readback_route.py tests/core/runtime/test_owned_history_duplicate_identity.py -q
+
+      - name: Classifier burn contracts
+        run: |
+          pytest tests/core/intelligence/test_intent_classifier_burn.py -q
+          pytest tests/core/intelligence/test_intelligence_runtime_classify_burn.py -q
+          pytest tests/core/intelligence/test_intelligence_runtime.py -q
+          pytest tests/core/intelligence/test_intelligence_runtime_linguistic_contract.py -q
+          pytest tests/unit/core/intelligence/test_predictors.py -q
+
+      - name: Chat runtime burn contracts
+        run: |
+          pytest tests/services/test_runtime_search_citation_validator.py -q
+          pytest src/ai_karen_engine/api_routes/chat/tests/test_chat_runtime_contract.py -q
+          pytest src/ai_karen_engine/api_routes/chat/tests/test_chat_runtime_burn_contract.py -q
+          pytest src/ai_karen_engine/api_routes/chat/tests/test_chat_runtime_concurrency_burn.py -q
+
+      - name: Ollama live inventory and provider settings contracts
+        run: |
+          pytest tests/core/model_runtime/test_provider_registry_endpoints.py -q
+          pytest tests/core/runtime/test_chat_transport_terminal_parity.py -q
+          pytest tests/core/model_runtime/test_provider_execution.py tests/core/model_runtime/test_provider_execution_stream.py tests/core/model_runtime/test_structured_tool_provider_execution.py tests/core/model_runtime/test_personal_model_transport_grant.py -q
+          pytest tests/core/expression/test_gateway_selected_provider_precedence.py -q
+          pytest tests/core/model_runtime/test_ollama_native_inventory.py -q
+          pytest tests/core/model_runtime/test_ollama_inference_endpoint.py -q
+          pytest tests/core/model_runtime/test_ollama_execution_mapping.py -q
+          pytest tests/api_routes/test_model_settings_ollama_discovery.py tests/api_routes/test_provider_candidate_destination.py -q
+          pytest tests/services/test_tenant_workspace_model_settings_pg.py -q
+          pytest tests/api_routes/test_model_personal_chat_consent.py -q
+          pytest tests/api_routes/test_ollama_settings_live_proof.py -q
+          pytest tests/api_routes/test_runtime_provider_catalog_ollama.py -q
+          pytest tests/core/model_runtime/test_ollama_model_inventory_contract.py -q
+          pytest tests/core/runtime/test_chat_runtime_settings_selection.py -q
+          pytest tests/core/runtime/test_personal_model_credential_authority.py tests/security/test_secret_bootstrap_migration.py -q
+          pytest tests/core/runtime/test_chat_runtime_graph_provenance.py -q
+          pytest tests/core/reasoning/test_chat_runtime_reasoning_activation.py -q
+          pytest tests/core/runtime/test_reasoning_model_attribution_truth.py -q
+
+      - name: Personalization authority proofs
+        run: |
+          pytest tests/core/personalization/test_personalization.py -q
+          pytest tests/unit/core/personalization/test_preference_resolution_scope_contract.py -q
+          pytest tests/services/test_persona_style_analysis_contract.py -q
+          pytest tests/services/test_persona_save_fail_closed.py -q
+
+      - name: Memory recall, STM closure, and tenant security proofs
+        run: |
+          pytest tests/core/memory/test_neuro_recall_scope.py -q
+          pytest tests/core/memory/test_general_user_fact_classifier.py -q
+          pytest tests/core/memory/test_signal_pipeline_async.py -q
+          pytest tests/core/memory/graph/test_postgres_graph_timestamp_contract.py -q
+          pytest tests/core/memory/graph/test_postgres_graph_consent_contract.py -q
+          pytest tests/architecture/test_legacy_neo4j_graph_boundary.py -q
+          pytest tests/architecture/test_retired_kuzu_graph_authority.py -q
+          pytest tests/architecture/test_graph_consumer_authority_contract.py -q
+          pytest tests/core/memory/retrieval/test_graph_provenance_expansion.py -q
+          pytest tests/core/memory/retrieval/test_graph_selection_adversarial_boundary.py -q
+          pytest tests/core/runtime/test_graph_evidence_freshness_boundary.py -q
+          pytest tests/core/runtime/test_graph_prompt_metadata_authority.py -q
+          pytest tests/core/runtime/test_graph_live_reauthorization.py -q
+          pytest tests/core/runtime/test_workflow_runtime_agent_stream.py -k real_workflow_stream_close_finalizes_orchestrator_and_graph -q
+          pytest tests/core/runtime/test_chat_runtime_stream_contract.py -k "revoked_memory_between_stream_deltas or revocation_after_final_stream_delta or revocation_committed_while_next_stream_chunk_waits_blocks_publication or post_provider_and_finality_source_fences or reasoning_wrapper_close_cancels_real_nested_provider_worker or revocation_during_nonstream_memory_persistence_returns_denial or graph_wrapper_close_propagates_to_workflow_stream or cancel_during_stream_final_source_check_records_terminal or cancel_during_nonstream_source_finality_records_terminal or revocation_after_provider_completion_uses_memory_denial_receipt or revocation_during_streamed_memory_persistence_emits_denial_not_save_error" -q
+          pytest tests/core/memory/test_memory_formation_service.py -q
+          pytest tests/platform/memory/test_semantic_user_state_projection.py -q
+          pytest tests/memory/test_stm_closure_1b.py -q
+          pytest tests/core/memory/test_stm_episode_source_revocation.py -q
+          pytest tests/auth/test_tenant_scope_fail_closed.py -q
+          pytest tests/architecture/test_identity_vault_tenant_contract.py -q
+          pytest tests/services/identity_vault/test_identity_vault.py -q -k 'owned_credential or owned_model_credential or personal_model_credential_resolution or personal_model_key_release or mutating_credential_locks or credential_metadata_read or personal_model_credential_candidate or owned_model_chat_consent or owned_model_candidate_checks or generic_owned_credential_update'
+
+      - name: KCR-04C belief temporal validity and reasoning contracts
+        run: |
+          pytest tests/core/reasoning/belief/test_belief.py -q
+
+      - name: KCOG memory recall and associative research proofs
+        run: |
+          pytest tests/benchmarks/memory/test_recall_query_contract.py -q
+          pytest tests/benchmarks/memory/test_recall_quality.py -q
+          pytest tests/benchmarks/memory/test_associative_rank_research.py -q
+          pytest tests/benchmarks/memory/test_temporal_research_contract.py -q
+          pytest tests/core/memory/test_spreading_activation.py -q
+
+      - name: Reject retired provider authorities
+        shell: bash
+        run: |
+          set -euo pipefail
+          test ! -e src/ai_karen_engine/core/expression/engines/builtin_provider_engine.py
+          test ! -e src/ai_karen_engine/core/model_runtime/providers/vllm_runtime.py
+          refs=$(grep -R --line-number --include='*.py' \
+            -E "preferred_provider=['\"]builtin_vllm['\"]|provider_id=['\"]builtin_vllm['\"]|from .*vllm_runtime import VLLMRuntime|import .*vllm_runtime" \
+            tests src/ai_karen_engine/core/expression || true)
+          test -z "$refs" || { echo "$refs"; exit 1; }
+
+  frontend-quality:
+    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ci:merge-gate'))
+    name: frontend-quality
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: src/ui_launchers/Karen-AI-Theme
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: src/ui_launchers/Karen-AI-Theme/package-lock.json
+
+      - name: Install frontend dependencies reproducibly
+        run: npm ci --no-audit --no-fund
+
+      - name: Reject production mocks
+        run: npm run ci:forbid-mocks
+
+      - name: Typecheck frontend
+        run: npm run typecheck
+
+      - name: Validate production web ingress
+        run: node --check server.mjs
+
+      - name: Run frontend unit tests
+        run: npx vitest run --passWithNoTests
+
+      - name: Prove local latency suite selects exactly sixty headless first-prompt cases
+        shell: bash
+        env:
+          KAREN_LOCAL_LATENCY_BENCHMARK: "1"
+          KAREN_LOCAL_CHAT_ACCEPTANCE: "1"
+          KAREN_CHAT_BOOT_ACCEPTANCE: "0"
+          KAREN_BASE_URL: http://127.0.0.1:8010
+          # Listing collects zero browser or model responses; never use real
+          # operator credentials or produce authenticated artifacts in CI.
+          KAREN_UX_EMAIL: kcon776-list@example.invalid
+          KAREN_UX_PASSWORD: not-a-real-credential
+        run: |
+          set -euo pipefail
+          list_file="$(mktemp)"
+          trap 'rm -f "$list_file"' EXIT
+          npx playwright test e2e/copilotkit-consumer-boot.spec.ts \
+            --config=e2e/playwright.config.ts --project=chromium \
+            --grep="one first" --repeat-each=10 --workers=1 --list >"$list_file"
+          node - "$list_file" <<'NODE'
+          const fs = require("node:fs");
+          const output = fs.readFileSync(process.argv[2], "utf8");
+          const scenarios = [
+            "time", "weather", "search", "news",
+            "current movies", "current movie source table",
+          ];
+          const total = output.match(/Total:\s*(\d+)\s+tests?\s+in\s+(\d+)\s+files?/);
+          if (!total || Number(total[1]) !== 60 || Number(total[2]) !== 1) {
+            throw new Error("KCON-776 must select 60 first-prompt cases from one canonical spec");
+          }
+          for (const scenario of scenarios) {
+            const title = `one first ${scenario} prompt renders backend-attested UI immediately and after reload`;
+            const count = output.split(title).length - 1;
+            if (count !== 10) {
+              throw new Error(`KCON-776 ${scenario}: expected ten independent repeat-each cases, got ${count}`);
+            }
+          }
+          NODE
+
+      - name: Discover exact standalone save scenario without authenticating
+        shell: bash
+        env:
+          KAREN_STANDALONE_TASK_ACCEPTANCE: "1"
+          KAREN_STANDALONE_TASK_MUTATION_APPROVED: "true"
+          KAREN_SANITIZED_ACCOUNT: "true"
+          KAREN_LOCAL_CHAT_ACCEPTANCE: "1"
+          KAREN_CHAT_BOOT_ACCEPTANCE: "0"
+          KAREN_BASE_URL: http://127.0.0.1:8010
+          KAREN_UX_EMAIL: kcon490-list@example.invalid
+          KAREN_UX_PASSWORD: not-a-real-credential
+          KAREN_STANDALONE_TASK_USER_ID: 11111111-1111-4111-8111-111111111111
+          KAREN_STANDALONE_TASK_TENANT_ID: 22222222-2222-4222-8222-222222222222
+        run: |
+          set -euo pipefail
+          umask 077
+          export KAREN_CHAT_BOOT_REVISION="$(git rev-parse HEAD)"
+          private_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$private_dir"' EXIT
+          # Discovery only. No browser installation, login or mutation.
+          PLAYWRIGHT_JSON_OUTPUT_FILE="$private_dir/report.json" \
+            npx playwright test e2e/copilotkit-consumer-boot.spec.ts \
+              --config=e2e/playwright.config.ts --project=chromium \
+              --grep='KCON-490C3 local standalone task save survives reload without execution$' \
+              --workers=1 --retries=0 --forbid-only --reporter=json --list \
+              >"$private_dir/discovery.log" 2>&1
+          python ../../../scripts/ci/verify_local_browser_report.py \
+            --standalone-task --list-only "$private_dir/report.json"
+
+      - name: Build production frontend
+        env:
+          NODE_ENV: production
+          NEXT_TELEMETRY_DISABLED: "1"
+          KAREN_BACKEND_URL: http://127.0.0.1:8000
+        run: npm run build
+
+  deployment-contract:
+    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ci:merge-gate'))
+    name: deployment-contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate production compose contract
+        env:
+          KARI_CORS_ORIGINS: https://consumer-ci.example.invalid
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp .env.production.example .env.production
+          docker compose \
+            --env-file .env.production \
+            -f docker-compose.yml \
+            -f deploy/compose/docker-compose.prod.yml \
+            config > /tmp/ai-karen-production-compose.yml
+          docker compose \
+            --env-file .env.production \
+            -f docker-compose.yml \
+            -f deploy/compose/docker-compose.prod.yml \
+            config --format json > /tmp/ai-karen-production-compose.json
+          test -s /tmp/ai-karen-production-compose.yml
+          test -s /tmp/ai-karen-production-compose.json
+          grep -q 'AUTH_DEV_MODE: "false"' /tmp/ai-karen-production-compose.yml
+          grep -q 'KARI_AUTH_BYPASS: "false"' /tmp/ai-karen-production-compose.yml
+          grep -q 'AUTH_ALLOW_DEV_LOGIN: "false"' /tmp/ai-karen-production-compose.yml
+          grep -q 'AUTH_ENABLE_SESSION_VALIDATION: "true"' /tmp/ai-karen-production-compose.yml
+          grep -q 'KAREN_BUILTIN_VLLM_ENABLED: "false"' /tmp/ai-karen-production-compose.yml
+          grep -q 'NODE_ENV: production' /tmp/ai-karen-production-compose.yml
+          ! grep -q 'npm run dev' /tmp/ai-karen-production-compose.yml
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          config = json.loads(Path('/tmp/ai-karen-production-compose.json').read_text())
+          api = config['services']['api']
+          web = config['services']['web']
+          assert api.get('ports', []) == [], api.get('ports')
+          assert api['environment']['HTTP_TRUSTED_PROXY_HOSTS'] == 'web'
+          assert 'RATE_LIMIT_TRUSTED_PROXY_HOSTS' not in api['environment']
+          assert web['environment']['WEB_PUBLIC_SCHEME'] == 'CHANGE_ME_HTTP_OR_HTTPS'
+          assert web.get('ports'), 'production web ingress must remain published'
+          PY
+
+      - name: Verify development web Compose bootstrap contract
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Compose's development web uses the root .env and the local
+          # environment file; provide disposable CI copies, never secrets.
+          cp .env.production.example .env
+          touch .env.local
+          docker compose --env-file .env.production \
+            -f docker-compose.yml config --format json \
+            > /tmp/ai-karen-development-compose.json
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          config = json.loads(Path('/tmp/ai-karen-development-compose.json').read_text())
+          web = config['services']['web']
+          command = web['command']
+          assert isinstance(command, list) or isinstance(command, str)
+          script = ' '.join(command) if isinstance(command, list) else command
+          assert 'sha256sum /app/package-lock.json' in script
+          assert '/app/node_modules/.install_dependency_fingerprint' in script
+          assert 'process.versions.node.split(/[.]/)[0]' in script
+          assert 'process.versions.modules' in script
+          assert 'install_fingerprint=' in script
+          assert '.install_lock_sha256' not in script
+          assert "require('@copilotkit/react-core/package.json')" in script
+          assert 'npm ci --cache /root/.npm --prefer-offline --no-audit' in script
+          assert "npm run dev -- --hostname 0.0.0.0 --port 8010" in script
+          assert '.install_complete' not in script
+          assert script.index('npm ci --cache') < script.index('npm run dev')
+          assert web['working_dir'] == '/app'
+          assert any(
+              volume.get('target') == '/app/node_modules'
+              for volume in web.get('volumes', [])
+          )
+          PY
+
+  main-quality-gate:
+    # This decision MUST run even when the expensive prerequisites are skipped.
+    # GitHub treats skipped jobs as successful required checks.
+    if: ${{ always() }}
+    name: main-quality-gate
+    runs-on: ubuntu-latest
+    needs:
+      - classifier-burn
+      - backend-quality
+      - frontend-quality
+      - deployment-contract
+    env:
+      ACCEPTANCE_REQUESTED: ${{ github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ci:merge-gate')) }}
+      CLASSIFIER_RESULT: ${{ needs.classifier-burn.result }}
+      BACKEND_RESULT: ${{ needs.backend-quality.result }}
+      FRONTEND_RESULT: ${{ needs.frontend-quality.result }}
+      DEPLOYMENT_RESULT: ${{ needs.deployment-contract.result }}
+    steps:
+      - name: Publish fail-closed merge decision
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$ACCEPTANCE_REQUESTED" != "true" ]]; then
+            echo "::error::Merge acceptance not requested; apply ci:merge-gate to a ready PR"
+            exit 1
+          fi
+          for result in "$CLASSIFIER_RESULT" "$BACKEND_RESULT" "$FRONTEND_RESULT" "$DEPLOYMENT_RESULT"; do
+            if [[ "$result" != "success" ]]; then
+              echo "::error::Main Quality prerequisite is not successful: $result"
+              exit 1
+            fi
+          done
+          echo "MAIN QUALITY GATE PASSED"
+          echo "sha=$GITHUB_SHA"

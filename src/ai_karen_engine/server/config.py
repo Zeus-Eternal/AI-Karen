@@ -78,15 +78,14 @@ def _default_extension_require_https() -> bool:
 # - In development/test: provide sensible defaults if missing
 # - In production: do NOT inject insecure defaults; require explicit configuration
 required_env_vars = {
-    "KARI_DUCKDB_PASSWORD": "dev-duckdb-pass",
     "KARI_JOB_ENC_KEY": "MaL42789OGRr0--UUf_RV_kanWzb2tSCd6hU6R-sOZo=",
     "KARI_JOB_SIGNING_KEY": "dev-job-key-456",
     "KARI_MODEL_SIGNING_KEY": "dev-signing-key-1234567890abcdef",
     "SECRET_KEY": "super-secret-key-change-me",
     "AUTH_SECRET_KEY": "your-super-secret-jwt-key-change-in-production",
-    "DATABASE_URL": "postgresql://karen_user:karen_secure_pass_change_me@localhost:5432/ai_karen",
-    "POSTGRES_URL": "postgresql+asyncpg://karen_user:karen_secure_pass_change_me@localhost:5432/ai_karen",
-    "AUTH_DATABASE_URL": "postgresql+asyncpg://karen_user:karen_secure_pass_change_me@localhost:5432/ai_karen",
+    "DATABASE_URL": "postgresql://postgres:postgres@localhost:54322/postgres",
+    "POSTGRES_URL": "postgresql+asyncpg://postgres:postgres@localhost:54322/postgres",
+    "AUTH_DATABASE_URL": "postgresql+asyncpg://postgres:postgres@localhost:54322/postgres",
     # Provide a dev-friendly default with password to avoid AUTH warnings.
     # Override in your environment for real deployments.
     "REDIS_URL": "redis://:dev-redis-pass@localhost:6379/0",
@@ -118,13 +117,15 @@ if os.path.isdir(_src_path) and _src_path not in sys.path:
 class Settings(BaseSettings):
     app_name: str = "Kari AI Server"
     environment: str = Field(default_factory=_default_environment, validation_alias="ENVIRONMENT")
+    enable_personal_planner_read_api: bool = Field(default=False, validation_alias="KAREN_ENABLE_PERSONAL_PLANNER_READ_API")
+    enable_personal_planner_write_api: bool = Field(default=False, validation_alias="KAREN_ENABLE_PERSONAL_PLANNER_WRITE_API")
     secret_key: str = Field(..., validation_alias="SECRET_KEY")
     algorithm: str = "HS256"
     access_token_expire_minutes: int = 30
     # Long-lived token settings for API stability
     long_lived_token_expire_hours: int = 24  # 24 hours for long-lived tokens
     enable_long_lived_tokens: bool = True
-    database_url: str = "postgresql://user:password@localhost:5432/kari_prod"
+    database_url: str = "postgresql://postgres:postgres@localhost:54322/postgres"
     kari_cors_origins: str = Field(
         default="http://localhost:8010,http://127.0.0.1:8010,http://localhost:8020,http://127.0.0.1:8020,http://localhost:3000,http://127.0.0.1:3000,http://localhost:8000,http://127.0.0.1:8000",
         alias="cors_origins",
@@ -134,7 +135,7 @@ class Settings(BaseSettings):
     rate_limit: str = "300/minute"
     debug: bool = Field(default_factory=_default_debug, validation_alias="KARI_DEBUG_MODE")
     plugin_dir: str = "/app/plugins"
-    llm_refresh_interval: int = 3600
+    llm_refresh_interval: int = Field(default=0, validation_alias="KARI_LLM_REFRESH_INTERVAL")
 
     # Performance Optimization Settings
     enable_performance_optimization: bool = Field(
@@ -469,6 +470,18 @@ class Settings(BaseSettings):
             )
 
         return base_config
+
+    # --- DATA-CONVERGE-2 bridge to canonical persistence config ---
+    @property
+    def database_settings(self):
+        """Access canonical ``PostgresSettings`` derived from environment."""
+        from ai_karen_engine.config.database import get_database_settings
+        return get_database_settings()
+
+    @property
+    def effective_database_url(self):
+        """Resolve database URL from canonical PostgresSettings."""
+        return self.database_settings.postgres.build_database_url()
 
     if isinstance(SettingsConfigDict, type):
         model_config = SettingsConfigDict(

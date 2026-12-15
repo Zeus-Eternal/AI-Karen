@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from enum import Enum
 from functools import lru_cache
 import os
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Optional, Set, Union
 
@@ -48,6 +49,12 @@ class Permission(str, Enum):
     TRAINING_WRITE = "training:write"
     TRAINING_DELETE = "training:delete"
     TRAINING_EXECUTE = "training:execute"
+    # Independent review of frozen verification-policy decisions. Unlike
+    # TRAINING_EXECUTE, this never grants model or live-policy activation.
+    VERIFICATION_REVIEW = "intelligence.ml.verification_review"
+    # Scoped human acknowledgment of a canonical held-out oracle cohort.
+    # Does not grant training, model promotion or capability execution.
+    BENCHMARK_ORACLE_REVIEW = "intelligence.ml.benchmark_oracle_review"
 
     TRAINING_DATA_READ = "training_data:read"
     TRAINING_DATA_WRITE = "training_data:write"
@@ -80,6 +87,38 @@ class Permission(str, Enum):
     DATA_WRITE = "data:write"
     DATA_DELETE = "data:delete"
     DATA_EXPORT = "data:export"
+    # Create a new owner-scoped inert artifact; never general data mutation.
+    ARTIFACT_CREATE_OWN = "artifact:create_own"
+    RESPONSE_FEEDBACK_WRITE_OWN = "response_feedback:write_own"
+
+    # Owner-only organization metadata, not file content or global data access.
+    FILE_EXPLORER_ORGANIZE = "file_explorer:organize_own"
+    FILE_EXPLORER_DELETE_EMPTY = "file_explorer:delete_empty_own"
+
+    # Card Studio inert, owner-scoped declarative templates.
+    CARD_STUDIO_READ = "card_studio:read"
+    CARD_STUDIO_WRITE = "card_studio:write"
+
+    # Personal communications attention, never execution or approval.
+    COMMUNICATIONS_READ = "communications:read"
+    COMMUNICATIONS_WRITE = "communications:write"
+
+    # Personal planner commitments (distinct from agent automations)
+    PLANNER_READ = "planner:read"
+    PLANNER_WRITE = "planner:write"
+
+    # Personal countdowns, distinct from training automation scheduling
+    TIMER_READ = "timer:read"
+    TIMER_WRITE = "timer:write"
+
+    # Owner-scoped personal memory read/write (distinct from admin.memory:*)
+    MEMORY_READ = "memory:read"
+    MEMORY_WRITE = "memory:write"
+
+    # Owner-scoped task definition creation (no scheduling or execution).
+    TASK_DEFINITION_CREATE_OWN = "task_definition:create_own"
+    # Admit execution of an owned saved definition, not agent/tool permission.
+    TASK_DEFINITION_EXECUTE_OWN = "task_definition:execute_own"
 
     # Scheduler
     SCHEDULER_READ = "scheduler:read"
@@ -90,6 +129,24 @@ class Permission(str, Enum):
     ADMIN_READ = "admin:read"
     ADMIN_WRITE = "admin:write"
     ADMIN_SYSTEM = "admin:system"
+
+    # Admin domain permissions
+    ADMIN_USERS_READ = "admin.users:read"
+    ADMIN_USERS_MANAGE = "admin.users:manage"
+    ADMIN_TENANTS_READ = "admin.tenants:read"
+    ADMIN_TENANTS_MANAGE = "admin.tenants:manage"
+    ADMIN_PROVIDERS_READ = "admin.providers:read"
+    ADMIN_PROVIDERS_MANAGE = "admin.providers:manage"
+    ADMIN_PLUGINS_READ = "admin.plugins:read"
+    ADMIN_PLUGINS_MANAGE = "admin.plugins:manage"
+    ADMIN_AUDIT_READ = "admin.audit:read"
+    ADMIN_RUNTIME_READ = "admin.runtime:read"
+    ADMIN_RUNTIME_MANAGE = "admin.runtime:manage"
+    ADMIN_HEALTH_READ = "admin.health:read"
+    ADMIN_MEMORY_READ = "admin.memory:read"
+    ADMIN_MEMORY_MANAGE = "admin.memory:manage"
+    ADMIN_FEATURES_READ = "admin.features:read"
+    ADMIN_FEATURES_MANAGE = "admin.features:manage"
 
     # Monitoring / security
     AUDIT_READ = "audit:read"
@@ -104,6 +161,29 @@ class Permission(str, Enum):
     ROUTING_HEALTH = "routing:health"
     ROUTING_AUDIT = "routing:audit"
     ROUTING_DRY_RUN = "routing:dry_run"
+
+    # Channel transport effects. Central RBAC owns entitlement resolution;
+    # transport plugins, prompts and API request bodies cannot grant these.
+    CHANNEL_CONSENT = "channel.consent"
+    CHANNEL_LINK = "channel.link"
+    CHANNEL_PROVISION = "channel.provision"
+    CHANNEL_ACTIVATE = "channel.activate"
+    CHANNEL_DEACTIVATE = "channel.deactivate"
+    CHANNEL_RECOVER = "channel.recover"
+    CHANNEL_SEND = "channel.send"
+    CHANNEL_INSPECT = "channel.inspect"
+    CHANNEL_WEBHOOK_REGISTER = "channel.webhook.register"
+    CHANNEL_STATUS_PRUNE = "channel.status_prune"
+
+
+# One action-to-entitlement mapping shared by ingress, RuntimePolicy and host.
+FILE_EXPLORER_MUTATION_PERMISSIONS: Dict[str, Permission] = {
+    "file_explorer.folder.create": Permission.FILE_EXPLORER_ORGANIZE,
+    "file_explorer.folder.rename": Permission.FILE_EXPLORER_ORGANIZE,
+    "file_explorer.folder.move": Permission.FILE_EXPLORER_ORGANIZE,
+    "file_explorer.artifact.move": Permission.FILE_EXPLORER_ORGANIZE,
+    "file_explorer.folder.delete": Permission.FILE_EXPLORER_DELETE_EMPTY,
+}
 
 
 class Role(str, Enum):
@@ -184,8 +264,26 @@ def _default_role_entries() -> Dict[str, Dict[str, Any]]:
             "description": "Standard user access",
             "inherits_from": Role.READONLY.value,
             "permissions": [
+                Permission.CHANNEL_CONSENT.value,
+                Permission.CHANNEL_LINK.value,
                 Permission.BROWSER.value,
                 Permission.DATA_READ.value,
+                Permission.ARTIFACT_CREATE_OWN.value,
+                Permission.RESPONSE_FEEDBACK_WRITE_OWN.value,
+                Permission.COMMUNICATIONS_READ.value,
+                Permission.COMMUNICATIONS_WRITE.value,
+                Permission.FILE_EXPLORER_ORGANIZE.value,
+                Permission.FILE_EXPLORER_DELETE_EMPTY.value,
+                Permission.PLANNER_READ.value,
+                Permission.PLANNER_WRITE.value,
+                Permission.TASK_DEFINITION_CREATE_OWN.value,
+                Permission.TASK_DEFINITION_EXECUTE_OWN.value,
+                Permission.CARD_STUDIO_READ.value,
+                Permission.CARD_STUDIO_WRITE.value,
+                Permission.TIMER_READ.value,
+                Permission.TIMER_WRITE.value,
+                Permission.MEMORY_READ.value,
+                Permission.MEMORY_WRITE.value,
             ],
         },
         Role.READONLY.value: {
@@ -307,16 +405,26 @@ def _load_permissions_config() -> Dict[str, Any]:
     env_override = os.getenv("KARI_PERMISSIONS_CONFIG") or os.getenv(
         "PERMISSIONS_CONFIG_PATH"
     )
-    if env_override and Path(env_override).exists():
+    if env_override:
+        override_path = Path(env_override)
+        if not override_path.is_file():
+            logger.error("Configured RBAC permissions file is unavailable: %s", override_path)
+            raise FileNotFoundError("Configured RBAC permissions file is unavailable")
         try:
-            with open(env_override, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception as e:
-            logger.warning(f"Failed to load permissions from {env_override}: {e}")
+            with override_path.open("r", encoding="utf-8") as handle:
+                config = json.load(handle)
+            if not isinstance(config, dict):
+                raise ValueError("RBAC permissions configuration must be a JSON object")
+        except (OSError, ValueError) as exc:
+            logger.error("Configured RBAC permissions file is invalid: %s", override_path)
+            raise ValueError("Configured RBAC permissions file is invalid") from exc
+        logger.info("RBAC permissions source: configured override %s", override_path)
+        return config
 
     # Use canonical loader
     config = load_permissions_config()
     if config:
+        logger.info("RBAC permissions source: canonical config_assets/permissions.json")
         return config
 
     logger.warning("Missing permissions configuration; using built-in RBAC defaults.")
@@ -333,7 +441,7 @@ _PERMISSION_ALIASES: Dict[str, Permission] = {
 }
 
 
-def _resolve_permission_names(raw_permissions: Iterable[str]) -> Set[Permission]:
+def _resolve_permission_names(raw_permissions: Iterable[str], *, source: str = "unspecified") -> Set[Permission]:
     resolved: Set[Permission] = set()
     for value in raw_permissions:
         try:
@@ -343,7 +451,12 @@ def _resolve_permission_names(raw_permissions: Iterable[str]) -> Set[Permission]
             if alias is not None:
                 resolved.add(alias)
                 continue
-            logger.warning("Unknown permission '%s' in permissions.json", value)
+            logger.warning(
+                "Unrecognized RBAC permission '%s' (role names are not permissions); "
+                "check the effective permissions source and granted role entries (origin=%s)",
+                value,
+                source,
+            )
     return resolved
 
 
@@ -373,13 +486,13 @@ def _build_role_permissions() -> Dict[Role, RolePermissions]:
         if isinstance(raw_permissions, list) and raw_permissions in (["*"], ["all"]):
             permissions = _all_permissions()
         else:
-            permissions = _resolve_permission_names(raw_permissions)
+            permissions = _resolve_permission_names(raw_permissions, source=f"role_config:{role.value}")
             if raw_permissions and not permissions and default_entry.get("permissions"):
                 logger.warning(
                     "No recognized permissions configured for role '%s'; using built-in defaults",
                     role.value,
                 )
-                permissions = _resolve_permission_names(default_entry["permissions"])
+                permissions = _resolve_permission_names(default_entry["permissions"], source=f"built_in_default:{role.value}")
 
         role_permissions[role] = RolePermissions(
             role=role,
@@ -423,6 +536,8 @@ class RBACManager:
                 )
                 continue
             self._collect_permissions(role, permissions)
+        # Claims originate from the verified authenticated identity.
+        permissions.update(_resolve_permission_names(user.get("permissions") or [], source="authenticated_permission_claims"))
         return permissions
 
     def has_permission(
@@ -640,6 +755,60 @@ def check_admin_access(
     return get_rbac_manager().has_any_permission(user, required)
 
 
+def require_provider_tenant_uuid(current_user: Any) -> str:
+    """Reject missing or malformed scope before any tenant or global settings access."""
+    raw = (
+        current_user.get("tenant_id")
+        if isinstance(current_user, dict)
+        else getattr(current_user, "tenant_id", None)
+    )
+    resolved = str(raw or "").strip()
+    try:
+        parsed = uuid.UUID(resolved)
+        if parsed.int == 0:
+            raise ValueError("Nil tenant UUID")
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Explicit valid tenant UUID is required for model settings",
+        ) from None
+    return str(parsed)
+
+
+async def is_shared_provider_deployment() -> bool:
+    """Return True unless a non-production deployment has exactly one active tenant.
+
+    Fails closed (returns True) if PostgreSQL tenant count cannot be verified so
+    a tenant-local admin can never escalate to shared host-infrastructure mutation.
+    """
+    from ai_karen_engine.core.security.auth_config import AuthConfig
+
+    # Only explicitly recognized development modes may qualify for the
+    # single-tenant exception. Unknown or production modes fail closed.
+    if not AuthConfig.is_development():
+        return True
+    try:
+        from ai_karen_engine.database.tenant_manager import count_active_tenants
+
+        return (await count_active_tenants()) != 1
+    except Exception:
+        logger.warning("multi_tenant_deployment_check_failed_closed")
+        return True
+
+
+async def require_shared_provider_mutation(current_user: Any) -> str:
+    """Apply the existing deployment-wide provider authority before mutation."""
+    tenant_id = require_provider_tenant_uuid(current_user)
+    roles = (current_user.get("roles", []) if isinstance(current_user, dict) else getattr(current_user, "roles", [])) or []
+    if "super_admin" not in roles:
+        if "admin" not in roles or await is_shared_provider_deployment():
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Platform administrator privileges required for shared provider changes",
+            )
+    return tenant_id
+
+
 def require_permission(permission: Union[Permission, str]) -> Callable:
     target = _ensure_permission(permission)
 
@@ -647,9 +816,46 @@ def require_permission(permission: Union[Permission, str]) -> Callable:
         current_user: UserData = Depends(resolve_current_user),
     ) -> UserData:
         if not get_rbac_manager().has_permission(current_user, target):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN, detail="Permission denied"
+            roles = current_user.get("roles") or []
+            claims = current_user.get("permissions") or []
+            logger.warning(
+                "auth.rbac.permission_denied",
+                extra={
+                    "required_permission": target.value if isinstance(target, Permission) else str(target),
+                    "user_id": current_user.get("user_id"),
+                    "tenant_id": current_user.get("tenant_id"),
+                    "role_count": len(roles),
+                    "permission_claim_count": len(claims),
+                },
             )
+            detail = "Permission denied"
+            if target == Permission.TRAINING_READ:
+                detail = (
+                    "Training requires training:read. "
+                    + ("The authenticated session has no roles or permission claims."
+                       if not roles and not claims
+                       else "The authenticated session's grants do not include training:read.")
+                )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN, detail=detail
+            )
+        return current_user
+
+    return dependency
+
+
+def require_platform_tenant_permission(permission: Permission):
+    """Platform tenant operations must not be enabled for tenant-local admins."""
+    async def dependency(
+        current_user: UserData = Depends(require_permission(permission)),
+    ):
+        rbac = get_rbac_manager()
+        if not current_user.get("user_id") or not rbac.has_super_admin_role(current_user):
+            rbac.audit_access_attempt(
+                current_user, permission, "admin.tenants", False,
+                additional_context={"reason": "platform_tenant_role_required"},
+            )
+            raise HTTPException(status_code=403, detail="Platform tenant administration required")
         return current_user
 
     return dependency

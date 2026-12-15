@@ -5,10 +5,6 @@ import importlib
 
 
 def __getattr__(name):
-    if name == "SLMPool":
-        from ai_karen_engine.clients.slm_pool import SLMPool as _SLMPool
-
-        return _SLMPool
     if name == "LLMOrchestrator":
         from ai_karen_engine.llm_orchestrator import LLMOrchestrator as _LO
 
@@ -25,22 +21,6 @@ def __getattr__(name):
         from ai_karen_engine.learning.echo_core import EchoCore as _EC
 
         return _EC
-    if name == "LNMClient":
-        from ai_karen_engine.clients.transformers.lnm_client import LNMClient as _LC
-
-        return _LC
-    if name == "BasicClassifier":
-        from ai_karen_engine.clients.nlp.basic_classifier import BasicClassifier as _BC
-
-        return _BC
-    if name == "SpaCyClient":
-        from ai_karen_engine.clients.nlp.spacy_client import SpaCyClient as _SC
-
-        return _SC
-    if name == "AutomationManager":
-        from ai_karen_engine.automation_manager import AutomationManager as _AM
-
-        return _AM
     if name == "PluginRouter":
         from ai_karen_engine.plugins.router import PluginRouter as _PR
 
@@ -53,10 +33,6 @@ def __getattr__(name):
         from ai_karen_engine.plugins.router import AccessDenied as _AD
 
         return _AD
-    if name == "DocumentStore":
-        from ai_karen_engine.doc_store import DocumentStore as _DS
-
-        return _DS
     try:
         return importlib.import_module(f"{__name__}.{name}")
     except ImportError:
@@ -64,17 +40,11 @@ def __getattr__(name):
 
 
 __all__ = [
-    "SLMPool",
     "LLMOrchestrator",
     "NightlyFineTuner",
-    "AutomationManager",
     "PluginRouter",
     "PluginManager",
     "AccessDenied",
     "ModelManager",
     "EchoCore",
-    "LNMClient",
-    "BasicClassifier",
-    "SpaCyClient",
-    "DocumentStore",
 ]

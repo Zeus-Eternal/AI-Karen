@@ -655,35 +655,25 @@ lazy_registry = LazyServiceRegistry()
 
 # Convenience functions for common services
 def create_nlp_service_factory():
-    """Factory for NLP service manager."""
+    """Factory for canonical spaCy service."""
 
     def factory():
-        from ai_karen_engine.services.nlp_service_manager import NLPServiceManager
+        from ai_karen_engine.core.memory.signals.spacy_service import SpacyService
 
-        return NLPServiceManager()
+        return SpacyService()
 
     return factory
 
 
 def create_chat_orchestrator_factory():
-    """Factory for Chat orchestrator service (LangGraph-based)."""
+    """Factory for Chat orchestrator service."""
 
     def factory():
-        logger.info("🔍 DEBUG: Creating Chat orchestrator factory instance...")
-        try:
-            from ai_karen_engine.core.langgraph_orchestrator import (
-                get_default_orchestrator,
-            )
+        from ai_karen_engine.core.langgraph_orchestrator import (
+            get_default_orchestrator,
+        )
 
-            service = get_default_orchestrator()
-            logger.info("✅ Chat orchestrator factory created successfully")
-            return service
-        except Exception as e:
-            logger.error(
-                f"❌ Failed to create Chat orchestrator factory: {e}", exc_info=True
-            )
-            # Re-use AI orchestrator factory logic if it fails or return mock
-            return create_langgraph_orchestrator_factory()()
+        return get_default_orchestrator()
 
     return factory
 
@@ -692,53 +682,16 @@ def create_langgraph_orchestrator_factory():
     """Factory for LangGraph orchestrator service."""
 
     def factory():
-        logger.info("🔍 DEBUG: Creating LangGraph orchestrator factory instance...")
-        try:
-            from ai_karen_engine.core.services.base import ServiceConfig
-            from ai_karen_engine.core.langgraph_orchestrator import (
-                LangGraphOrchestrator,
+        from ai_karen_engine.core.services.base import ServiceConfig
+        from ai_karen_engine.core.langgraph_orchestrator import (
+            LangGraphOrchestrator,
+        )
+
+        return LangGraphOrchestrator(
+            ServiceConfig(
+                name="langgraph_orchestrator", dependencies=[], config={},
             )
-
-            service = LangGraphOrchestrator(
-                ServiceConfig(
-                    name="langgraph_orchestrator", dependencies=[], config={},
-                )
-            )
-            logger.info("✅ LangGraph orchestrator factory created successfully")
-            return service
-        except Exception as e:
-            logger.error(
-                f"❌ Failed to create LangGraph orchestrator factory: {e}", exc_info=True
-            )
-
-            # Create a fallback service
-            class FallbackAIOrchestrator:
-                def __init__(self, config):
-                    self.config = config
-                    self.initialized = False
-                    logger.info("🔄 Created fallback LangGraph orchestrator")
-
-                async def initialize(self):
-                    self.initialized = True
-                    logger.info("🔄 Fallback LangGraph orchestrator initialized")
-
-                def load_config(self):
-                    return {"environment": "fallback", "debug": True}
-
-            return FallbackAIOrchestrator(
-                ServiceConfig(
-                    name="langgraph_orchestrator", dependencies=[], config={}
-                )
-            )
-
-    return factory
-
-
-def create_memory_service_factory():
-    def factory():
-        from ai_karen_engine.core.memory.memory_service import WebUIMemoryService
-
-        return WebUIMemoryService()
+        )
 
     return factory
 
@@ -749,8 +702,12 @@ def create_conversation_service_factory():
         from ai_karen_engine.database.conversation_manager import ConversationManager
         from ai_karen_engine.database.client import MultiTenantPostgresClient
 
-        # Get memory service from lazy registry
-        memory_service = await lazy_registry.get_service_instance("memory_service")
+        from ai_karen_engine.core.memory.runtime_gateway import resolve_memory_runtime
+
+        resolution = await resolve_memory_runtime()
+        if not resolution.available or resolution.service is None:
+            raise RuntimeError(f"memory_service unavailable: {resolution.reason}")
+        memory_service = resolution.service
 
         # Create database client and conversation manager
         db_client = MultiTenantPostgresClient()
@@ -831,15 +788,6 @@ async def setup_lazy_services():
         priority=4,
     )
 
-    # Register memory service (high priority)
-    logger.info("🔍 DEBUG: Registering memory service...")
-    lazy_registry.register(
-        name="memory_service",
-        factory=create_memory_service_factory(),
-        idle_timeout=orchestrator_timeout * 2,
-        priority=4,
-    )
-
     # Register conversation service (high priority, critical for history)
     logger.info("🔍 DEBUG: Registering conversation service...")
     lazy_registry.register(
@@ -917,9 +865,9 @@ class LazyServiceManager:
         """Get service using eager initialization (fallback)."""
         # Import and create services directly for non-lazy mode
         if name == "nlp_service":
-            from ai_karen_engine.services.nlp_service_manager import NLPServiceManager
+            from ai_karen_engine.core.memory.signals.spacy_service import SpacyService
 
-            return NLPServiceManager()
+            return SpacyService()
         elif name == "langgraph_orchestrator":
             from ai_karen_engine.core.services.base import ServiceConfig
             from ai_karen_engine.core.langgraph_orchestrator import (

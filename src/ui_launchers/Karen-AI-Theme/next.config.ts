@@ -1,25 +1,12 @@
 import path from 'path';
 import os from 'os';
+import fs from 'fs';
 import type {NextConfig} from 'next';
 
-const isDocker = process.env.KAREN_DOCKER === 'true' || 
-                 process.env.IS_DOCKER === 'true' || 
-                 process.env.HOSTNAME?.includes('api') || 
-                 process.env.HOSTNAME?.includes('web');
-
-let BACKEND_URL = process.env.KAREN_BACKEND_URL || process.env.BACKEND_URL || '';
-
-if (isDocker) {
-    BACKEND_URL = 'http://api:8000';
-} else if (!BACKEND_URL) {
-    BACKEND_URL = 'http://localhost:8000';
-}
-
-const backendBaseUrl = BACKEND_URL.replace(/\/$/, '');
-
-console.log('🚀 Next.js Configuration:');
-console.log(`- isDocker: ${isDocker}`);
-console.log(`- RESOLVED backendBaseUrl: ${backendBaseUrl}`);
+// Canonical backend routing belongs to the server-only backend proxy.
+// This config does not select a backend and must never log an endpoint URL.
+// In particular, a build-time localhost default does not imply that hosted
+// authentication, persistence, or the AG-UI transport can reach that origin.
 
 const devOriginCandidates = [
   'localhost',
@@ -64,8 +51,20 @@ const allowedDevOrigins = Array.from(
 
 const nextConfig: NextConfig = {
   /* config options here */
-  outputFileTracingRoot: path.resolve(__dirname, '../..'),
+  // Vercel builds this Next.js package from its own configured project root.
+  // Tracing from ../../ changes the packaged server's module layout and may
+  // exclude the local Next.js runtime. Preserve the existing wider tracing
+  // root for local/Docker workflows that need the parent src directory.
+  outputFileTracingRoot: process.env.VERCEL === '1'
+    ? __dirname
+    : path.resolve(__dirname, '../..'),
   allowedDevOrigins,
+  // CopilotKit 1.79.1's server channel-manager has a runtime dynamic
+  // dependency loader. Keep this single Node-side package out of Webpack's
+  // static context resolution; it is installed with the app and loaded
+  // by the authenticated App Router route through native Node resolution.
+  // Do not suppress unrelated Webpack warnings or externalize browser SDKs.
+  serverExternalPackages: ['@copilotkit/runtime'],
   transpilePackages: [
     'rehype-raw', 
     'remark-gfm', 
@@ -109,8 +108,24 @@ const nextConfig: NextConfig = {
     return [];
   },
 
-  webpack: (config) => {
-    const fs = require('fs');
+  webpack: (config, { webpack }) => {
+
+    // CopilotKit v2's JS entry imports its Tailwind v4 compiled CSS. Its
+    // @layer rules cannot be sent through Karen's Tailwind v3 PostCSS pipeline.
+    // Redirect ONLY the SDK v2 entry's own ./index.css import to a no-op
+    // stylesheet. The exact installed SDK CSS is served as a static local
+    // asset exclusively by the operator-gated candidate preview route.
+    // Any other stylesheet, SDK version/layout or app CSS remains unchanged.
+    config.plugins ??= [];
+    config.plugins.push(new webpack.NormalModuleReplacementPlugin(
+      /^\.\/index\.css$/,
+      (resource: { context: string; request: string }) => {
+        if (/[\\/]@copilotkit[\\/]react-core[\\/]dist[\\/]v2$/.test(resource.context)) {
+          resource.request = path.resolve(__dirname,
+            'src/components/chat/copilotkit/copilotkit-v2-style-import-shim.css');
+        }
+      },
+    ));
 
     // 1. Set up plugin repo alias for dynamic loading
     if (!config.resolve) config.resolve = {};
@@ -120,11 +135,11 @@ const nextConfig: NextConfig = {
     if (fs.existsSync(pluginsDir)) {
       // Plugin repo exists, alias @plugins to it (note: no slash after @)
       config.resolve.alias['@plugins'] = pluginsDir;
-      console.log('🧩 [PluginLoader] Aliasing @plugins to src/plugin_repo');
+      // The webpack hook runs per compiler and rebuild; no per-pass logging.
     } else {
       // Fallback to plugin_host for safe require.context
       config.resolve.alias['@plugins'] = path.resolve(__dirname, 'src/plugin_host');
-      console.log('🧩 [PluginLoader] src/plugin_repo missing, aliasing @plugins to plugin_host');
+      // Keep compatibility alias without repeating a rebuild-time warning.
     }
 
     // 2. Gracefully handle optional legacy plugins that may not be installed.
@@ -135,7 +150,7 @@ const nextConfig: NextConfig = {
       if (!config.resolve) config.resolve = {};
       if (!config.resolve.alias) config.resolve.alias = {};
       config.resolve.alias['@/plugins/data_connector/ui/DataConnectorPluginPage'] = false;
-      console.log('🧩 [PluginLoader] karen-data-connector not strictly found, marked as optional (normal for missing plugin).');
+      // Optional plugin absence is represented by the alias, not a warning.
     }
 
     return config;

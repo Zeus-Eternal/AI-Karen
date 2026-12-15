@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import math
 import os
 import time
 from collections import deque
@@ -12,6 +13,8 @@ import numpy as np
 from functools import lru_cache
 
 from ai_karen_engine.core.logging import get_logger
+from ai_karen_engine.core.model_runtime.provider_contracts import EmbeddingFailed
+from ai_karen_engine.core.model_runtime.provider_health_monitor import observe_native_compute
 
 if TYPE_CHECKING:
     from sentence_transformers import SentenceTransformer
@@ -99,7 +102,7 @@ class EmbeddingManager:
     def _load_distilbert_model(self) -> bool:
         """Load DistilBERT model with proper error handling."""
         if not self._ensure_sentence_transformers():
-            logger.warning(
+            logger.info(
                 "[EmbeddingManager] sentence-transformers not installed; skipping DistilBERT load"
             )
             return False
@@ -111,9 +114,10 @@ class EmbeddingManager:
             start_time = time.time()
 
             # Check if we're in offline mode and try to load from local cache
+            _truthy = {"1", "true", "yes", "on"}
             offline_mode = (
-                os.getenv("TRANSFORMERS_OFFLINE", "0") == "1"
-                or os.getenv("HF_HUB_OFFLINE", "0") == "1"
+                os.getenv("TRANSFORMERS_OFFLINE", "0").strip().lower() in _truthy
+                or os.getenv("HF_HUB_OFFLINE", "0").strip().lower() in _truthy
             )
 
             if offline_mode:
@@ -152,7 +156,7 @@ class EmbeddingManager:
                         else:
                             raise RuntimeError("SentenceTransformer is None")
                     except Exception as path_exc:
-                        logger.warning(
+                        logger.info(
                             f"[EmbeddingManager] Failed to load from model path: {path_exc}"
                         )
                         # Try with original model name but with cache folder
@@ -199,7 +203,7 @@ class EmbeddingManager:
             return True
 
         except Exception as exc:
-            logger.error(
+            logger.info(
                 f"[EmbeddingManager] Failed to load DistilBERT model {self.model_name}: {exc}"
             )
             self.model = None
@@ -210,7 +214,7 @@ class EmbeddingManager:
         """Initialize embedding manager and load DistilBERT model."""
         success = self._load_distilbert_model()
         if not success:
-            logger.warning(
+            logger.info(
                 "[EmbeddingManager] DistilBERT model loading failed - fallback mechanisms will be used"
             )
 
@@ -222,12 +226,13 @@ class EmbeddingManager:
         try:
             # Use sentence-transformers for proper semantic embeddings
             if self.model is not None:
-                vector = self.model.encode(text, convert_to_numpy=True)
+                with observe_native_compute("embedding"):
+                    vector = self.model.encode(text, convert_to_numpy=True)
                 return vector.tolist()
             else:
                 raise RuntimeError("Model is None during embedding computation")
         except Exception as exc:
-            logger.error(f"[EmbeddingManager] DistilBERT encoding failed: {exc}")
+            logger.warning("embedding_encoding_failed", extra={"error_type": type(exc).__name__})
             raise
 
     def _simple_embedding_fallback(self, text: str) -> List[float]:
@@ -608,6 +613,37 @@ class EmbeddingManager:
             "lru_current_size": cache_info.currsize,
             "lru_max_size": cache_info.maxsize,
         }
+
+    def embed_authoritative(self, text: str) -> List[float]:
+        """Real-model-only embedding for canonical execution; never lexical/zero fallback."""
+        if not isinstance(text, str) or not text.strip():
+            raise EmbeddingFailed("embedding_input_required")
+        if not self.model_loaded or self.model is None:
+            raise EmbeddingFailed("embedding_model_unavailable")
+        try:
+            # The legacy text-only LRU cache is not model-revision keyed.
+            # An authoritative attempt must use the currently loaded encoder.
+            vector = self._compute_embedding(text.strip())
+            if (
+                not isinstance(vector, list)
+                or not vector
+                or any(
+                    isinstance(value, bool)
+                    or not isinstance(value, (int, float))
+                    or not math.isfinite(value)
+                    for value in vector
+                )
+            ):
+                raise EmbeddingFailed("embedding_model_vector_invalid")
+            return vector
+        except EmbeddingFailed:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "model_embedding_execution_failed",
+                extra={"error_type": type(exc).__name__},
+            )
+            raise EmbeddingFailed("embedding_model_execution_failed") from None
 
     def embed(self, text: str) -> List[float]:
         """Synchronous wrapper for get_embedding (for compatibility with SR engine)."""

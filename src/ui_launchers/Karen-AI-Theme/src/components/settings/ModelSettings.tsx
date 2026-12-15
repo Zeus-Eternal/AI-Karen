@@ -26,11 +26,14 @@ import { Label } from '../ui/label';
 import { Input } from '../ui/input';
 import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue, SelectSeparator } from '../ui/select';
 import { Button } from '../ui/button';
+import { Checkbox } from '../ui/checkbox';
 import { Badge } from '../ui/badge';
 import { Separator } from '../ui/separator';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { useToast } from '@/hooks/use-toast';
+import { useAuth } from '@/lib/useAuth';
+import PersonalModelCredentials from './PersonalModelCredentials';
 import { ApiError, apiClient } from '@/lib/api';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { cn } from '@/lib/utils';
@@ -40,12 +43,15 @@ import {
 import {
   normalizeModelSettingsResponse,
   type RuntimeSettingsResponse,
-  sortProviderModels,
+  type RuntimeProviderDetails,
+  normalizeDiscoveredProviderModels,
+  getProviderModelDiscoveryNotice,
 } from '@/lib/model-runtime-inventory';
 
 interface ProviderModel {
   id: string;
   name: string;
+  is_installed?: boolean;
   family?: string;
   source?: string;
   compatible_runtimes?: string[];
@@ -71,12 +77,64 @@ interface ProviderModelsResponse {
   provider: string;
   base_url?: string | null;
   models: ProviderModel[];
+  discovery_status?: 'ready' | 'catalog_only' | 'empty';
+  inventory_source?: 'configured_catalog' | 'local_runtime' | 'provider_live' | 'ollama_native' | 'mixed' | 'none';
+  live_discovery_failed?: boolean;
 }
 
 function formatErrorMessage(error: unknown, fallback: string): string {
   if (error instanceof ApiError) return error.message;
   if (error instanceof Error && error.message) return error.message;
   return fallback;
+}
+
+/** Report configured authentication without inventing a working sign-in flow. */
+export function describeProviderAuthentication(
+  provider: Pick<RuntimeProviderDetails, 'authentication_type' | 'requires_api_key'>,
+): string {
+  switch (provider.authentication_type) {
+    case 'api_key': return 'API key / access token';
+    case 'none': return 'No credential required by configuration';
+    case 'oauth': return 'OAuth configured; online authorization not available here';
+    case 'custom': return 'Provider-specific authentication';
+    default: return provider.requires_api_key === true
+      ? 'API key / access token'
+      : 'Authentication details unavailable';
+  }
+}
+
+export function filterProviderDirectory(
+  providers: RuntimeProviderDetails[], query: string,
+): RuntimeProviderDetails[] {
+  const term = query.trim().toLowerCase();
+  return providers.filter((provider) => provider.id !== 'fallback' && (
+    !term || [provider.id, provider.display_name, provider.description, provider.provider_type,
+      describeProviderAuthentication(provider)].some((value) => value?.toLowerCase().includes(term))
+  ));
+}
+
+export function providerConnectionSummary(provider: RuntimeProviderDetails): string {
+  if (provider.enabled === false) return 'Disabled';
+  if (provider.requires_api_key && provider.api_key_configured === false) return 'Credential required';
+  if (provider.is_configured !== true) return 'Setup required';
+  if (provider.healthy !== true || provider.health_status !== 'healthy') return 'Configured; health unconfirmed';
+  return 'Health observed; verify models';
+}
+
+function formatExecutionFamilyLabel(value: string): string {
+  switch (value) {
+    case 'builtin_runtime':
+      return 'Built-in runtime';
+    case 'first_class_adapter':
+      return 'First-class adapter';
+    case 'openai_compatible':
+    case 'openai_compatible_unknown':
+      return 'OpenAI-compatible shared adapter';
+    case 'emergency_adapter':
+      return 'Emergency fallback adapter';
+    default:
+      return value.replace(/_/g, ' ');
+  }
 }
 
 function formatProviderCredentialMessage(providerName: string, message: string): string {
@@ -100,6 +158,19 @@ function normalizeChatResponseMode(value: unknown): ChatResponseMode {
     : 'streaming_first';
 }
 
+/** Tenant-scoped default choice. Never include shared provider infrastructure here. */
+export function buildWorkspaceDefaultSavePayload(params: {
+  provider: string;
+  model: string;
+  chatResponseMode: ChatResponseMode;
+}) {
+  return {
+    provider: params.provider,
+    model: params.model.trim(),
+    chat_response_mode: params.chatResponseMode,
+  };
+}
+
 function normalizeDisplayBaseUrl(address?: string | null): string {
   return (address || '').trim().replace(/\/api\/?$/, '').replace(/\/$/, '');
 }
@@ -112,22 +183,93 @@ const PROVIDER_TYPE_LABELS: Record<string, string> = {
   'custom': 'Custom',
 };
 
+export interface WorkspaceDefaultPresentation {
+  verifiedDefaultModel: string;
+  label: string;
+  isVerified: boolean;
+}
+
+export function resolveWorkspaceDefaultPresentation(params: {
+  savedProvider?: string | null;
+  savedModel?: string | null;
+  normalizedSelectedModel?: string | null;
+  inspectedProvider?: string | null;
+  verifiedModels: ReadonlyArray<{ id: string }>;
+  isLoadingModels: boolean;
+  modelDiscoveryError?: string;
+}): WorkspaceDefaultPresentation {
+  const savedProvider = String(params.savedProvider || '').trim();
+  const normalizedModel = String(params.normalizedSelectedModel || '').trim();
+  if (savedProvider && normalizedModel) {
+    return {
+      verifiedDefaultModel: normalizedModel,
+      label: `${savedProvider} / ${normalizedModel}`,
+      isVerified: true,
+    };
+  }
+
+  const rawSavedModel = String(params.savedModel || '').trim();
+  if (!savedProvider || !rawSavedModel || rawSavedModel.toLowerCase() === 'auto') {
+    return {
+      verifiedDefaultModel: '',
+      label: 'Automatic routing (no model preference)',
+      isVerified: false,
+    };
+  }
+
+  if (params.inspectedProvider === savedProvider) {
+    const liveVerified = !params.modelDiscoveryError &&
+      params.verifiedModels.some((model) => model.id === rawSavedModel);
+    if (liveVerified) {
+      return {
+        verifiedDefaultModel: rawSavedModel,
+        label: `${savedProvider} / ${rawSavedModel}`,
+        isVerified: true,
+      };
+    }
+    if (params.isLoadingModels) {
+      return {
+        verifiedDefaultModel: '',
+        label: `Verifying saved default (${savedProvider} / ${rawSavedModel})...`,
+        isVerified: false,
+      };
+    }
+    return {
+      verifiedDefaultModel: '',
+      label: `Automatic routing (${savedProvider} / ${rawSavedModel} not verified in live inventory)`,
+      isVerified: false,
+    };
+  }
+
+  return {
+    verifiedDefaultModel: '',
+    label: `${savedProvider} / ${rawSavedModel} (saved; select provider to verify live inventory)`,
+    isVerified: false,
+  };
+}
+
 export default function ModelSettings() {
   const isMobile = useIsMobile();
   const [settings, setSettings] = useState<ModelSettingsResponse | null>(null);
   const [selectedProvider, setSelectedProvider] = useState('builtin_vllm');
+  const [providerSearch, setProviderSearch] = useState('');
   const [selectedModel, setSelectedModel] = useState('');
-  const [runtimeSource, setRuntimeSource] = useState<'host' | 'container'>('host');
+  const [runtimeSource, setRuntimeSource] = useState<'host' | 'container' | ''>('');
   const [baseUrl, setBaseUrl] = useState('');
   const [apiKey, setApiKey] = useState('');
   const [isEditingApiKey, setIsEditingApiKey] = useState(false);
   const [apiKeyHeader, setApiKeyHeader] = useState('Authorization');
   const [apiKeyPrefix, setApiKeyPrefix] = useState('Bearer');
   const [availableModels, setAvailableModels] = useState<ProviderModel[]>([]);
+  const [modelDiscoveryError, setModelDiscoveryError] = useState('');
+  const [modelDiscoveryNotice, setModelDiscoveryNotice] = useState('');
+  const modelDiscoveryRequestId = useRef(0);
   const [isLoading, setIsLoading] = useState(true);
+  const [settingsLoadError, setSettingsLoadError] = useState('');
   const [isSaving, setIsSaving] = useState(false);
   const [isLoadingModels, setIsLoadingModels] = useState(false);
   const [isClearingKey, setIsClearingKey] = useState(false);
+  const [isUpdatingChatAccess, setIsUpdatingChatAccess] = useState(false);
   const [chatResponseMode, setChatResponseMode] = useState<ChatResponseMode>('streaming_first');
 
   // Custom Provider State
@@ -147,21 +289,83 @@ export default function ModelSettings() {
   const [apiKeyValidationMessage, setApiKeyValidationMessage] = useState('');
   const validationRequestId = useRef(0);
   const { toast } = useToast();
+  const { user } = useAuth();
+  const canManageRuntime = Boolean(user?.roles?.some((role) => role === 'admin' || role === 'super_admin'));
 
   const normalizedSettings = useMemo(
     () => (settings ? normalizeModelSettingsResponse(settings) : null),
     [settings],
   );
 
+  // Settings is a configuration and diagnostic surface. Browsing a disabled
+  // or unconfigured registered provider never grants chat execution.
+  const canSelectProvider = useCallback((provider?: { id: string } | null) => Boolean(provider?.id), []);
+
+  const directoryProviders = useMemo(
+    () => filterProviderDirectory(normalizedSettings?.providers || [], providerSearch),
+    [normalizedSettings?.providers, providerSearch],
+  );
+
   const selectedProviderDetails = useMemo(() => {
     return normalizedSettings?.providers.find((p) => p.id === selectedProvider) ?? null;
   }, [normalizedSettings, selectedProvider]);
 
-  const canSelectProvider = useCallback((provider?: { selectable?: boolean; requires_api_key?: boolean } | null) => {
-    if (!provider) return false;
-    if (provider.selectable !== false) return true;
-    return Boolean(provider.requires_api_key);
-  }, []);
+  const selectableCloudProviders = useMemo(
+    () => (normalizedSettings?.thirdPartyProviders || []).filter((provider) => canSelectProvider(provider)),
+    [normalizedSettings?.thirdPartyProviders, canSelectProvider],
+  );
+
+  const verifiedModels = useMemo(() => availableModels.filter((model) =>
+    selectedProviderDetails?.chat_model_visibility?.[model.id] !== false && (
+      model.source === 'provider_live' ||
+      (model.is_installed === true && (model.source === 'ollama_native' || model.source === 'local_runtime'))
+    ),
+  ), [availableModels, selectedProviderDetails?.chat_model_visibility]);
+
+  const workspaceDefault = useMemo(
+    () => resolveWorkspaceDefaultPresentation({
+      savedProvider: normalizedSettings?.selected_provider,
+      savedModel: settings?.selected_model,
+      normalizedSelectedModel: normalizedSettings?.selected_model,
+      inspectedProvider: selectedProvider,
+      verifiedModels,
+      isLoadingModels,
+      modelDiscoveryError,
+    }),
+    [
+      isLoadingModels,
+      modelDiscoveryError,
+      normalizedSettings?.selected_model,
+      normalizedSettings?.selected_provider,
+      selectedProvider,
+      settings?.selected_model,
+      verifiedModels,
+    ],
+  );
+
+  const hasUnsavedSelection = Boolean(normalizedSettings && selectedModel && (
+    selectedProvider !== normalizedSettings.selected_provider ||
+    selectedModel !== workspaceDefault.verifiedDefaultModel
+  ));
+
+  const providerReadyForChat = Boolean(
+    selectedProviderDetails?.enabled === true &&
+    selectedProviderDetails?.chat_enabled !== false &&
+    selectedProviderDetails?.is_configured === true &&
+    selectedProviderDetails?.healthy === true &&
+    selectedProviderDetails?.health_status === 'healthy' &&
+    verifiedModels.length > 0 &&
+    !isLoadingModels &&
+    !modelDiscoveryError,
+  );
+  const configuredEndpoint = normalizeDisplayBaseUrl(
+    selectedProviderDetails?.base_url || selectedProviderDetails?.default_base_url,
+  );
+  const canSetWorkspaceDefault = providerReadyForChat &&
+    !isEditingApiKey &&
+    (!selectedProviderDetails?.supports_base_url_override ||
+      normalizeDisplayBaseUrl(baseUrl) === configuredEndpoint) &&
+    verifiedModels.some((model) => model.id === selectedModel);
 
   const selectedProviderLabel = useMemo(() => {
     if (!selectedProviderDetails) return '';
@@ -179,6 +383,10 @@ export default function ModelSettings() {
     if (!usesRuntimeOptions) return null;
     return selectedProviderDetails?.runtime_options?.find((option) => option.source === runtimeSource) ?? null;
   }, [selectedProviderDetails, runtimeSource, usesRuntimeOptions]);
+
+  const requiresLiveModelInventory = selectedProvider === 'ollama';
+  const canEnterModelManually = selectedProviderDetails?.provider_type === 'custom'
+    || selectedProviderDetails?.supports_manual_model_entry === true;
 
   const fallbackProviderModels = useMemo(
     () =>
@@ -205,13 +413,16 @@ export default function ModelSettings() {
 
   const loadSettings = useCallback(async () => {
     setIsLoading(true);
+    setSettingsLoadError('');
     try {
       const response = await apiClient.get<ModelSettingsResponse>('/api/settings/model');
       applyNormalizedSettings(response);
     } catch (error) {
+      const message = formatErrorMessage(error, 'Karen could not load the saved model configuration.');
+      setSettingsLoadError(message);
       toast({
         title: 'Unable to load model settings',
-        description: formatErrorMessage(error, 'Karen could not load the saved model configuration.'),
+        description: message,
         variant: 'destructive',
       });
     } finally {
@@ -222,23 +433,39 @@ export default function ModelSettings() {
   const loadProviderModels = useCallback(async (
     providerId: string,
     providerBaseUrl?: string,
-    fallbackModels: ProviderModel[] = [],
   ) => {
     if (!providerId) return;
+    const requestId = ++modelDiscoveryRequestId.current;
+    setModelDiscoveryError('');
+    setModelDiscoveryNotice('');
     setIsLoadingModels(true);
     try {
       const query = providerBaseUrl?.trim() ? `?base_url=${encodeURIComponent(providerBaseUrl.trim())}` : '';
       const response = await apiClient.get<ProviderModelsResponse>(`/api/settings/model/providers/${encodeURIComponent(providerId)}/models${query}`);
-      setAvailableModels(sortProviderModels(response.models || []));
+      if (requestId !== modelDiscoveryRequestId.current) return;
+      const discovered = normalizeDiscoveredProviderModels(providerId, response.models || []);
+      setModelDiscoveryNotice(getProviderModelDiscoveryNotice(response));
+      setAvailableModels(discovered);
+      // Discovery refresh is read-only. It must not silently select a new
+      // workspace default or turn an unavailable saved model into a draft.
     } catch (error) {
-      setAvailableModels(fallbackModels);
+      if (requestId !== modelDiscoveryRequestId.current) return;
+      const message = formatErrorMessage(error, `Karen could not refresh models for ${providerId}.`);
+      setModelDiscoveryError(message);
+      // A failed endpoint is never evidence that a managed model is
+      // available, regardless of its saved or catalog-selected ID.
+      setAvailableModels([]);
+      // Preserve the user's draft and report the discovery error. It must
+      // never silently become a different model.
       toast({
         title: 'Model discovery failed',
-        description: formatErrorMessage(error, `Karen could not refresh models for ${providerId}.`),
+        description: message,
         variant: 'destructive',
       });
     } finally {
-      setIsLoadingModels(false);
+      if (requestId === modelDiscoveryRequestId.current) {
+        setIsLoadingModels(false);
+      }
     }
   }, [toast]);
 
@@ -246,44 +473,69 @@ export default function ModelSettings() {
 
   useEffect(() => {
     if (!selectedProviderDetails) return;
-    const providerDefaultModel = selectedProviderDetails.selected_model || selectedProviderDetails.default_model || selectedProviderDetails.models[0]?.id || '';
-    const providerBaseUrl = usesRuntimeOptions
-      ? normalizeDisplayBaseUrl(selectedProviderDetails.base_url || selectedProviderDetails.default_base_url || '')
-      : (selectedProviderDetails.base_url || selectedProviderDetails.default_base_url || '');
-    if (usesRuntimeOptions) {
-      setRuntimeSource(selectedProviderDetails.runtime_source === 'container' ? 'container' : 'host');
-    }
-    setBaseUrl(usesRuntimeOptions ? providerBaseUrl : normalizeDisplayBaseUrl(providerBaseUrl));
+    // No provider-model combination is chosen merely by opening Settings.
+    const selectedSource = selectedProviderDetails.runtime_source === 'container'
+      ? 'container' : selectedProviderDetails.runtime_source === 'host' ? 'host' : '';
+    // Preserve the committed connection even when neither runtime label
+    // describes it. Selecting a different runtime requires explicit input.
+    const providerBaseUrl = normalizeDisplayBaseUrl(
+      selectedProviderDetails.base_url || selectedProviderDetails.default_base_url || '',
+    );
+    setRuntimeSource(usesRuntimeOptions ? selectedSource : '');
+    setBaseUrl(providerBaseUrl);
     setApiKey('');
     setIsEditingApiKey(false);
     setApiKeyValidationState('idle');
     setApiKeyValidationMessage('');
     setApiKeyHeader(selectedProviderDetails.api_key_header || 'Authorization');
     setApiKeyPrefix(selectedProviderDetails.api_key_prefix ?? 'Bearer');
-    setAvailableModels(fallbackProviderModels);
-    setSelectedModel(providerDefaultModel);
-    void loadProviderModels(selectedProviderDetails.id, providerBaseUrl, fallbackProviderModels);
-  }, [fallbackProviderModels, loadProviderModels, selectedProviderDetails, usesRuntimeOptions]);
+    setAvailableModels(requiresLiveModelInventory ? [] : fallbackProviderModels);
+    setSelectedModel(
+      selectedProviderDetails.id === normalizedSettings?.selected_provider
+        ? normalizedSettings.selected_model
+        : '',
+    );
+    if (selectedProviderDetails.enabled === true) {
+      void loadProviderModels(selectedProviderDetails.id, providerBaseUrl);
+    } else {
+      setModelDiscoveryError('');
+      setModelDiscoveryNotice('Provider disabled. Enable it in Admin settings before checking live models.');
+    }
+  }, [canEnterModelManually, fallbackProviderModels, loadProviderModels, normalizedSettings?.selected_model, normalizedSettings?.selected_provider, requiresLiveModelInventory, selectedProviderDetails, usesRuntimeOptions]);
 
   useEffect(() => {
-    if (!usesRuntimeOptions) return;
-    if (!selectedRuntimeOption) return;
-    setBaseUrl(normalizeDisplayBaseUrl(selectedRuntimeOption.base_url));
-  }, [selectedProviderDetails, selectedRuntimeOption, usesRuntimeOptions]);
+    // Once live discovery confirms the backend-persisted default model is
+    // genuinely installed/available for the inspected provider, reflect it in
+    // the selector if the user has not drafted a different choice.
+    if (
+      !selectedModel &&
+      workspaceDefault.isVerified &&
+      workspaceDefault.verifiedDefaultModel &&
+      selectedProvider === normalizedSettings?.selected_provider
+    ) {
+      setSelectedModel(workspaceDefault.verifiedDefaultModel);
+    }
+  }, [
+    normalizedSettings?.selected_provider,
+    selectedModel,
+    selectedProvider,
+    workspaceDefault.isVerified,
+    workspaceDefault.verifiedDefaultModel,
+  ]);
 
   useEffect(() => {
     if (!selectedProviderDetails?.requires_api_key || !isEditingApiKey) {
-      setApiKeyValidationState(selectedProviderDetails?.api_key_configured ? 'valid' : 'idle');
+      setApiKeyValidationState('idle');
       setApiKeyValidationMessage(
         selectedProviderDetails?.api_key_configured
-          ? `${selectedProviderLabel || selectedProviderDetails?.display_name} key is stored.`
+          ? `${selectedProviderLabel || selectedProviderDetails?.display_name} key is stored, but has not been verified in this session.`
           : '',
       );
       return;
     }
     const candidateKey = apiKey.trim();
     if (!candidateKey) {
-      setApiKeyValidationState(selectedProviderDetails.api_key_configured ? 'valid' : 'idle');
+      setApiKeyValidationState('idle');
       setApiKeyValidationMessage('');
       return;
     }
@@ -293,16 +545,16 @@ export default function ModelSettings() {
 
     const timeoutId = window.setTimeout(async () => {
       try {
-        const response = await apiClient.post<{ valid: boolean; message: string; }>('/api/settings/model/validate', {
+        const response = await apiClient.post<{ valid: boolean; status: string; message: string; }>('/api/settings/model/validate', {
           provider: selectedProviderDetails.id,
           model: selectedModel,
           api_key: candidateKey,
           base_url: selectedProviderDetails.supports_base_url_override ? baseUrl.trim() || undefined : undefined,
         });
         if (validationRequestId.current !== currentRequestId) return;
-        setApiKeyValidationState(response.valid ? 'valid' : 'invalid');
+        setApiKeyValidationState(response.valid === true && response.status === 'verified' ? 'valid' : 'invalid');
         setApiKeyValidationMessage(
-          response.valid
+          response.valid === true && response.status === 'verified'
             ? response.message
             : formatProviderCredentialMessage(selectedProviderLabel || selectedProviderDetails.display_name, response.message),
         );
@@ -332,14 +584,14 @@ export default function ModelSettings() {
     }
 
     try {
-      const response = await apiClient.post<{ valid: boolean; message: string; }>('/api/settings/model/validate', {
+      const response = await apiClient.post<{ valid: boolean; status: string; message: string; }>('/api/settings/model/validate', {
         provider: selectedProviderDetails.id,
         model: selectedModel.trim(),
         api_key: apiKey.trim() || undefined,
         base_url: selectedProviderDetails.supports_base_url_override ? baseUrl.trim() || undefined : undefined,
       });
 
-      if (!response.valid) {
+      if (response.valid !== true || response.status !== 'verified') {
         const message = formatProviderCredentialMessage(selectedProviderLabel || selectedProviderDetails.display_name, response.message);
         setApiKeyValidationState('invalid');
         setApiKeyValidationMessage(message);
@@ -372,36 +624,76 @@ export default function ModelSettings() {
     }
   };
 
-  const handleSave = async () => {
-    if (!selectedProviderDetails) return;
-    if (!selectedModel.trim()) {
-      toast({ title: 'Model required', description: 'Select or enter the model Karen should use.', variant: 'destructive' });
+  const handleSave = async (setWorkspaceDefault: boolean) => {
+    if (!canManageRuntime || !selectedProviderDetails) return;
+    if (setWorkspaceDefault && !canSetWorkspaceDefault) {
+      toast({
+        title: 'Model is not ready for chat',
+        description: 'Verify the connection and choose a live, healthy model before setting the workspace default.',
+        variant: 'destructive',
+      });
       return;
     }
+
     setIsSaving(true);
     try {
       const submittedApiKey = isEditingApiKey ? apiKey.trim() : '';
-      if (selectedProviderDetails.requires_api_key) {
-        const needsNewKey = isEditingApiKey || !selectedProviderDetails.api_key_configured;
-        if (needsNewKey) {
-          const credentialsValid = await validateProviderCredentialsBeforeSave();
-          if (!credentialsValid) return;
-        }
-      } else if (submittedApiKey && apiKeyValidationState === 'invalid') {
-        throw new Error(apiKeyValidationMessage || `${selectedProviderLabel || selectedProviderDetails.display_name} API key validation failed.`);
+      if (!setWorkspaceDefault && isEditingApiKey && !submittedApiKey) {
+        toast({
+          title: 'API key required',
+          description: 'Enter the new key, or cancel editing to keep the currently stored credential.',
+          variant: 'destructive',
+        });
+        return;
       }
-      const response = await apiClient.put<ModelSettingsResponse>('/api/settings/model', {
-        provider: selectedProvider,
-        model: selectedModel.trim(),
-        base_url: selectedProviderDetails.supports_base_url_override ? baseUrl.trim() : undefined,
-        runtime_source: usesRuntimeOptions ? runtimeSource : undefined,
-        api_key: submittedApiKey || undefined,
-        api_key_header: selectedProviderDetails.supports_custom_auth ? apiKeyHeader.trim() : undefined,
-        api_key_prefix: selectedProviderDetails.supports_custom_auth ? apiKeyPrefix : undefined,
-        chat_response_mode: chatResponseMode,
+      if (setWorkspaceDefault && selectedProviderDetails.requires_api_key) {
+        // A default cannot be promoted while an unsaved credential is being
+        // edited. Keep the auth guard as defense in depth for a missing key.
+        const needsNewKey = isEditingApiKey || !selectedProviderDetails.api_key_configured;
+        if (needsNewKey && !await validateProviderCredentialsBeforeSave()) return;
+      }
+      // Connection-only saves may store an unverified candidate. It remains
+      // ineligible for chat until backend health and live inventory confirm it.
+
+      // Connection edits never send a model identifier: the existing API
+      // preserves the saved global choice until "Set as default" is explicit.
+      const response = await apiClient.put<ModelSettingsResponse>(
+        '/api/settings/model',
+        setWorkspaceDefault
+          ? buildWorkspaceDefaultSavePayload({
+              provider: selectedProvider,
+              model: selectedModel,
+              chatResponseMode,
+            })
+          : {
+              // Infrastructure edits are a separate super-admin-gated action
+              // in multi-tenant deployments. Do not attach these fields to
+              // a tenant-local workspace-default update.
+              provider: selectedProvider,
+              base_url: selectedProviderDetails.supports_base_url_override ? baseUrl.trim() : undefined,
+              runtime_source: usesRuntimeOptions && runtimeSource ? runtimeSource : undefined,
+              api_key: submittedApiKey || undefined,
+              api_key_header: selectedProviderDetails.supports_custom_auth ? apiKeyHeader.trim() : undefined,
+              api_key_prefix: selectedProviderDetails.supports_custom_auth ? apiKeyPrefix : undefined,
+              chat_response_mode: chatResponseMode,
+            },
+      );
+      if (setWorkspaceDefault) {
+        applyNormalizedSettings(response);
+      } else {
+        setSettings(response);
+        setApiKey('');
+        setIsEditingApiKey(false);
+        setApiKeyValidationState('idle');
+        setApiKeyValidationMessage('');
+        void loadProviderModels(selectedProvider, baseUrl);
+      }
+      toast({
+        title: setWorkspaceDefault ? 'Workspace default updated' : 'Provider connection settings saved',
+        description: setWorkspaceDefault
+          ? 'The backend confirmed the saved default. Karen will still report the actual model for each response.'
+          : 'Connection details were stored. Credentials and live model access remain unverified until Karen confirms them.',
       });
-      applyNormalizedSettings(response);
-      toast({ title: 'Model settings saved', description: `${selectedProviderLabel || selectedProviderDetails.display_name} is configured.` });
     } catch (error) {
       const message = formatProviderCredentialMessage(
         selectedProviderLabel || selectedProviderDetails.display_name,
@@ -410,29 +702,67 @@ export default function ModelSettings() {
       setApiKeyValidationState('invalid');
       setApiKeyValidationMessage(message);
       setIsEditingApiKey(true);
-      toast({ title: `Save failed for ${selectedProviderLabel || selectedProviderDetails.display_name}`, description: message, variant: 'destructive' });
-    } finally { setIsSaving(false); }
+      toast({ title: 'Save not confirmed', description: message, variant: 'destructive' });
+      // A failed multi-store request may have committed some changes. Read
+      // the backend again instead of claiming either success or rollback.
+      await loadSettings();
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   const handleClearApiKey = async () => {
+    if (!canManageRuntime) return;
     if (!selectedProviderDetails?.api_key_configured) return;
     setIsClearingKey(true);
     try {
       const response = await apiClient.put<ModelSettingsResponse>('/api/settings/model', {
         provider: selectedProvider,
-        model: selectedModel.trim(),
-        runtime_source: usesRuntimeOptions ? runtimeSource : undefined,
         clear_api_key: true,
       });
       applyNormalizedSettings(response);
       setApiKey('');
       toast({ title: 'API key removed', description: `${selectedProviderLabel || selectedProviderDetails.display_name} credentials cleared.` });
     } catch (error) {
-      toast({ title: 'Unable to clear API key', description: formatErrorMessage(error, 'Failed to clear credential.'), variant: 'destructive' });
+      toast({ title: 'Credential removal not confirmed', description: formatErrorMessage(error, 'Failed to clear credential.'), variant: 'destructive' });
+      await loadSettings();
     } finally { setIsClearingKey(false); }
   };
 
+  const handleAdminChatAccessChange = async (change: {
+    provider_enabled?: boolean;
+    chat_enabled?: boolean;
+    model_id?: string;
+    model_enabled?: boolean;
+  }) => {
+    if (!canManageRuntime || !selectedProviderDetails || isUpdatingChatAccess) return;
+    setIsUpdatingChatAccess(true);
+    try {
+      const confirmed = await apiClient.patch<ModelSettingsResponse>(
+        `/api/settings/model/providers/${encodeURIComponent(selectedProviderDetails.id)}/chat-access`,
+        change,
+      );
+      // The server is the only source of persisted configuration truth.
+      // Do not silently change the workspace's selected provider or model.
+      setSettings(confirmed);
+      toast({
+        title: 'Chat access updated',
+        description: 'Saved provider and model chat options. Live readiness still determines availability.',
+      });
+    } catch (error) {
+      toast({
+        title: 'Chat access update not confirmed',
+        description: formatErrorMessage(error, 'Karen could not save chat availability.'),
+        variant: 'destructive',
+      });
+      await loadSettings();
+    } finally {
+      setIsUpdatingChatAccess(false);
+    }
+  };
+
   const handleCreateCustomProvider = async () => {
+    if (!canManageRuntime) return;
     if (!customProviderForm.name.trim() || !customProviderForm.displayName.trim() || !customProviderForm.baseUrl.trim() || !customProviderForm.model.trim()) {
       toast({ title: 'Missing details', description: 'All fields except description are required.', variant: 'destructive' });
       return;
@@ -451,9 +781,10 @@ export default function ModelSettings() {
       applyNormalizedSettings(response);
       setIsCustomDialogOpen(false);
       setCustomProviderForm({ name: '', displayName: '', description: '', baseUrl: '', model: '', authHeader: 'Authorization', authPrefix: 'Bearer' });
-      toast({ title: 'Custom provider added', description: `${customProviderForm.displayName} is now available.` });
+      toast({ title: 'Custom provider registered', description: `${customProviderForm.displayName} must be verified before it is available in chat.` });
     } catch (error) {
-      toast({ title: 'Failed to add provider', description: formatErrorMessage(error, 'Could not create provider.'), variant: 'destructive' });
+      toast({ title: 'Provider registration not confirmed', description: formatErrorMessage(error, 'Could not create provider.'), variant: 'destructive' });
+      await loadSettings();
     } finally { setIsAddingCustom(false); }
   };
 
@@ -470,8 +801,49 @@ export default function ModelSettings() {
     );
   }
 
+  if (!settings || settingsLoadError) {
+    return (
+      <Alert variant="destructive" role="alert" className="space-y-3">
+        <AlertDescription>
+          <p className="font-semibold">Model settings are unavailable</p>
+          <p className="mt-1">{settingsLoadError || 'Karen did not return a usable model configuration.'}</p>
+          <p className="mt-2">The current saved provider and model selection could not be confirmed.</p>
+          <Button type="button" variant="outline" className="mt-3" onClick={() => void loadSettings()}>
+            <RefreshCw className="mr-2 h-4 w-4" aria-hidden="true" /> Retry loading settings
+          </Button>
+        </AlertDescription>
+      </Alert>
+    );
+  }
+
   return (
     <div className="flex flex-col gap-6">
+      {user?.tenant_id && user.user_id && (
+        <PersonalModelCredentials
+          key={user.tenant_id + ':' + user.user_id + ':' + selectedProvider}
+          tenantId={user.tenant_id} userId={user.user_id}
+          provider={selectedProviderDetails}
+        />
+      )}
+      {!canManageRuntime && (
+        <Alert role="status" className="border-border/60">
+          <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+          <AlertDescription className="text-sm">
+            Shared provider connections and shared API credentials are administered by your workspace.
+            This panel shows their backend-reported status. You can choose any verified,
+            authorized provider and model from your conversation&apos;s model controls;
+            contact an administrator to configure additional providers.
+          </AlertDescription>
+        </Alert>
+      )}
+      <div role="status" className="rounded-xl border border-border/60 bg-muted/20 px-4 py-3 text-sm">
+        <p className="font-semibold">Workspace default: {workspaceDefault.label}</p>
+        <p className="mt-1 text-muted-foreground">
+          {hasUnsavedSelection
+            ? 'New default chosen but not saved. Use Set as workspace default after this model becomes ready.'
+            : 'Browsing a provider below does not change the workspace default. Only live-ready models are offered for chat.'}
+        </p>
+      </div>
       <div className={cn("grid gap-8 pb-32", !isMobile && "grid-cols-12")}>
         {/* Main Configuration Card */}
         <div className={cn("space-y-6", !isMobile ? "col-span-12 xl:col-span-8" : "w-full")}>
@@ -480,9 +852,9 @@ export default function ModelSettings() {
               <div className="flex items-center justify-between">
                 <div>
                   <CardTitle className="text-xl font-bold flex items-center gap-2">
-                    <Bot className="h-5 w-5 text-primary" /> Model Selection
+                    <Bot className="h-5 w-5 text-primary" /> Provider connections
                   </CardTitle>
-                  <CardDescription>Select the brain and runtime environment for Karen.</CardDescription>
+                  <CardDescription>Find a local runtime or cloud service, configure its connection, and verify models before choosing a workspace default.</CardDescription>
                 </div>
                 <TooltipProvider>
                   <Tooltip>
@@ -499,11 +871,30 @@ export default function ModelSettings() {
               </div>
             </CardHeader>
             <CardContent className="pt-6 space-y-8">
+              {selectedProviderDetails && (
+                <div role="status" className="rounded-xl border border-border/60 px-4 py-3 text-sm">
+                  <p className="font-semibold">
+                    {selectedProviderLabel}: {providerReadyForChat ? 'Ready for chat' : selectedProviderDetails.chat_enabled === false ? 'Hidden from chat by administrator' : 'Setup or verification required'}
+                  </p>
+                  <p className="mt-1 text-muted-foreground">
+                    {selectedProviderDetails.enabled !== true
+                      ? 'This provider is disabled.'
+                      : selectedProviderDetails.is_configured !== true
+                        ? 'Connection is not configured. Add credentials or a reachable local runtime, then save the connection.'
+                        : selectedProviderDetails.health_status !== 'healthy'
+                          ? 'Connection is saved, but runtime health is not confirmed. Check the provider and refresh its inventory.'
+                          : verifiedModels.length === 0
+                            ? 'No live-verified models yet. Refresh model discovery; catalog entries are not chat-ready.'
+                            : 'Live model inventory is available. Select a verified model to set the workspace default.'}
+                  </p>
+                </div>
+              )}
+
               {/* Provider Selection */}
               <div className="space-y-4">
                 <div className="flex items-center justify-between">
-                  <Label htmlFor="ai-provider" className="text-sm font-semibold uppercase tracking-wider text-muted-foreground/80">Select Provider</Label>
-                  <Dialog open={isCustomDialogOpen} onOpenChange={setIsCustomDialogOpen}>
+                  <Label htmlFor="ai-provider" className="text-sm font-semibold uppercase tracking-wider text-muted-foreground/80">Provider to inspect or configure</Label>
+                  {canManageRuntime && <Dialog open={isCustomDialogOpen} onOpenChange={setIsCustomDialogOpen}>
                     <DialogTrigger asChild>
                       <Button variant="ghost" size="sm" className="h-8 text-primary hover:text-primary hover:bg-primary/5">
                         <PlusCircle className="mr-2 h-4 w-4" /> Add Custom
@@ -540,18 +931,57 @@ export default function ModelSettings() {
                           </div>
                         </div>
                       </div>
+                      <div className="space-y-2">
+                        <Label htmlFor="c-p-description">Description (optional)</Label>
+                        <Input id="c-p-description" value={customProviderForm.description} onChange={(e) => setCustomProviderForm({...customProviderForm, description: e.target.value})} />
+                        <Label htmlFor="c-p-prefix">Authentication prefix</Label>
+                        <Input id="c-p-prefix" value={customProviderForm.authPrefix} onChange={(e) => setCustomProviderForm({...customProviderForm, authPrefix: e.target.value})} />
+                        <p className="text-xs text-muted-foreground">Use the provider&apos;s documented prefix, or leave empty for a raw key header.</p>
+                      </div>
                       <DialogFooter>
                         <Button variant="outline" onClick={() => setIsCustomDialogOpen(false)}>Cancel</Button>
-                        <Button onClick={handleCreateCustomProvider} disabled={isAddingCustom}>
+                        <Button onClick={handleCreateCustomProvider} disabled={!canManageRuntime || isAddingCustom}>
                           {isAddingCustom ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Save className="mr-2 h-4 w-4" />} Create Provider
                         </Button>
                       </DialogFooter>
                     </DialogContent>
-                  </Dialog>
+                  </Dialog>}
                 </div>
+
+                <div className="space-y-3" aria-label="Provider directory">
+                  <Label htmlFor="provider-search">Search providers</Label>
+                  <Input id="provider-search" type="search" value={providerSearch}
+                    onChange={(event) => setProviderSearch(event.target.value)}
+                    placeholder="Search provider name, type or authentication" />
+                  <div className="grid max-h-80 gap-2 overflow-y-auto pr-1 sm:grid-cols-2">
+                    {directoryProviders.map((provider) => (
+                      <button key={provider.id} type="button"
+                        aria-pressed={selectedProvider === provider.id}
+                        disabled={isSaving || isClearingKey || isUpdatingChatAccess}
+                        onClick={() => setSelectedProvider(provider.id)}
+                        className={cn("rounded-xl border p-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50",
+                          selectedProvider === provider.id ? "border-primary bg-primary/5" : "border-border hover:bg-muted/50")}>
+                        <span className="block break-words text-sm font-semibold">{getRuntimeDisplayName(provider.id, provider.display_name)}</span>
+                        <span className="mt-1 block break-words text-xs text-muted-foreground">{describeProviderAuthentication(provider)}</span>
+                        <span className="mt-2 block text-xs font-medium">{providerConnectionSummary(provider)}</span>
+                      </button>
+                    ))}
+                  </div>
+                  {directoryProviders.length === 0 && <p role="status" className="text-sm text-muted-foreground">No providers match your search.</p>}
+                </div>
+
+                {!selectableCloudProviders.length ? (
+                  <Alert className="border-border/60 bg-muted/20 text-muted-foreground">
+                    <Info className="h-4 w-4" />
+                    <AlertDescription>
+                      No cloud providers are registered. Add a provider or configure a local runtime.
+                    </AlertDescription>
+                  </Alert>
+                ) : null}
                 
                 <Select
                   value={selectedProvider}
+                  disabled={isSaving || isClearingKey || isUpdatingChatAccess}
                   onValueChange={(providerId) => {
                     const provider = normalizedSettings?.providers.find((item) => item.id === providerId);
 
@@ -625,28 +1055,34 @@ export default function ModelSettings() {
                     <SelectSeparator className="my-2" />
                     <SelectGroup>
                       <SelectLabel className="flex items-center gap-2 text-[10px] font-bold uppercase tracking-[0.2em] text-muted-foreground"><HardDrive className="h-3 w-3" /> Cloud Providers</SelectLabel>
-                      {normalizedSettings?.thirdPartyProviders.map((p) => (
-                        <SelectItem
-                          key={p.id}
-                          value={p.id}
-                          disabled={!canSelectProvider(p)}
-                          className="cursor-pointer py-3 text-foreground hover:bg-primary/5 data-[disabled]:cursor-not-allowed data-[disabled]:opacity-45"
-                        >
-                          <div className="flex items-center gap-3">
-                            <span className="font-semibold">{getRuntimeDisplayName(p.id, p.display_name)}</span>
-                            <Badge variant="outline" className="h-5 text-[9px] font-bold uppercase tracking-widest text-emerald-600/70">Third-Party</Badge>
-                            {p.selectable === false && !p.requires_api_key ? (
-                              <Badge variant="outline" className="h-5 text-[9px] font-bold uppercase tracking-widest text-muted-foreground/70">
-                                Locked
-                              </Badge>
-                            ) : p.requires_api_key && !p.api_key_configured ? (
-                              <Badge variant="outline" className="h-5 text-[9px] font-bold uppercase tracking-widest text-amber-600/70">
-                                Needs Key
-                              </Badge>
-                            ) : null}
-                          </div>
-                        </SelectItem>
-                      ))}
+                      {normalizedSettings?.thirdPartyProviders.length ? (
+                        normalizedSettings.thirdPartyProviders.map((p) => (
+                          <SelectItem
+                            key={p.id}
+                            value={p.id}
+                            disabled={!canSelectProvider(p)}
+                            className="cursor-pointer py-3 text-foreground hover:bg-primary/5 data-[disabled]:cursor-not-allowed data-[disabled]:opacity-45"
+                          >
+                            <div className="flex items-center gap-3">
+                              <span className="font-semibold">{getRuntimeDisplayName(p.id, p.display_name)}</span>
+                              <Badge variant="outline" className="h-5 text-[9px] font-bold uppercase tracking-widest text-emerald-600/70">Third-Party</Badge>
+                              {p.selectable === false && !p.requires_api_key ? (
+                                <Badge variant="outline" className="h-5 text-[9px] font-bold uppercase tracking-widest text-muted-foreground/70">
+                                  Locked
+                                </Badge>
+                              ) : p.requires_api_key && !p.api_key_configured ? (
+                                <Badge variant="outline" className="h-5 text-[9px] font-bold uppercase tracking-widest text-amber-600/70">
+                                  Needs Key
+                                </Badge>
+                              ) : null}
+                            </div>
+                          </SelectItem>
+                        ))
+                      ) : (
+                        <div className="rounded-xl border border-dashed border-border/50 bg-muted/5 px-3 py-2 text-xs text-muted-foreground">
+                          No cloud providers are registered. Add a provider or configure a local runtime.
+                        </div>
+                      )}
                     </SelectGroup>
                     {normalizedSettings?.customProviders.length ? (
                       <>
@@ -681,6 +1117,61 @@ export default function ModelSettings() {
                   </SelectContent>
                 </Select>
               </div>
+
+              {canManageRuntime && selectedProviderDetails &&
+                selectedProviderDetails.provider_type !== 'builtin' &&
+                selectedProviderDetails.id !== 'fallback' && (
+                <div className="rounded-xl border border-border/60 bg-muted/10 p-4 space-y-4" aria-label="Administrative chat availability">
+                  <p className="font-semibold text-sm">Chat availability</p>
+                  <p className="text-xs text-muted-foreground">
+                    Configure and enable the connection first. These controls publish approved options
+                    to the conversation picker only after backend health and model verification.
+                  </p>
+                  <label htmlFor="admin-provider-enabled" className="flex items-center gap-3 text-sm">
+                    <Checkbox
+                      id="admin-provider-enabled"
+                      checked={selectedProviderDetails.enabled === true}
+                      disabled={isUpdatingChatAccess}
+                      onCheckedChange={(checked) => void handleAdminChatAccessChange({ provider_enabled: checked === true })}
+                    />
+                    Enable provider runtime
+                  </label>
+                  <label htmlFor="admin-provider-chat-enabled" className="flex items-center gap-3 text-sm">
+                    <Checkbox
+                      id="admin-provider-chat-enabled"
+                      checked={selectedProviderDetails.chat_enabled !== false}
+                      disabled={isUpdatingChatAccess}
+                      onCheckedChange={(checked) => void handleAdminChatAccessChange({ chat_enabled: checked === true })}
+                    />
+                    Offer verified provider models in chat
+                  </label>
+                  {availableModels.length > 0 && (
+                    <div className="space-y-3 border-t border-border/40 pt-3">
+                      <p className="text-xs font-semibold">Individual models</p>
+                      {availableModels.map((model) => (
+                        <label key={model.id} className="flex items-center gap-3 text-sm">
+                          <Checkbox
+                            aria-label={`Offer ${model.name} in chat`}
+                            checked={selectedProviderDetails.chat_model_visibility?.[model.id] !== false}
+                            disabled={isUpdatingChatAccess || selectedProviderDetails.enabled !== true}
+                            onCheckedChange={(checked) => void handleAdminChatAccessChange({
+                              model_id: model.id,
+                              model_enabled: checked === true,
+                            })}
+                          />
+                          <span className="min-w-0 truncate">{model.name}</span>
+                          <span className="text-xs text-muted-foreground">
+                            {verifiedModels.some((item) => item.id === model.id) ? 'Live verified' : 'Verification required'}
+                          </span>
+                        </label>
+                      ))}
+                    </div>
+                  )}
+                  <p className="text-xs text-muted-foreground">
+                    A saved API key is not verification. Disabled or unverified models remain unavailable to chat.
+                  </p>
+                </div>
+              )}
 
               {/* Chat Response Mode Selection */}
               <div className="space-y-4">
@@ -743,6 +1234,26 @@ export default function ModelSettings() {
               {/* Dynamic Contextual Configuration */}
               {selectedProviderDetails && (
                 <div className="animate-in fade-in slide-in-from-top-4 duration-500 space-y-8">
+                  <section aria-label="Connection authentication" className="space-y-3 rounded-xl border border-border/60 p-4">
+                    <h3 className="text-base font-semibold">{selectedProviderLabel} connection</h3>
+                    <p className="text-sm">{describeProviderAuthentication(selectedProviderDetails)}</p>
+                    <p className="text-xs text-muted-foreground">Shared connection (not your personal key). A configured credential does not establish verified model access.</p>
+                    {selectedProviderDetails.authentication_type === 'oauth' && (
+                      <p role="status" className="text-sm text-muted-foreground">Karen does not offer an online authorization flow for this connection in this panel. Review the provider&apos;s official setup instructions.</p>
+                    )}
+                    {selectedProviderDetails.docs_url && (
+                      <a href={selectedProviderDetails.docs_url} target="_blank" rel="noopener noreferrer"
+                        className="inline-flex items-center gap-2 text-sm font-medium text-primary underline underline-offset-4">
+                        Provider setup and API documentation <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                      </a>
+                    )}
+                    {!usesRuntimeOptions && !selectedProviderDetails.supports_base_url_override && configuredEndpoint && (
+                      <div className="space-y-1">
+                        <Label htmlFor="fixed-provider-endpoint">Configured API endpoint (read-only)</Label>
+                        <Input id="fixed-provider-endpoint" readOnly value={configuredEndpoint} className="font-mono text-xs" />
+                      </div>
+                    )}
+                  </section>
                   <div className="grid gap-8">
                     {/* Endpoint & Discovery Row */}
                       <div className="grid items-start gap-6 md:grid-cols-[65fr_35fr]">
@@ -755,6 +1266,8 @@ export default function ModelSettings() {
                               value={runtimeSource}
                               onValueChange={(value: 'host' | 'container') => {
                                 setRuntimeSource(value);
+                                setAvailableModels([]);
+                                setSelectedModel('');
                                 const nextOption = selectedProviderDetails.runtime_options?.find((option) => option.source === value);
                                 if (nextOption) {
                                   const nextBaseUrl = normalizeDisplayBaseUrl(nextOption.base_url);
@@ -762,7 +1275,6 @@ export default function ModelSettings() {
                                   void loadProviderModels(
                                     selectedProviderDetails.id,
                                     nextBaseUrl,
-                                    fallbackProviderModels,
                                   );
                                 }
                               }}
@@ -772,7 +1284,7 @@ export default function ModelSettings() {
                               </SelectTrigger>
                               <SelectContent>
                                 {(selectedProviderDetails.runtime_options ?? []).map((option) => (
-                                  <SelectItem key={option.source} value={option.source}>
+                                  <SelectItem key={option.source} value={option.source} disabled={!option.available}>
                                     {option.label}
                                   </SelectItem>
                                 ))}
@@ -794,7 +1306,7 @@ export default function ModelSettings() {
                                       <p className="text-[10px] uppercase tracking-widest text-muted-foreground">{option.status}</p>
                                     </div>
                                     <Badge variant="outline" className={cn("text-[10px] uppercase", option.available ? "text-emerald-600" : "text-amber-600")}>
-                                      {option.available ? "Available" : "Setup Required"}
+                                      {option.available ? "Detected" : "Setup required"}
                                     </Badge>
                                   </div>
                                   <p className="mt-3 text-xs leading-relaxed text-muted-foreground">{option.message}</p>
@@ -807,8 +1319,12 @@ export default function ModelSettings() {
                                       size="sm"
                                       className="mt-3 h-8 text-[10px] uppercase tracking-widest"
                                       onClick={async () => {
-                                        await navigator.clipboard.writeText(option.setup_command || '');
-                                        toast({ title: 'Setup command copied', description: option.setup_command || '' });
+                                        try {
+                                          await navigator.clipboard.writeText(option.setup_command || '');
+                                          toast({ title: 'Setup command copied' });
+                                        } catch {
+                                          toast({ title: 'Unable to copy setup command', description: 'Clipboard access was denied. Review the runtime setup instructions.', variant: 'destructive' });
+                                        }
                                       }}
                                     >
                                       Copy Setup Command
@@ -836,15 +1352,16 @@ export default function ModelSettings() {
                         
                         <div className="space-y-3 md:self-start">
                           <div className="flex items-center justify-between">
-                            <Label htmlFor="model-picker" className="font-semibold">Model Identification</Label>
+                            <Label htmlFor="model-picker" className="font-semibold">{canEnterModelManually ? "Model Identification" : "Available Models"}</Label>
                             {selectedProviderDetails.supports_model_discovery && (
                               <Button
                                 variant="outline"
                                 size="icon"
-                                onClick={() => loadProviderModels(selectedProvider, baseUrl, fallbackProviderModels)}
-                                disabled={isLoadingModels}
+                                onClick={() => loadProviderModels(selectedProvider, baseUrl)}
+                                disabled={isLoadingModels || selectedProviderDetails.enabled !== true}
                                 className="h-7 w-7"
                                 title="Refresh model discovery"
+                                 aria-label="Refresh model discovery"
                               >
                                 {isLoadingModels ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
                               </Button>
@@ -853,14 +1370,33 @@ export default function ModelSettings() {
                           {availableModels.length > 0 ? (
                             <Select value={selectedModel} onValueChange={setSelectedModel}>
                               <SelectTrigger id="model-picker" className="h-11 bg-muted/20">
-                                <SelectValue placeholder="Discovering models..." />
+                                <SelectValue placeholder={isLoadingModels ? "Checking live models..." : "Choose a verified model"} />
                               </SelectTrigger>
                               <SelectContent>
-                                {availableModels.map(m => <SelectItem key={m.id} value={m.id}>{m.name}</SelectItem>)}
+                                {availableModels.map((model) => {
+                                  const ready = verifiedModels.some((item) => item.id === model.id);
+                                  return (
+                                    <SelectItem key={model.id} value={model.id} disabled={!ready}>
+                                      {model.name}{ready ? '' : ' (not verified for chat)'}
+                                    </SelectItem>
+                                  );
+                                })}
                               </SelectContent>
                             </Select>
+                          ) : canEnterModelManually ? (
+                            <Input id="model-picker" value={selectedModel} onChange={(e) => setSelectedModel(e.target.value)} placeholder="Enter your custom provider's model ID" className="h-11 bg-muted/20 font-mono" />
                           ) : (
-                            <Input id="model-picker" value={selectedModel} onChange={(e) => setSelectedModel(e.target.value)} placeholder="Type model id (e.g. gpt-4o)" className="h-11 bg-muted/20 font-mono" />
+                            <div role="status" className="rounded-lg border border-border/40 bg-muted/20 p-3 text-sm text-muted-foreground">
+                              {isLoadingModels ? 'Discovering provider models…'
+                                : modelDiscoveryError ? 'Model discovery failed. Refresh to retry; saved model availability has not been verified.'
+                                  : 'No models were reported by this provider.'}
+                            </div>
+                          )}
+                          {modelDiscoveryNotice && (
+                            <p role="status" className="text-xs text-amber-600">{modelDiscoveryNotice}</p>
+                          )}
+                          {modelDiscoveryError && (
+                            <p role="alert" className="text-xs text-destructive">{modelDiscoveryError}</p>
                           )}
                         </div>
                       </div>
@@ -875,9 +1411,9 @@ export default function ModelSettings() {
                             <p className="text-[10px] text-muted-foreground uppercase tracking-wider font-bold">Encrypted Backend Storage</p>
                           </div>
 
-                          {selectedProviderDetails.api_key_configured && (
+                          {canManageRuntime && selectedProviderDetails.api_key_configured && (
                             <div className="flex justify-end">
-                              <Button variant="outline" size="sm" onClick={handleClearApiKey} disabled={isClearingKey} className="h-7 text-[10px] font-bold border-destructive/40 bg-destructive/5 text-destructive hover:bg-destructive/10">
+                              <Button variant="outline" size="sm" onClick={handleClearApiKey} disabled={!canManageRuntime || isClearingKey} className="h-7 text-[10px] font-bold border-destructive/40 bg-destructive/5 text-destructive hover:bg-destructive/10">
                                 Clear Secret
                               </Button>
                             </div>
@@ -887,14 +1423,22 @@ export default function ModelSettings() {
                             <Input
                               id="api-key"
                               type={isEditingApiKey ? "password" : "text"}
-                              value={isEditingApiKey ? apiKey : (selectedProviderDetails.api_key_masked || '')}
-                              readOnly={!isEditingApiKey && selectedProviderDetails.api_key_configured}
+                              autoComplete="new-password"
+                              spellCheck={false}
+                              value={!canManageRuntime
+                                ? (selectedProviderDetails.api_key_configured ? 'Configured by administrator' : '')
+                                : (isEditingApiKey ? apiKey : (selectedProviderDetails.api_key_masked || ''))}
+                              disabled={!canManageRuntime}
+                              readOnly={!canManageRuntime || (!isEditingApiKey && selectedProviderDetails.api_key_configured)}
                               onFocus={() => {
+                                if (!canManageRuntime) return;
                                 setIsEditingApiKey(true);
                                 setApiKey('');
                               }}
                               onChange={(e) => setApiKey(e.target.value)}
-                              placeholder={`Enter ${selectedProviderLabel || selectedProviderDetails.display_name} API Secret...`}
+                              placeholder={canManageRuntime
+                                ? `Enter ${selectedProviderLabel || selectedProviderDetails.display_name} API Secret...`
+                                : 'Administrator-managed credential'}
                               className="h-12 border-border/60 bg-background/50 pr-10 font-mono text-sm leading-relaxed tracking-widest transition-all focus:border-primary/40 focus:ring-primary/10"
                             />
                             <div className="absolute inset-y-0 right-0 flex items-center pr-3 pointer-events-none">
@@ -904,9 +1448,18 @@ export default function ModelSettings() {
                             </div>
                           </div>
 
+                          {canManageRuntime && isEditingApiKey && (
+                            <Button type="button" variant="outline" size="sm" onClick={() => {
+                              setApiKey('');
+                              setIsEditingApiKey(false);
+                            }}>Cancel credential edit</Button>
+                          )}
+                          <p className="break-words text-xs text-muted-foreground">
+                            Auth header: {selectedProviderDetails.api_key_header || 'Authorization'} · Prefix: {selectedProviderDetails.api_key_prefix === '' ? 'None (raw key)' : selectedProviderDetails.api_key_prefix || 'Bearer'}
+                          </p>
                           {apiKeyValidationMessage && (
                             <div className={cn("flex items-center gap-2 text-xs font-medium px-2 py-1.5 rounded-lg border",
-                              apiKeyValidationState === 'valid' ? "bg-emerald-50/10 border-emerald-500/20 text-emerald-600" : "bg-destructive/5 border-destructive/20 text-destructive")}>
+                              apiKeyValidationState === 'valid' ? "bg-emerald-50/10 border-emerald-500/20 text-emerald-600" : apiKeyValidationState === 'invalid' ? "bg-destructive/5 border-destructive/20 text-destructive" : "bg-muted/20 border-border text-muted-foreground")}>
                               <Info className="h-3 w-3 shrink-0" /> {apiKeyValidationMessage}
                             </div>
                           )}
@@ -928,10 +1481,22 @@ export default function ModelSettings() {
                       )}
                     </div>
 
-                  <div className="flex justify-end pt-4">
-                    <Button onClick={handleSave} disabled={isSaving} className="h-11 w-full sm:w-auto px-8 font-bold shadow-lg shadow-primary/20 transition-all hover:scale-[1.02] active:scale-95">
-                      {isSaving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Save className="mr-2 h-5 w-5" />}
-                      Finalize Intelligence Settings
+                  <div className="flex flex-wrap justify-end gap-3 pt-4">
+                    <Button
+                      variant="outline"
+                      onClick={() => void handleSave(false)}
+                      disabled={!canManageRuntime || isSaving}
+                      className="h-11 w-full sm:w-auto"
+                    >
+                      {isSaving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Save className="mr-2 h-4 w-4" />}
+                      Save provider connection
+                    </Button>
+                    <Button
+                      onClick={() => void handleSave(true)}
+                      disabled={!canManageRuntime || isSaving || !canSetWorkspaceDefault}
+                      className="h-11 w-full sm:w-auto px-6 font-semibold"
+                    >
+                      Set as workspace default
                     </Button>
                   </div>
                 </div>
@@ -951,7 +1516,7 @@ export default function ModelSettings() {
                   </div>
                   <div>
                     <CardTitle className="text-sm font-bold uppercase tracking-widest">{selectedProviderLabel || selectedProviderDetails.display_name}</CardTitle>
-                    <p className="text-[10px] text-muted-foreground uppercase font-bold tracking-tight">Active Node Status</p>
+                    <p className="text-[10px] text-muted-foreground uppercase font-bold tracking-tight">Registered provider details</p>
                   </div>
                 </div>
               </CardHeader>
@@ -970,13 +1535,13 @@ export default function ModelSettings() {
                     </div>
                     <div className="flex items-center justify-between text-xs font-semibold">
                       <span className="text-muted-foreground">Auth</span>
-                      <span className={cn("uppercase tracking-widest", selectedProviderDetails.requires_api_key ? "text-amber-600" : "text-emerald-600")}>
-                        {selectedProviderDetails.requires_api_key ? "Restricted" : "Open"}
+                      <span className="max-w-[180px] text-right text-muted-foreground">
+                        {describeProviderAuthentication(selectedProviderDetails)}
                       </span>
                     </div>
                     {selectedProviderDetails.selected_model && (
                       <div className="flex items-center justify-between text-xs font-semibold">
-                        <span className="text-muted-foreground">Active Model</span>
+                        <span className="text-muted-foreground">Saved provider model</span>
                         <span className="max-w-[120px] truncate font-mono text-primary/70">{selectedProviderDetails.selected_model}</span>
                       </div>
                     )}
@@ -998,10 +1563,28 @@ export default function ModelSettings() {
                         <span className="uppercase tracking-widest text-primary/80">{selectedProviderDetails.runtime_engine}</span>
                       </div>
                     )}
+                    {selectedProviderDetails.execution_family && (
+                      <div className="flex items-center justify-between text-xs font-semibold">
+                        <span className="text-muted-foreground">Execution</span>
+                        <span className="tracking-widest text-primary/80">{formatExecutionFamilyLabel(selectedProviderDetails.execution_family)}</span>
+                      </div>
+                    )}
+                    {selectedProviderDetails.adapter_class && (
+                      <div className="flex items-center justify-between text-xs font-semibold">
+                        <span className="text-muted-foreground">Adapter</span>
+                        <span className="max-w-[120px] truncate font-mono text-primary/70">{selectedProviderDetails.adapter_class}</span>
+                      </div>
+                    )}
                     {connectionTarget && (
                       <div className="flex items-center justify-between text-xs font-semibold">
                         <span className="text-muted-foreground">Connection Target</span>
                         <span className="max-w-[120px] truncate font-mono text-[10px] text-primary/70">{connectionTarget}</span>
+                      </div>
+                    )}
+                    {selectedProviderDetails.execution_notes && (
+                      <div className="flex flex-col gap-1 mt-2 p-2 rounded bg-muted/40 border border-border/30">
+                        <span className="text-[10px] font-bold uppercase text-muted-foreground">Execution Notes</span>
+                        <span className="text-[10px] text-muted-foreground leading-tight">{selectedProviderDetails.execution_notes}</span>
                       </div>
                     )}
                     {selectedProviderDetails.degraded_reason && (
@@ -1022,20 +1605,14 @@ export default function ModelSettings() {
                   </div>
                 </div>
 
-                {selectedProviderDetails.docs_url && (
-                  <Button variant="secondary" className="w-full text-xs font-bold gap-2" asChild>
-                    <a href={selectedProviderDetails.docs_url} target="_blank" rel="noreferrer">
-                      Integration Protocol <ExternalLink className="h-3 w-3" />
-                    </a>
-                  </Button>
-                )}
+
               </CardContent>
             </Card>
 
             <Alert className="bg-primary/5 border-primary/20">
               <InfoIcon className="h-4 w-4 !text-primary" />
               <AlertDescription className="text-[10px] font-semibold leading-relaxed text-primary/80">
-                Karen intelligently routes prompts based on your selection. Cloud providers offer greater reasoning capabilities, while Local ensures 100% data sovereignity.
+                Local and cloud connections remain subject to runtime policy. Cloud inference may send selected request data to the authorized external provider.
               </AlertDescription>
             </Alert>
           </div>

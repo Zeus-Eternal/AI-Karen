@@ -1,7 +1,7 @@
 import React, { useMemo } from 'react';
 import Image from 'next/image';
 import {
-  Download,
+  PlugZap,
   ExternalLink,
   GitBranch,
   Hash,
@@ -28,6 +28,8 @@ import { PluginStatusBadge } from './PluginStatusBadge';
 interface PluginCardProps {
   plugin: Plugin;
   onInstall?: (pluginId: string, version?: string) => void;
+  onEnable?: (pluginId: string) => void;
+  onDisable?: (pluginId: string) => void;
   onDetails?: (pluginId: string) => void;
   onDiscover?: (pluginId: string) => void;
   loading?: boolean;
@@ -132,6 +134,8 @@ const getDownloadLabel = (plugin: Plugin): string => {
 export function PluginCard({
   plugin,
   onInstall,
+  onEnable,
+  onDisable,
   onDetails,
   onDiscover,
   loading = false,
@@ -154,7 +158,8 @@ export function PluginCard({
   const ratingCountLabel = getRatingCountLabel(plugin);
   const downloadLabel = getDownloadLabel(plugin);
 
-  const canInstall = plugin.status === 'available' && Boolean(onInstall) && pluginId;
+  const canInstall = (plugin.status === 'available' || plugin.runtime_status === 'disabled') && !plugin.activation_blocked_reason && Boolean(onInstall || onEnable) && pluginId;
+  const canDisable = plugin.status === 'installed' && plugin.runtime_status === 'enabled' && Boolean(onDisable) && pluginId;
   const canOpenDetails = Boolean(onDetails) && pluginId;
   const canDiscover = Boolean(onDiscover) && pluginId;
 
@@ -162,7 +167,18 @@ export function PluginCard({
     event.stopPropagation();
 
     if (canInstall) {
-      onInstall?.(pluginId, cleanString(plugin.version) || undefined);
+      if (plugin.runtime_status === 'disabled' && onEnable) {
+        onEnable(pluginId);
+      } else {
+        onInstall?.(pluginId, cleanString(plugin.version) || undefined);
+      }
+    }
+  };
+
+  const handleDisable = (event: React.MouseEvent<HTMLButtonElement>) => {
+    event.stopPropagation();
+    if (canDisable) {
+      onDisable?.(pluginId);
     }
   };
 
@@ -248,7 +264,7 @@ export function PluginCard({
             </CardDescription>
           </div>
 
-          <PluginStatusBadge status={plugin.status} />
+          <PluginStatusBadge status={plugin.runtime_status === 'disabled' ? 'disabled' : plugin.status} />
         </div>
       </CardHeader>
 
@@ -318,7 +334,7 @@ export function PluginCard({
       </CardContent>
 
       <CardFooter className="flex gap-2 border-t pt-3">
-        {plugin.status === 'available' ? (
+        {plugin.status === 'available' || plugin.runtime_status === 'disabled' ? (
           <>
             <Button
               type="button"
@@ -326,16 +342,19 @@ export function PluginCard({
               className="flex-1"
               onClick={handleInstall}
               disabled={loading || !canInstall}
+              title={plugin.activation_blocked_reason ? 'Plugin activation requires a verified isolated runtime.' : undefined}
             >
-              {loading ? (
+              {plugin.activation_blocked_reason ? (
+                'Isolation required'
+              ) : loading ? (
                 <>
                   <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" />
-                  Installing...
+                  Enabling...
                 </>
               ) : (
                 <>
-                  <Download className="mr-1 h-4 w-4" aria-hidden="true" />
-                  Install
+                  <PlugZap className="mr-1 h-4 w-4" aria-hidden="true" />
+                  Enable
                 </>
               )}
             </Button>
@@ -353,16 +372,29 @@ export function PluginCard({
             )}
           </>
         ) : plugin.status === 'installed' ? (
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="w-full"
-            onClick={(event) => handleDetails(event)}
-            disabled={!canOpenDetails}
-          >
-            Manage
-          </Button>
+          <>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="flex-1"
+              onClick={(event) => handleDetails(event)}
+              disabled={!canOpenDetails}
+            >
+              Manage
+            </Button>
+            {canDisable && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={handleDisable}
+                disabled={loading}
+              >
+                {loading ? 'Disabling...' : 'Disable'}
+              </Button>
+            )}
+          </>
         ) : (
           <Button
             type="button"

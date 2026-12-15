@@ -20,8 +20,8 @@ import random
 import json
 
 from ai_karen_engine.core.services.base import BaseService, ServiceConfig
-from ai_karen_engine.services.database_connection_manager import get_database_manager
-from ai_karen_engine.core.memory.redis_connection_manager import get_redis_manager
+from ai_karen_engine.database.client import get_database_client
+from ai_karen_engine.platform.memory.redis.redis_connection_manager import get_redis_manager
 from ai_karen_engine.services.database.health.checker import DatabaseHealthChecker
 
 
@@ -127,7 +127,7 @@ class DatabaseOptimizationService(BaseService):
         self.alert_thresholds = config.config.get("alert_thresholds", {})
         
         # Service dependencies
-        self.db_manager = get_database_manager()
+        self.db_client = get_database_client()
         self.redis_manager = get_redis_manager()
         self.health_checker = DatabaseHealthChecker()
         
@@ -164,7 +164,7 @@ class DatabaseOptimizationService(BaseService):
         self.logger.info("Initializing Database Optimization Service")
         
         # Initialize dependencies
-        await self.db_manager.initialize()
+        await self.db_client.initialize()
         await self.redis_manager.initialize()
         await self.health_checker.initialize()
         
@@ -211,7 +211,7 @@ class DatabaseOptimizationService(BaseService):
                 return False
             
             # Check database connectivity
-            return await self.db_manager.async_health_check()
+            return await self.db_client.async_health_check()
         except Exception as e:
             self.logger.error(f"Health check failed: {e}")
             return False
@@ -258,18 +258,13 @@ class DatabaseOptimizationService(BaseService):
             if redis_metrics:
                 self.metrics_history.append(redis_metrics)
             
-            # Get Milvus metrics (if available)
-            milvus_metrics = await self._collect_milvus_metrics()
-            if milvus_metrics:
-                self.metrics_history.append(milvus_metrics)
-            
         except Exception as e:
             self.logger.error(f"Error collecting metrics: {e}")
     
     async def _collect_database_metrics(self) -> Optional[ConnectionPoolMetrics]:
         """Collect PostgreSQL connection pool metrics."""
         try:
-            pool_info = self.db_manager._get_pool_metrics()
+            pool_info = self.db_client._get_pool_metrics()
             
             if not pool_info.get("sync_pool"):
                 return None
@@ -284,7 +279,7 @@ class DatabaseOptimizationService(BaseService):
             
             # Test connection performance
             start_time = time.time()
-            connection_successful = await self.db_manager.async_health_check()
+            connection_successful = await self.db_client.async_health_check()
             connection_time_ms = (time.time() - start_time) * 1000
             
             return ConnectionPoolMetrics(
@@ -334,30 +329,6 @@ class DatabaseOptimizationService(BaseService):
             
         except Exception as e:
             self.logger.error(f"Error collecting Redis metrics: {e}")
-            return None
-    
-    async def _collect_milvus_metrics(self) -> Optional[ConnectionPoolMetrics]:
-        """Collect Milvus connection metrics."""
-        try:
-            # This would be implemented based on Milvus client capabilities
-            # For now, return basic metrics
-            return ConnectionPoolMetrics(
-                timestamp=datetime.now(timezone.utc),
-                database_name="milvus",
-                pool_size=1,  # Milvus typically uses single connection
-                active_connections=1,
-                idle_connections=0,
-                overflow_connections=0,
-                failed_connections=0,
-                avg_connection_time_ms=0,
-                max_connection_time_ms=0,
-                total_queries=0,
-                slow_queries=0,
-                connection_errors=[]
-            )
-            
-        except Exception as e:
-            self.logger.error(f"Error collecting Milvus metrics: {e}")
             return None
     
     async def _check_alerts(self) -> None:

@@ -1,4 +1,9 @@
-"""Memory retrieval package."""
+"""Canonical memory retrieval package.
+
+NeuroRecall is the production recall authority. Retrieval helpers in this
+package are strategy components and dependency-injected candidate sources, not
+independent public recall runtimes.
+"""
 
 from .curated_recall import (
     CURATED_MEMORY_KIND,
@@ -7,53 +12,25 @@ from .curated_recall import (
     filter_curated_memories,
     is_curated_memory_metadata,
 )
-from .np_memory import load_jsonl, extract_pairs, embed_texts, retrieve
-from .retrieval_router import get_retrieval_router, HybridRetrievalRouter
-from .recall_manager import (
-    EmbeddingClient,
-    InMemoryStore,
-    RecallItem,
-    RecallManager,
-    RecallManagerConfig,
-    RecallNamespace,
-    RecallPayload,
-    RecallPriority,
-    RecallQuery,
+from .neuro_recall import (
+    NeuroRecall,
+    RecallRequest,
     RecallResult,
-    RecallStats,
-    RecallStatus,
-    RecallType,
-    RecallVisibility,
-    Reranker,
-    build_default_manager,
+    RecallRetriever,
+    RecallScopeError,
 )
+from .retrieval_router import HybridRetrievalRouter
 
 __all__ = [
     "CURATED_MEMORY_KIND",
     "DEFAULT_CURATED_MEMORY_CLASSES",
+    "HybridRetrievalRouter",
+    "NeuroRecall",
+    "RecallRequest",
+    "RecallResult",
+    "RecallRetriever",
+    "RecallScopeError",
     "build_curated_metadata_filter",
     "filter_curated_memories",
     "is_curated_memory_metadata",
-    "load_jsonl",
-    "extract_pairs",
-    "embed_texts",
-    "retrieve",
-    "get_retrieval_router",
-    "HybridRetrievalRouter",
-    "EmbeddingClient",
-    "InMemoryStore",
-    "RecallItem",
-    "RecallManager",
-    "RecallManagerConfig",
-    "RecallNamespace",
-    "RecallPayload",
-    "RecallPriority",
-    "RecallQuery",
-    "RecallResult",
-    "RecallStats",
-    "RecallStatus",
-    "RecallType",
-    "RecallVisibility",
-    "Reranker",
-    "build_default_manager",
 ]

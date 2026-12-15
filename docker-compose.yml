@@ -1,75 +1,19 @@
 # docker-compose.yml
+#
+# GPU mode (default):
+#   docker compose up
+#
+# CPU-only mode (WSL2 without NVIDIA Container Toolkit):
+#   docker compose -f docker-compose.yml -f docker-compose.cpu.yml up
+#
+# Observability mode:
+#   docker compose --profile observability up
+#
+# WSL2 NVIDIA setup:
+#   powershell -ExecutionPolicy Bypass -File scripts/setup_wsl2_nvidia.ps1
+#   Or from inside WSL: sudo bash scripts/setup_wsl2_nvidia.sh
+#
 services:
-
-  # ──────────────────────────────────────────────────────────────────────
-  # PostgreSQL
-  # ──────────────────────────────────────────────────────────────────────
-  postgres:
-    container_name: ai-karen-postgres
-    image: postgres:15-alpine
-    restart: unless-stopped
-    env_file:
-      - .env
-    environment:
-      POSTGRES_USER:    ${POSTGRES_USER}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
-      POSTGRES_DB:      ${POSTGRES_DB}
-    ports:
-      - "${POSTGRES_PORT:-5433}:5432"
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-      - ./data/migrations/postgres:/docker-entrypoint-initdb.d
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB:-postgres}"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-    deploy:
-      resources:
-        limits:
-          memory: 4G
-          cpus: '2.0'
-        reservations:
-          memory: 1G
-          cpus: '0.5'
-    networks:
-      - ai-karen-net
-
-  # ──────────────────────────────────────────────────────────────────────
-  # Elasticsearch
-  # ──────────────────────────────────────────────────────────────────────
-  elasticsearch:
-    container_name: ai-karen-elasticsearch
-    image: docker.elastic.co/elasticsearch/elasticsearch:8.9.0
-    restart: unless-stopped
-    environment:
-      - discovery.type=single-node
-      - xpack.security.enabled=false
-      - "ES_JAVA_OPTS=-Xms2g -Xmx2g"
-      # Disk watermark settings to prevent cluster issues
-      - cluster.routing.allocation.disk.threshold_enabled=true
-      - cluster.routing.allocation.disk.watermark.low=85%
-      - cluster.routing.allocation.disk.watermark.high=90%
-      - cluster.routing.allocation.disk.watermark.flood_stage=95%
-    ports:
-      - "9200:9200"
-    volumes:
-      - es_data:/usr/share/elasticsearch/data
-    healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:9200/_cluster/health || exit 1"]
-      interval: 30s
-      timeout: 10s
-      retries: 5
-    deploy:
-      resources:
-        limits:
-          memory: 4G
-          cpus: '2.0'
-        reservations:
-          memory: 2G
-          cpus: '1.0'
-    networks:
-      - ai-karen-net
 
   # ──────────────────────────────────────────────────────────────────────
   # Redis
@@ -104,357 +48,69 @@ services:
       - ai-karen-net
 
   # ──────────────────────────────────────────────────────────────────────
-  # Milvus Dependencies: Etcd
+  # SearXNG Local Search Aggregator
   # ──────────────────────────────────────────────────────────────────────
-  milvus-etcd:
-    container_name: ai-karen-milvus-etcd
-    image: quay.io/coreos/etcd:v3.5.5
+  searxng:
+    container_name: ai-karen-searxng
+    image: ${SEARXNG_IMAGE:-searxng/searxng:latest}
     restart: unless-stopped
-    command: >
-      sh -c "
-        chmod 700 /etcd 2>/dev/null || true &&
-        etcd --config-file /etc/etcd/etcd.conf.yml
-      "
+    ports:
+      - "127.0.0.1:${SEARXNG_PORT:-8088}:8080"
     volumes:
-      - etcd_data:/etcd
-      - ./docker/etcd.conf.yml:/etc/etcd/etcd.conf.yml:ro
+      - ./docker/searxng:/etc/searxng:ro
+    environment:
+      - SEARXNG_BASE_URL=http://localhost:8088/
     healthcheck:
-      test: ["CMD-SHELL", "etcdctl endpoint health"]
-      interval: 30s
-      timeout: 20s
-      retries: 3
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
     deploy:
       resources:
         limits:
           memory: 1G
-          cpus: '0.5'
-        reservations:
-          memory: 256M
-          cpus: '0.25'
-    networks:
-      - ai-karen-net
-
-  # ──────────────────────────────────────────────────────────────────────
-  # Milvus Dependencies: MinIO
-  # ──────────────────────────────────────────────────────────────────────
-  milvus-minio:
-    container_name: ai-karen-minio
-    image: minio/minio:latest
-    restart: unless-stopped
-    env_file:
-      - .env
-    environment:
-      # Use the new MinIO environment variables
-      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
-    command: minio server /data --console-address ":9001"
-    ports:
-      - "9000:9000"   # MinIO API
-      - "9001:9001"   # Console
-    volumes:
-      - minio_data:/data
-    healthcheck:
-      test: ["CMD-SHELL", "curl -fsSL http://localhost:9000/minio/health/live || exit 1"]
-      interval: 30s
-      timeout: 20s
-      retries: 3
-    deploy:
-      resources:
-        limits:
-          memory: 2G
           cpus: '1.0'
         reservations:
-          memory: 512M
-          cpus: '0.5'
+          memory: 256M
+          cpus: '0.1'
     networks:
       - ai-karen-net
 
-  # ──────────────────────────────────────────────────────────────────────
-  # Milvus Vector DB (Standalone)
-  # ──────────────────────────────────────────────────────────────────────
-  milvus:
-    container_name: ai-karen-milvus
-    image: milvusdb/milvus:v2.4.8
+  # Opt-in governed training worker. Shares the canonical registry with the API.
+  # Enable with: docker compose --profile training-worker up -d training-worker
+  training-worker:
+    build:
+      context: .
+      target: app
+      args:
+        PROFILE: training-peft
+    profiles:
+      - training-worker
     restart: unless-stopped
-    # Explicitly run Milvus in standalone mode (prevents tini from running without a child)
-    command: ["milvus", "run", "standalone"]
-    depends_on:
-      milvus-etcd:
-        condition: service_healthy
-      milvus-minio:
-        condition: service_healthy
     env_file:
       - .env
     environment:
-      ETCD_ENDPOINTS:           milvus-etcd:2379
-      MINIO_ADDRESS:            milvus-minio:9000
-      MINIO_ACCESS_KEY_ID:      ${MINIO_ACCESS_KEY}
-      MINIO_SECRET_ACCESS_KEY:  ${MINIO_SECRET_KEY}
-      DEPLOY_MODE:              standalone
-      # Add environment variables to clean stale metadata and data
-      CLEAN_STALE_META:         "true"
-      # Enable standalone mode explicitly
-      STANDALONE:              "true"
-      # Enable all components
-      ENABLE_ROOTCOORD:         "true"
-      ENABLE_QUERYCOORD:        "true"
-      ENABLE_DATACOORD:        "true"
-      ENABLE_INDEXCOORD:        "true"
-      ENABLE_QUERYNODE:         "true"
-      ENABLE_PROXY:            "true"
-      # Session management settings to prevent shutdowns
-      SESSION_TTL:             "60"
-      SESSION_KEEPALIVE_INTERVAL: "10"
-      SESSION_KEEPALIVE_TIMEOUT: "5"
-      # Graceful shutdown settings
-      GRACEFUL_STOP_TIMEOUT:   "60"
-    ports:
-      - "19531:19530"   # gRPC API (changed from 19530 to avoid conflict)
-      - "9091:9091"     # HTTP (health)
-      - "19121:19121"   # Prometheus exporter
-      - "30001:30001"   # RootCoord
-      - "30002:30002"   # DataCoord
-      - "30003:30003"   # QueryCoord
-      - "21123:21123"   # QueryNode (added to fix connectivity issues)
-      - "21124:21124"   # DataNode (added to fix port conflict)
+      PYTHONPATH: "/app:/app/src"
+      KAREN_TRAINING_WORKER_TENANT: "${KAREN_TRAINING_WORKER_TENANT:-}"
+      KAREN_DATABASE_RECOVERY_MODE: "${KAREN_DATABASE_RECOVERY_MODE-normal}"
     volumes:
-      - milvus_data:/var/lib/milvus
-      - ./docker/milvus.yaml:/milvus/configs/milvus.yaml:ro  # Mount custom configuration
-    healthcheck:
-      test: ["CMD-SHELL", "timeout 10s bash -c '</dev/tcp/localhost/19531' || exit 1"]
-      interval: 30s
-      timeout: 15s
-      retries: 10
-      start_period: 600s  # Increased from 300s to allow more time for initialization
-    deploy:
-      resources:
-        limits:
-          memory: 4G      # Increased memory limit
-          cpus: '2.0'     # Increased CPU limit
-        reservations:
-          memory: 2G      # Increased memory reservation
-          cpus: '1.0'     # Increased CPU reservation
+      - "./models:/app/models:rw"
+    command: ["python", "-m", "ai_karen_engine.core.intelligence.ml.training.worker_service"]
     networks:
       - ai-karen-net
 
-  # ──────────────────────────────────────────────────────────────────────
-  # Local GGUF Server (OPTIONAL - only starts with --profile local-gguf)
-  # Download model first: see models/local-gguf/README.md
-  # ──────────────────────────────────────────────────────────────────────
-  local-gguf:
-    container_name: ai-karen-local-gguf
-    build:
-      context: .
-      dockerfile: Dockerfile
-      args:
-        PROFILE: runtime-perf
-    restart: unless-stopped
-    profiles:
-      - local-gguf
-    deploy:
-      resources:
-        limits:
-          memory: 4G
-          cpus: '4.0'
-        reservations:
-          memory: 2G
-          cpus: '2.0'
-    ports:
-      - "8080:8080"
-    volumes:
-      - ./models:/models
-      - ./src:/app/src
-    environment:
-      NVIDIA_VISIBLE_DEVICES: "${NVIDIA_VISIBLE_DEVICES:-all}"
-      NVIDIA_DRIVER_CAPABILITIES: "${NVIDIA_DRIVER_CAPABILITIES:-compute,utility}"
-      KARI_MODEL_PATH: /models/local-gguf/Phi-3-mini-4k-instruct-q4.gguf
-      KARI_MODEL_NAME: Phi-3-mini-4k-instruct-q4.gguf
-    command: ["python", "-m", "ai_karen_engine.inference.local_gguf_server"]
-    healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:8080/health || exit 1"]
-      interval: 30s
-      timeout: 10s
-      retries: 5
-      start_period: 120s
-    networks:
-      - ai-karen-net
 
   # ──────────────────────────────────────────────────────────────────────
   # vLLM OpenAI-compatible inference server
-  # Included in the default stack so `docker compose up` pulls and starts it.
-  # ──────────────────────────────────────────────────────────────────────
-  # ──────────────────────────────────────────────────────────────────────
-  # vLLM OpenAI-compatible inference server (OPTIONAL)
-  # Starts only with --profile vllm
-  # Requires NVIDIA Container Toolkit for GPU access
-  # ──────────────────────────────────────────────────────────────────────
-  vllm:
-    image: ${VLLM_IMAGE:-vllm/vllm-openai:v0.6.6}
-    container_name: ai-karen-vllm
-    ipc: host
-    restart: unless-stopped
-    profiles:
-      - vllm
-    ports:
-      - "${KAREN_BUILTIN_VLLM_HOST_PORT:-8001}:8000"
-    environment:
-      HF_HOME: /models/huggingface
-      HUGGING_FACE_HUB_TOKEN: "${HUGGING_FACE_HUB_TOKEN:-}"
-      VLLM_ENABLE_CUDA_COMPATIBILITY: "${VLLM_ENABLE_CUDA_COMPATIBILITY:-0}"
-      NVIDIA_VISIBLE_DEVICES: "${NVIDIA_VISIBLE_DEVICES:-all}"
-      NVIDIA_DRIVER_CAPABILITIES: "${NVIDIA_DRIVER_CAPABILITIES:-compute,utility}"
-      CUDA_VISIBLE_DEVICES: "${CUDA_VISIBLE_DEVICES:-0}"
-    volumes:
-      - ./models:/models
-    command:
-      - --host
-      - 0.0.0.0
-      - --port
-      - "8000"
-      - --model
-      - ${KAREN_BUILTIN_VLLM_MODEL_ID:-/models/transformers/gpt2}
-      - --served-model-name
-      - ${KAREN_BUILTIN_VLLM_SERVED_MODEL_NAME:-auto}
-      - --device
-      - ${KAREN_BUILTIN_VLLM_DEVICE:-cuda}
-      - --dtype
-      - ${KAREN_BUILTIN_VLLM_DTYPE:-float16}
-      - --gpu-memory-utilization
-      - ${KAREN_BUILTIN_VLLM_GPU_MEMORY_UTILIZATION:-0.80}
-      - --max-model-len
-      - ${KAREN_BUILTIN_VLLM_MAX_MODEL_LEN:-1024}
-      - --generation-config
-      - ${KAREN_BUILTIN_VLLM_GENERATION_CONFIG:-auto}
-    deploy:
-      resources:
-        limits:
-          memory: 12G
-          cpus: '4.0'
-        reservations:
-          memory: 4G
-          cpus: '2.0'
-          devices:
-            - driver: nvidia
-              count: 1
-              capabilities:
-                - gpu
-    healthcheck:
-      test:
-        - CMD-SHELL
-        - python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"
-      interval: 30s
-      timeout: 10s
-      retries: 10
-      start_period: 240s
-    networks:
-      - ai-karen-net
-
-  # ──────────────────────────────────────────────────────────────────────
-  # vLLM CPU fallback server (OPTIONAL)
-  # Starts only with --profile vllm-cpu
-  # Uses the same network alias as vllm so the API can keep http://vllm:8000/v1.
-  # Do not run vllm and vllm-cpu at the same time.
-  # ──────────────────────────────────────────────────────────────────────
-  vllm-cpu:
-    image: ${VLLM_IMAGE:-vllm/vllm-openai:v0.6.6}
-    container_name: ai-karen-vllm-cpu
-    ipc: host
-    restart: unless-stopped
-    profiles:
-      - vllm-cpu
-    ports:
-      - "${KAREN_BUILTIN_VLLM_HOST_PORT:-8001}:8000"
-    environment:
-      HF_HOME: /models/huggingface
-      HUGGING_FACE_HUB_TOKEN: "${HUGGING_FACE_HUB_TOKEN:-}"
-      VLLM_TARGET_DEVICE: "${KAREN_BUILTIN_VLLM_CPU_TARGET_DEVICE:-cpu}"
-      VLLM_CPU_KVCACHE_SPACE: "${VLLM_CPU_KVCACHE_SPACE:-8}"
-      VLLM_CPU_NUM_OF_RESERVED_CPU: "${VLLM_CPU_NUM_OF_RESERVED_CPU:-1}"
-    volumes:
-      - ./models:/models
-    command:
-      - --host
-      - 0.0.0.0
-      - --port
-      - "8000"
-      - --model
-      - ${KAREN_BUILTIN_VLLM_MODEL_ID:-/models/transformers/gpt2}
-      - --served-model-name
-      - ${KAREN_BUILTIN_VLLM_SERVED_MODEL_NAME:-auto}
-      - --device
-      - cpu
-      - --worker-cls
-      - ${KAREN_BUILTIN_VLLM_CPU_WORKER_CLS:-vllm.worker.cpu_worker.CPUWorker}
-      - --dtype
-      - ${KAREN_BUILTIN_VLLM_CPU_DTYPE:-float32}
-      - --max-model-len
-      - ${KAREN_BUILTIN_VLLM_MAX_MODEL_LEN:-1024}
-      - --block-size
-      - ${KAREN_BUILTIN_VLLM_CPU_BLOCK_SIZE:-16}
-      - --generation-config
-      - ${KAREN_BUILTIN_VLLM_GENERATION_CONFIG:-auto}
-      - --disable-async-output-proc
-    deploy:
-      resources:
-        limits:
-          memory: 8G
-          cpus: '4.0'
-        reservations:
-          memory: 2G
-          cpus: '1.0'
-    healthcheck:
-      test:
-        - CMD-SHELL
-        - python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"
-      interval: 30s
-      timeout: 10s
-      retries: 10
-      start_period: 240s
-    networks:
-      ai-karen-net:
-        aliases:
-          - vllm
-
-  # ──────────────────────────────────────────────────────────────────────
-  # Ollama (OPTIONAL - recommended local model path for Docker installs)
-  # Starts only with --profile ollama
-  # ──────────────────────────────────────────────────────────────────────
-  ollama:
-    container_name: ai-karen-ollama
-    image: ollama/ollama:latest
-    restart: unless-stopped
-    profiles:
-      - ollama
-    ports:
-      - "11434:11434"
-    volumes:
-      - ./models/ollama:/root/.ollama
-    environment:
-      OLLAMA_HOST: "0.0.0.0:11434"
-      NVIDIA_VISIBLE_DEVICES: "${NVIDIA_VISIBLE_DEVICES:-all}"
-      NVIDIA_DRIVER_CAPABILITIES: "${NVIDIA_DRIVER_CAPABILITIES:-compute,utility}"
-    healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://localhost:11434/api/tags >/dev/null || exit 1"]
-      interval: 30s
-      timeout: 10s
-      retries: 10
-      start_period: 30s
-    deploy:
-      resources:
-        limits:
-          memory: 12G
-        reservations:
-          memory: 2G
-    networks:
-      - ai-karen-net
-
   # ──────────────────────────────────────────────────────────────────────
   # Prometheus Monitoring
   # ──────────────────────────────────────────────────────────────────────
   prometheus:
     container_name: ai-karen-prometheus
-    image: prom/prometheus:latest
+    image: ${PROMETHEUS_IMAGE:-prom/prometheus:v2.47.0}
     restart: unless-stopped
+    profiles:
+      - observability
     volumes:
       - ./config_assets/monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
       - ./config_assets/monitoring/alerts/alert_rules.yml:/etc/prometheus/alert_rules.yml
@@ -490,10 +146,12 @@ services:
   # ──────────────────────────────────────────────────────────────────────
   grafana:
     container_name: ai-karen-grafana
-    image: grafana/grafana:9.5.2
+    image: ${GRAFANA_IMAGE:-grafana/grafana:9.5.2}
     restart: unless-stopped
+    profiles:
+      - observability
     environment:
-      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:-admin}
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD}
       - GF_PROVISIONING_PATH=/etc/grafana/provisioning
       - GF_USERS_ALLOW_SIGN_UP=false
       - GF_AUTH_ANONYMOUS_ENABLED=false
@@ -506,8 +164,6 @@ services:
       - ./config_assets/monitoring/grafana/provisioning/grafana_datasources.yml:/etc/grafana/provisioning/datasources/datasources.yml:ro
     depends_on:
       prometheus:
-        condition: service_healthy
-      elasticsearch:
         condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "wget --quiet --tries=1 --spider http://localhost:3000/api/health || exit 1"]
@@ -541,13 +197,13 @@ services:
       - .env
     environment:
       # Runtime mode for production-like behavior
-      ENVIRONMENT: "production"
-      DEBUG: "false"
+      ENVIRONMENT: "development"
+      DEBUG: "true"
       AUTH_MODE: "hybrid"
       # Set PYTHONPATH to include src directory for proper module imports
-      PYTHONPATH: "/app:/app/src:$PYTHONPATH"
+      PYTHONPATH: "/app:/app/src"
       # Do not skip production-style initialization
-      KARI_FAST_STARTUP: "false"
+      KARI_FAST_STARTUP: "true"
       WARMUP_LLM: "false"
       # Disable deferred router wiring to ensure auth routes are loaded
       KARI_DEFER_ROUTER_WIRING: "false"
@@ -577,6 +233,9 @@ services:
       REDIS_HOST: "redis"
       REDIS_PORT: "6379"
 
+      # SearXNG local search aggregator
+      SEARXNG_URL: "${SEARXNG_URL:-http://searxng:8080}"
+
       # Recommended hardening for production
       ENABLE_SECURITY_ANALYSIS: "true"
       AUTH_ENABLE_RATE_LIMITING: "true"
@@ -586,30 +245,19 @@ services:
       KARI_SKIP_AUTO_INIT: "false"
       ALLOW_PUBLIC_COPILOT: "${ALLOW_PUBLIC_COPILOT:-false}"
 
-      # Use service hostnames for in-network connectivity
-      DATABASE_URL: "postgresql://karen_user:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}"
-      POSTGRES_URL: "postgresql+asyncpg://karen_user:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}"
-      AUTH_DATABASE_URL: "postgresql+asyncpg://karen_user:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}"
-      DB_HOST: "postgres"
-      DB_PORT: "5432"
-      DB_USER: "${POSTGRES_USER}"
-      DB_PASSWORD: "${POSTGRES_PASSWORD}"
-      DB_NAME: "${POSTGRES_DB}"
-      ELASTICSEARCH_HOST: "elasticsearch"
-      ELASTICSEARCH_PORT: "9200"
-      MILVUS_HOST: "milvus"
-      MILVUS_PORT: "19531"
-      VECTOR_DB_HOST: "milvus"
-      VECTOR_DB_PORT: "19531"
-      # Enable/disable database services (set to false for faster development)
-      KARI_ENABLE_VECTOR_DB: "true"  # Milvus vector database
-      KARI_ENABLE_ELASTICSEARCH: "true"  # Elasticsearch for document search
-      KARI_ENABLE_DUCKDB: "true"  # DuckDB for local analytics
-      # Wait for Milvus to report healthy before enabling vector features (seconds)
-      MILVUS_HEALTH_WAIT_SECONDS: "180"
-      MILVUS_HEALTH_HOST: "milvus"
-      MILVUS_HEALTH_PORT: "9091"
-      MILVUS_HEALTH_PATH: "/healthz"
+      # Preserve an explicit empty/invalid mode for the runtime to reject.
+      KAREN_DATABASE_RECOVERY_MODE: "${KAREN_DATABASE_RECOVERY_MODE-normal}"
+      # Canonical database: explicit operator-owned Supabase connection.
+      # The local startup preflight validates one effective identity across
+      # synchronous, async and legacy DB_* settings before any containers start.
+      DATABASE_URL: "${DATABASE_URL:?Set DATABASE_URL to the reachable canonical Supabase PostgreSQL URL in .env}"
+      POSTGRES_URL: "${POSTGRES_URL:?Set POSTGRES_URL to its asyncpg equivalent in .env}"
+      AUTH_DATABASE_URL: "${AUTH_DATABASE_URL:?Set AUTH_DATABASE_URL to the same asyncpg database in .env}"
+      DB_HOST: "${DB_HOST:?Set DB_HOST to the canonical PostgreSQL host reachable from Docker}"
+      DB_PORT: "${DB_PORT:?Set DB_PORT to the canonical PostgreSQL port}"
+      DB_USER: "${DB_USER:?Set DB_USER to the canonical PostgreSQL user}"
+      DB_PASSWORD: "${DATABASE_PASSWORD:?Set DATABASE_PASSWORD in .env for the canonical PostgreSQL identity}"
+      DB_NAME: "${DB_NAME:?Set DB_NAME to the canonical PostgreSQL database}"
       
       # --- Authentication hardening & monitoring ---
       AUTH_RATE_LIMIT_STORAGE: "redis"
@@ -634,15 +282,20 @@ services:
       AUTH_ENABLE_SESSION_VALIDATION: "false"
       # NLP startup tuning: avoid spaCy download on boot in dev
       SPACY_DOWNLOAD_MISSING: "false"
-      # Transformers offline to avoid model downloads on startup
+      # Transformers offline to avoid implicit model downloads on startup.
+      # Runtime loaders read from local install paths only.
       TRANSFORMERS_OFFLINE: "true"
       TRANSFORMERS_CACHE_DIR: "./models/transformers"
-      HF_HUB_OFFLINE: "1"
+      # The Hub client must stay ONLINE: the Model Downloads control plane
+      # (first-run recommendations, license verification, snapshot downloads)
+      # uses huggingface_hub directly. HF_HUB_OFFLINE=1 makes every metadata
+      # request fail with OfflineModeIsEnabled before touching the network.
+      HF_HUB_OFFLINE: "0"
       TOKENIZERS_PARALLELISM: "false"
       # Additional offline settings for sentence-transformers
       HF_DATASETS_OFFLINE: "1"
       SENTENCE_TRANSFORMERS_OFFLINE: "true"
-      DISABLE_HUGGINGFACE_HUB: "1"
+      DISABLE_HUGGINGFACE_HUB: "0"
       # Enable heavy NLP helpers (DistilBERT, spaCy, etc.)
       KARI_ENABLE_DEGRADED_HELPERS: "1"
       # Model Orchestrator Plugin Configuration
@@ -657,7 +310,7 @@ services:
       # Default to a host-installed Ollama reachable through Docker's host gateway.
       # If you run the optional in-stack Ollama service, override this to
       # http://ollama:11434 instead.
-      OLLAMA_BASE_URL: "${OLLAMA_BASE_URL:-http://host.docker.internal:11434}"
+      OLLAMA_BASE_URL: "${OLLAMA_BASE_URL:-http://host.docker.internal:11434/v1}"
       KAREN_BUILTIN_VLLM_ENABLED: "${KAREN_BUILTIN_VLLM_ENABLED:-true}"
       KAREN_BUILTIN_VLLM_BASE_URL: "${KAREN_BUILTIN_VLLM_BASE_URL:-http://vllm:8000/v1}"
       KAREN_BUILTIN_VLLM_HEALTH_URL: "${KAREN_BUILTIN_VLLM_HEALTH_URL:-http://vllm:8000/health}"
@@ -675,7 +328,7 @@ services:
     command:
       - sh
       - -c
-      - "uvicorn server.app:create_app --factory --host 0.0.0.0 --port 8000 --loop uvloop --http httptools"
+      - "python -m uvicorn ai_karen_engine.app:create_app --factory --host 0.0.0.0 --port 8000 --loop uvloop --http httptools"
     volumes:
       # Bind-mount project into the container so the runtime sees the source files
       # NOTE: must be writable so Docker can create mountpoints under /app (for example /app/backups)
@@ -695,19 +348,11 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
-      postgres:
-        condition: service_healthy
-      elasticsearch:
-        condition: service_healthy
       redis:
         condition: service_healthy
-      milvus:
-        condition: service_healthy
-      prometheus:
-        condition: service_started
     healthcheck:
       # Check simple /health 200 (binds quickly with fast startup)
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/health || exit 1"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/health/live || exit 1"]
       interval: 15s
       timeout: 10s
       retries: 20
@@ -722,9 +367,6 @@ services:
         reservations:
           memory: 2G      # Reserve 2GB minimum
           cpus: '2.0'     # Reserve 2 CPU cores
-          devices:
-            - driver: nvidia
-              capabilities: [gpu]
     networks:
       - ai-karen-net
 
@@ -733,7 +375,7 @@ services:
   # ────────────────────────────────────────────────────────────────────
   web:
     container_name: ai-karen-web
-    image: node:20-bullseye
+    image: node:22-bookworm
     working_dir: /app
     env_file:
       - .env
@@ -766,11 +408,18 @@ services:
     command: >
       sh -c "
         npm config set loglevel error &&
-        if [ -f /app/node_modules/.install_complete ]; then
-          echo 'Skipping npm install (already populated)';
+        lock_sha=$$(sha256sum /app/package-lock.json | cut -d ' ' -f1) &&
+        node_major=$$(node -p 'process.versions.node.split(/[.]/)[0]') &&
+        node_abi=$$(node -p 'process.versions.modules') &&
+        install_fingerprint=\"$${lock_sha}:node$${node_major}:abi$${node_abi}\" &&
+        cached_fingerprint=$$(cat /app/node_modules/.install_dependency_fingerprint 2>/dev/null || true) &&
+        if [ -n \"$$lock_sha\" ] && [ \"$$install_fingerprint\" = \"$$cached_fingerprint\" ] &&
+           node -e \"const p=require('@copilotkit/react-core/package.json'); if(p.version!=='1.79.1') process.exit(1);\"; then
+          echo 'Using npm dependencies verified against lock and Node runtime ABI';
         else
+          echo 'Dependency lock, Node runtime, or SDK changed; refreshing npm dependencies';
           npm ci --cache /root/.npm --prefer-offline --no-audit &&
-          touch /app/node_modules/.install_complete;
+          printf '%s\\n' \"$$install_fingerprint\" > /app/node_modules/.install_dependency_fingerprint;
         fi &&
         npm run dev -- --hostname 0.0.0.0 --port 8010
       "
@@ -785,8 +434,6 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-      postgres:
-        condition: service_healthy
     networks:
       - ai-karen-net
 
@@ -794,29 +441,17 @@ services:
 # Named Volumes
 # ──────────────────────────────────────────────────────────────────────
 volumes:
-  postgres_data:
-    driver: local
-  es_data:
-    driver: local
   redis_data:
-    driver: local
-  etcd_data:
-    driver: local
-  minio_data:
-    driver: local
-  milvus_data:
-    driver: local
-  web_node_modules:
     driver: local
   web_next_cache:
     driver: local
   web_npm_cache:
     driver: local
+  web_node_modules:
+    driver: local
   grafana_data:
     driver: local
   prometheus_data:
-    driver: local
-  models_data:
     driver: local
   logs_data:
     driver: local

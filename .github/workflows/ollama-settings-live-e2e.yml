@@ -1,0 +1,413 @@
+name: Ollama Settings Live E2E
+
+on:
+  workflow_dispatch:
+    inputs:
+      reviewed_candidate_elicitation:
+        description: Condition the selected diagnostic on reviewed copying (not independent reasoning)
+        type: boolean
+        default: false
+      compact_comparison:
+        description: "Run isolated compact assessment comparison in addition to mandatory acceptance"
+        type: boolean
+        default: false
+      formalization_comparison:
+        description: "Run isolated original-generation formalization diagnostic in addition to mandatory acceptance"
+        type: boolean
+        default: false
+      native_scheduling_comparison:
+        description: Run isolated scheduling and structured-cost native diagnostics
+        type: boolean
+        default: false
+      native_diagnostic_model:
+        description: Representative model for isolated native diagnostics only
+        type: choice
+        options: [reference, "llama3.2:3b", "gemma3:4b", "mistral:7b-instruct"]
+        default: reference
+      native_model_terms_reviewed:
+        description: Confirm selected nonreference model terms and runner capacity were reviewed
+        type: boolean
+        default: false
+      native_diagnostic_mode:
+        description: Select isolated native diagnostic comparison
+        type: choice
+        options: [combined, scheduling, envelope-cost, semantic-compact, semantic-formalization, semantic-formalization-compact, semantic-transfer-compact, semantic-transfer-typed]
+        default: combined
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "scripts/ci/ollama_settings_live_proof.py"
+      - "scripts/ci/ollama_live_cancellation_probe.py"
+      - "scripts/ci/ollama_native_scheduling_comparison.sh"
+      - "scripts/ci/verification_strategy_pair_live_proof.py"
+      - "scripts/ci/premise_calibration_inventory.py"
+      - "scripts/ci/reviewed_formalization.py"
+      - "scripts/ci/compare_native_transfer_evidence.py"
+      - "scripts/ci/verification_strategy_durable_live_proof.py"
+      - "tests/core/runtime/test_verification_strategy_durable_live_proof.py"
+      - "tests/core/runtime/test_verification_strategy_pair_live_proof.py"
+      - "tests/ci/test_ollama_revision_workflow.py"
+      - "scripts/ci/production-first-boot-smoke.sh"
+      - "src/ai_karen_engine/api_routes/models/settings.py"
+      - "src/ai_karen_engine/api_routes/models/runtime_api.py"
+      - "src/ai_karen_engine/core/model_runtime/**"
+      - "src/ai_karen_engine/config/provider_execution_resolver.py"
+      - "src/ai_karen_engine/config/llm_provider_config.py"
+      - "requirements/ci/ollama-probe.txt"
+      - "requirements/ci/base.txt"
+      - "src/ai_karen_engine/core/runtime/**"
+      - "src/ai_karen_engine/core/reasoning/**"
+      - "tests/core/reasoning/**"
+      - "tests/core/runtime/test_reasoning_provider_synthesis.py"
+      - "src/ai_karen_engine/core/expression/**"
+      - "src/ai_karen_engine/services/response/**"
+      - "src/ai_karen_engine/core/memory/signals/memory_signal_extractor.py"
+      - "tests/core/memory/test_signal_pipeline_async.py"
+      - "src/ai_karen_engine/platform/memory/postgres/graph_repository.py"
+      - "tests/core/memory/graph/test_postgres_graph_timestamp_contract.py"
+      - ".github/workflows/ollama-settings-live-e2e.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "scripts/ci/ollama_settings_live_proof.py"
+      - "scripts/ci/ollama_live_cancellation_probe.py"
+      - "scripts/ci/ollama_native_scheduling_comparison.sh"
+      - "scripts/ci/verification_strategy_pair_live_proof.py"
+      - "scripts/ci/premise_calibration_inventory.py"
+      - "scripts/ci/reviewed_formalization.py"
+      - "scripts/ci/compare_native_transfer_evidence.py"
+      - "scripts/ci/verification_strategy_durable_live_proof.py"
+      - "tests/core/runtime/test_verification_strategy_durable_live_proof.py"
+      - "tests/core/runtime/test_verification_strategy_pair_live_proof.py"
+      - "tests/ci/test_ollama_revision_workflow.py"
+      - "scripts/ci/production-first-boot-smoke.sh"
+      - "src/ai_karen_engine/api_routes/models/settings.py"
+      - "src/ai_karen_engine/api_routes/models/runtime_api.py"
+      - "src/ai_karen_engine/core/model_runtime/**"
+      - "src/ai_karen_engine/config/provider_execution_resolver.py"
+      - "src/ai_karen_engine/config/llm_provider_config.py"
+      - "requirements/ci/ollama-probe.txt"
+      - "requirements/ci/base.txt"
+      - "src/ai_karen_engine/core/runtime/**"
+      - "src/ai_karen_engine/core/reasoning/**"
+      - "tests/core/reasoning/**"
+      - "tests/core/runtime/test_reasoning_provider_synthesis.py"
+      - "src/ai_karen_engine/core/expression/**"
+      - "src/ai_karen_engine/services/response/**"
+      - "src/ai_karen_engine/core/memory/signals/memory_signal_extractor.py"
+      - "tests/core/memory/test_signal_pipeline_async.py"
+      - "src/ai_karen_engine/platform/memory/postgres/graph_repository.py"
+      - "tests/core/memory/graph/test_postgres_graph_timestamp_contract.py"
+      - ".github/workflows/ollama-settings-live-e2e.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ollama-settings-live-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Instruction-following fixture for full verifier + synthesis; the former
+  # 135M model never terminated at 256, 512 or 1024 output tokens.
+  # Keep C3D truncation rejection strict instead of inflating budgets.
+  # KIQ: 1.5B completed all 12 v2 cases with valid wire contracts but
+  # raw 6/12, effective 9/12 (run 46575699386). Compare an Apache-2.0
+  # licensed 4B instruction fixture, not a production default change.
+  # Keep suite, daemon digest, call/time budgets and acceptance gates.
+  OLLAMA_CI_MODEL: qwen3:4b-instruct
+  # Resolved digest observed in exact-head live run 46572198759.
+  # Pin the daemon; model manifest consistency is checked separately.
+  OLLAMA_CI_IMAGE: ollama/ollama@sha256:7e8c7ba387b11b09dcce1eff1118b1ab433564ed263434a7730c209f2ee346f4
+
+jobs:
+  ollama-settings-live-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Attest exact checkout and compile smoke proof
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python -m py_compile scripts/ci/ollama_settings_live_proof.py
+          python -m py_compile scripts/ci/verification_strategy_pair_live_proof.py
+          python -m py_compile scripts/ci/verification_strategy_durable_live_proof.py
+          bash -n scripts/ci/production-first-boot-smoke.sh
+
+      # This job builds the full API image *and* runs a model daemon on a
+      # temporary GitHub-hosted runner. Preinstalled unrelated SDKs can exhaust
+      # the runner during Docker's image export/unpack even when compilation
+      # succeeds. Reclaim those disposable runner assets before either stage.
+      - name: Reclaim unused hosted runner disk for real-model proof
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h /
+          for sdk_path in \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /usr/local/share/powershell; do
+            if [[ -d "$sdk_path" ]]; then
+              sudo rm -rf -- "$sdk_path"
+            fi
+          done
+          docker system prune --all --force --volumes
+          df -h /
+
+      - name: Install canonical stream probe transport dependency
+        run: python -m pip install -r requirements/ci/ollama-probe.txt
+
+      - name: Verify canonical probe configuration dependency and enablement
+        shell: bash
+        run: |
+          PYTHONPATH=src python -c 'from ai_karen_engine.config.provider_execution_resolver import get_bound_provider_enablement; assert get_bound_provider_enablement("ollama-local") is True, "Ollama probe configuration unavailable or disabled"'
+
+      - name: Exercise revision provenance capture and comparison without a daemon
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHONPATH=src python -m unittest discover -s tests/ci -p test_ollama_revision_workflow.py
+
+      - name: Start a real Ollama daemon and install a small model
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run -d --name karen-ci-ollama \
+            -e OLLAMA_NUM_PARALLEL=2 \
+            -p 11434:11434 \
+            "$OLLAMA_CI_IMAGE" > /dev/null
+
+          for attempt in $(seq 1 60); do
+            if curl --fail --silent http://127.0.0.1:11434/api/tags > /dev/null; then
+              break
+            fi
+            if ! docker inspect --format '{{.State.Running}}' karen-ci-ollama | grep -q true; then
+              docker logs karen-ci-ollama >&2
+              exit 1
+            fi
+            if [[ "$attempt" == 60 ]]; then
+              docker logs karen-ci-ollama >&2
+              exit 1
+            fi
+            sleep 2
+          done
+
+          docker exec karen-ci-ollama ollama pull "$OLLAMA_CI_MODEL"
+
+          curl --fail --silent http://127.0.0.1:11434/api/tags | \
+            python -c 'import json,os,sys; models=json.load(sys.stdin)["models"]; wanted=os.environ["OLLAMA_CI_MODEL"]; assert wanted in {m.get("name") for m in models}, "Ollama model pull not visible in native inventory"'
+
+      - name: KCHAT-SEC-04 prove installed Ollama cancellation, survival and residency recovery
+        shell: bash
+        env:
+          PYTHONPATH: src
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          python -m py_compile scripts/ci/ollama_live_cancellation_probe.py
+          python scripts/ci/ollama_live_cancellation_probe.py \
+            --base-url http://127.0.0.1:11434/v1 \
+            --model "$OLLAMA_CI_MODEL" \
+            --timeout-seconds 120 \
+            --report build/kchat-sec-04-real-ollama-cancellation.json
+
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          proof = json.loads(Path("build/kchat-sec-04-real-ollama-cancellation.json").read_text())
+          assert proof["scope"] == "actual_local_ollama_model_in_temporary_ci_host"
+          assert proof["source"] == "canonical_core_provider_endpoint_and_stream_transport"
+          assert proof["installed_model_verified"] is True
+          assert proof["warm_terminal_verified"] is True
+          assert proof["cancelled_generation_first_delta_observed"] is True
+          assert proof["cancelled_stream_terminal_observed"] is False
+          assert proof["cancel_to_transport_close_ms"] >= 0
+          assert proof["survivor_started_before_cancel"] is True
+          assert proof["survivor_terminal_verified"] is True
+          assert proof["explicit_native_unload_verified"] is True
+          assert proof["cold_reload_terminal_verified"] is True
+          assert proof["host_internal_compute_preemption_verified"] is False
+          assert proof["release_cause"] == "explicit_native_ollama_unload"
+          print("Real Ollama cancellation/recovery evidence validated.")
+          PY
+
+      - name: Preserve sanitized Ollama model cancellation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kchat-sec-04-real-ollama-host
+          path: build/kchat-sec-04-real-ollama-cancellation.json
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Build production API image
+        run: |
+          docker build --target app --build-arg PROFILE=runtime \
+            --build-arg KAREN_DEPLOYED_COMMIT_SHA=${{ github.sha }} \
+            -t ai-karen-api:ollama-live .
+
+      - name: Prove production Settings discovery, save and unforced inference
+        shell: bash
+        env:
+          KAREN_SMOKE_API_IMAGE: ai-karen-api:ollama-live
+          KAREN_SMOKE_LIVE_MODEL_BASE_URL: http://127.0.0.1:11434/v1
+          KAREN_SMOKE_LIVE_MODEL_PROVIDER: ollama-local
+          KAREN_SMOKE_LIVE_MODEL_TIMEOUT_SECONDS: "120"
+          KAREN_SMOKE_ONLY_OLLAMA_SETTINGS: "true"
+          KAREN_SMOKE_DUAL_STRATEGY_LIVE_PROOF: "true"
+          # Explicit maintainer opt-in on same-repository PR synchronization.
+          # No new trigger, skipped required check or baseline substitution.
+          KAREN_SMOKE_FORMALIZATION_COMPARISON: >-
+            ${{ ((github.event_name == 'workflow_dispatch' && inputs.formalization_comparison == true)
+              || (github.event_name == 'pull_request' && github.event.action == 'synchronize'
+                && github.event.pull_request.head.repo.full_name == github.repository
+                && contains(github.event.pull_request.labels.*.name, 'ci:formalization-comparison')))
+              && 'true' || 'false' }}
+          KAREN_SMOKE_COMPACT_COMPARISON: >-
+            ${{ ((github.event_name == 'workflow_dispatch' && inputs.compact_comparison == true)
+              || (github.event_name == 'pull_request' && github.event.action == 'synchronize'
+                && github.event.pull_request.head.repo.full_name == github.repository
+                && contains(github.event.pull_request.labels.*.name, 'ci:compact-comparison')))
+              && 'true' || 'false' }}
+          KAREN_SMOKE_REVIEWED_CANDIDATE_ELICITATION: >-
+            ${{ ((github.event_name == 'workflow_dispatch' && inputs.reviewed_candidate_elicitation == true)
+              || (github.event_name == 'pull_request' && github.event.action == 'synchronize'
+                && github.event.pull_request.head.repo.full_name == github.repository
+                && contains(github.event.pull_request.labels.*.name, 'ci:reviewed-candidate-elicitation')))
+              && 'true' || 'false' }}
+          KAREN_SMOKE_DURABLE_STRATEGY_LIVE_PROOF: "true"
+          KAREN_SMOKE_VERIFIED_DURABLE_STRATEGY_LIVE_PROOF: "true"
+        run: |
+          set -euo pipefail
+          export KAREN_SMOKE_LIVE_MODEL_NAME="$OLLAMA_CI_MODEL"
+          mkdir -p build
+          # Observe the actual image and native manifest on both sides of
+          # semantic execution. This is inventory provenance, not proof of
+          # the exact weights used by an individual inference.
+          capture_revision() {
+            local phase="$1"
+            local image_identity
+            image_identity="$(docker inspect --format '{{.Id}} {{.Image}}' karen-ci-ollama)"
+            curl --fail --silent --show-error --max-time 10 --max-filesize 4194304 \
+              http://127.0.0.1:11434/api/tags | \
+              PYTHONPATH=src python -c 'import json, os, re, sys
+          from pathlib import Path
+          from ai_karen_engine.core.model_runtime.ollama_model_inventory import parse_ollama_revision_inventory
+
+          phase, image_identity = sys.argv[1:]
+          container_id, image_id = image_identity.split()
+          wanted = os.environ["OLLAMA_CI_MODEL"]
+          payload = json.load(sys.stdin)
+          observations = parse_ollama_revision_inventory(payload)
+          # Keep the live fixture stricter than general inventory discovery:
+          # the requested name must appear in exactly one native record.
+          records = [item for item in payload["models"] if item.get("name") == wanted or item.get("model") == wanted]
+          assert len(records) == 1 and records[0].get("name") == wanted, "Expected exactly one installed model record"
+          assert records[0].get("model", wanted) == wanted, "Conflicting model identity"
+          matches = [item for item in observations if item.model_id == wanted]
+          assert len(matches) == 1 and matches[0].manifest_sha256 is not None, "Missing or invalid native manifest digest"
+          assert re.fullmatch(r"[0-9a-f]{64}", container_id), "Invalid container identity"
+          assert re.fullmatch(r"sha256:[0-9a-f]{64}", image_id), "Invalid container image identity"
+          evidence = {"scope": "ci_native_inventory_observation_not_execution_attestation",
+                      "checkout_sha": os.environ["GITHUB_SHA"],
+                      "model": wanted,
+                      "manifest_sha256": matches[0].manifest_sha256,
+                      "container_id": container_id,
+                      "container_image_id": image_id}
+          Path("build/ollama-revision-" + phase + ".json").write_text(json.dumps(evidence, sort_keys=True) + "\n")
+          print(json.dumps({"phase": phase, **evidence}, sort_keys=True))' "$phase" "$image_identity"
+          }
+
+          capture_revision before
+          smoke_status=0
+          bash scripts/ci/production-first-boot-smoke.sh || smoke_status=$?
+          capture_revision after
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          before = json.loads(Path("build/ollama-revision-before.json").read_text())
+          after = json.loads(Path("build/ollama-revision-after.json").read_text())
+          assert before == after, "Ollama image or native model revision changed across smoke execution"
+          PY
+          # Run only after the original smoke and revision checks. This is
+          # a separate native diagnostic on the disposable CI daemon.
+          if [[ "$smoke_status" -ne 0 ]]; then
+            expected_manifest="$(python -c 'import json; from pathlib import Path; print(json.loads(Path("build/ollama-revision-after.json").read_text())["manifest_sha256"])')" && \
+            KAREN_CI_OLLAMA_LATENCY_PROOF=enabled PYTHONPATH=src \
+              python scripts/ci/ollama_live_cancellation_probe.py \
+                --diagnose-latency --base-url http://127.0.0.1:11434/v1 \
+                --model "$OLLAMA_CI_MODEL" --timeout-seconds 30 \
+                --expected-manifest "$expected_manifest" \
+                --report build/ollama-native-latency.json || echo "Native latency diagnostic unavailable"
+          fi
+          exit "$smoke_status"
+
+      - name: Preserve sanitized model revision observations
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ollama-live-revision-observations
+          path: |
+            build/ollama-revision-*.json
+            build/ollama-native-latency.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  native-scheduling-comparison:
+    # Diagnostic only. Never replace the ordinary acceptance or cancellation job.
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.native_scheduling_comparison == true)
+      || (github.event_name == 'pull_request' && github.event.action == 'synchronize'
+          && github.event.pull_request.head.repo.full_name == github.repository
+          && contains(github.event.pull_request.labels.*.name, 'ci:native-scheduling-comparison'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install canonical native diagnostic dependency
+        run: python -m pip install -r requirements/ci/ollama-probe.txt
+
+      - name: Compare isolated native scheduling configurations
+        shell: bash
+        env:
+          KAREN_CI_OLLAMA_SCHEDULING_PROOF: enabled
+          NATIVE_DIAGNOSTIC_MODEL: ${{ github.event_name == 'workflow_dispatch' && inputs.native_diagnostic_model || 'reference' }}
+          NATIVE_MODEL_TERMS_REVIEWED: ${{ github.event_name == 'workflow_dispatch' && inputs.native_model_terms_reviewed == true && 'true' || 'false' }}
+          NATIVE_DIAGNOSTIC_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.native_diagnostic_mode || (contains(github.event.pull_request.labels.*.name, 'ci:native-transfer-typed') && 'semantic-transfer-typed' || contains(github.event.pull_request.labels.*.name, 'ci:native-transfer-compact') && 'semantic-transfer-compact' || contains(github.event.pull_request.labels.*.name, 'ci:native-compact-semantic-isolation') && 'semantic-compact' || contains(github.event.pull_request.labels.*.name, 'ci:native-envelope-isolation') && 'envelope-cost' || contains(github.event.pull_request.labels.*.name, 'ci:native-scheduling-isolation') && 'scheduling' || contains(github.event.pull_request.labels.*.name, 'ci:native-compact-formalization') && 'semantic-formalization-compact' || contains(github.event.pull_request.labels.*.name, 'ci:native-formalization-calibration') && 'semantic-formalization' || contains(github.event.pull_request.labels.*.name, 'ci:native-semantic-calibration') && 'semantic-compact' || 'envelope-cost') }}
+          PYTHONPATH: src
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          # Nonreference selection is diagnostic-only, explicitly reviewed and bounded.
+          case "$NATIVE_DIAGNOSTIC_MODEL" in
+            reference) ;;
+            llama3.2:3b|gemma3:4b|mistral:7b-instruct)
+              if [[ "$NATIVE_MODEL_TERMS_REVIEWED" != true ]]; then
+                echo "Representative candidate requires model terms and capacity review" >&2
+                exit 1
+              fi
+              export OLLAMA_CI_MODEL="$NATIVE_DIAGNOSTIC_MODEL"
+              ;;
+            *) echo "Unsupported representative model" >&2; exit 1 ;;
+          esac
+          bash -n scripts/ci/ollama_native_scheduling_comparison.sh
+          bash scripts/ci/ollama_native_scheduling_comparison.sh "$NATIVE_DIAGNOSTIC_MODE"
+
+      - name: Preserve isolated scheduling observations
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ollama-native-scheduling-comparison
+          path: build/ollama-native-scheduling/
+          if-no-files-found: warn
+          retention-days: 14

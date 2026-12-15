@@ -29,9 +29,6 @@ from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple, Union
 
 from ai_karen_engine.core.errors.exceptions import RateLimitError
-from .integrations.performance_adaptive_router import (
-    PerformanceAdaptiveRouter, AdaptiveStrategy, get_performance_adaptive_router
-)
 
 
 # === Constants & Configuration ===
@@ -598,53 +595,15 @@ class LLMOrchestrator:
             self._rate_limit_queue: Deque[Dict[str, Any]] = deque(maxlen=queue_size)
             self._degraded_events: Deque[Dict[str, Any]] = deque(maxlen=64)
             
-            # Initialize PerformanceAdaptiveRouter with config from main config
-            try:
-                import json
-                with open('config.json', 'r') as f:
-                    config_data = json.load(f)
-                    router_config = config_data.get('performance_adaptive_router', {})
-                    
-                # Create AdaptiveConfig from config data
-                from .integrations.performance_adaptive_router import AdaptiveConfig
-                adaptive_config = AdaptiveConfig(
-                    enable_adaptive_routing=router_config.get('enable_adaptive_routing', True),
-                    enable_predictive_routing=router_config.get('enable_predictive_routing', True),
-                    enable_ml_optimization=router_config.get('enable_ml_optimization', True),
-                    metrics_collection_interval=router_config.get('metrics_collection_interval', 5.0),
-                    performance_history_size=router_config.get('performance_history_size', 1000),
-                    anomaly_detection_enabled=router_config.get('anomaly_detection_enabled', True),
-                    anomaly_threshold=router_config.get('anomaly_threshold', 2.0),
-                    routing_update_interval=router_config.get('routing_update_interval', 30.0),
-                    strategy_switch_threshold=router_config.get('strategy_switch_threshold', 0.2),
-                    load_balancing_enabled=router_config.get('load_balancing_enabled', True),
-                    max_concurrent_routes=router_config.get('max_concurrent_routes', 10),
-                    ml_model_update_interval=router_config.get('ml_model_update_interval', 300.0),
-                    prediction_confidence_threshold=router_config.get('prediction_confidence_threshold', 0.7),
-                    min_training_samples=router_config.get('min_training_samples', 100),
-                    auto_optimization_enabled=router_config.get('auto_optimization_enabled', True),
-                    optimization_interval=router_config.get('optimization_interval', 600.0),
-                    performance_degradation_threshold=router_config.get('performance_degradation_threshold', 0.15),
-                    analytics_history_size=router_config.get('analytics_history_size', 5000),
-                    enable_performance_dashboard=router_config.get('enable_performance_dashboard', True),
-                    report_generation_interval=router_config.get('report_generation_interval', 3600.0),
-                    integrate_with_fallback_manager=router_config.get('integrate_with_fallback_manager', True),
-                    integrate_with_health_monitor=router_config.get('integrate_with_health_monitor', True),
-                    integrate_with_provider_switcher=router_config.get('integrate_with_provider_switcher', True)
-                )
-                
-                self.performance_router = get_performance_adaptive_router(adaptive_config)
-            except Exception as e:
-                logger.warning(f"Failed to load PerformanceAdaptiveRouter config, using defaults: {e}")
-                self.performance_router = get_performance_adaptive_router()
-            
             self._setup_watchdog()
             self._initialized = True
             
-            # Provider warmup can load local model runtimes and pin the
-            # interpreter long enough to make the API stop answering health
-            # checks. Keep it opt-in; chat runtime fallback is owned by the
-            # provider router and should not depend on legacy warmup.
+            # Ensure minimum models are available for health probes before returning
+            self._ensure_minimum_models_registered()
+            
+            # Optional registry discovery is not an execution grant. No
+            # model generation, embeddings, or provider warm_cache calls are
+            # allowed before an authenticated RuntimePolicy plan and budget.
             if os.getenv("KARI_ENABLE_PROVIDER_PRELOAD", "").lower() in {
                 "1",
                 "true",
@@ -658,20 +617,9 @@ class LLMOrchestrator:
                 )
                 preload_thread.start()
             else:
-                logger.info("Legacy provider preload disabled")
+                logger.info("Legacy provider registry preload disabled")
             
-            # Start performance monitoring in a background thread
-            def start_monitoring():
-                import asyncio
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                loop.run_until_complete(self.performance_router.start_monitoring())
-                loop.close()
-            
-            monitoring_thread = threading.Thread(target=start_monitoring, daemon=True)
-            monitoring_thread.start()
-            
-            logger.info("LLMOrchestrator initialized in secure mode with PerformanceAdaptiveRouter")
+            self._initialized = True
 
     def _setup_watchdog(self):
         """Start monitoring thread"""
@@ -704,7 +652,7 @@ class LLMOrchestrator:
             logger.error(f"Background preloading failed: {e}")
 
     def _preload_providers(self) -> None:
-        """Initialize providers at startup and warm their caches."""
+        """Register providers without triggering ungoverned model execution."""
         from ai_karen_engine.integrations.provider_registry import (
             ModelInfo as ProviderModelInfo,
             get_provider_registry,
@@ -722,11 +670,10 @@ class LLMOrchestrator:
             elif info.default_model:
                 default_models = [m for m in models if m.name == info.default_model]
                 if default_models:
-                    # Avoid registering and warming an entire cloud catalog at startup.
+                    # Avoid registering an entire cloud catalog at startup.
                     # One representative model per provider is enough for health and routing bootstrap.
                     models = default_models
 
-            warm_provider = self._should_warm_provider(provider_name)
             for m in models:
                 try:
                     provider = registry.get_provider(provider_name, model=m.name)
@@ -737,25 +684,30 @@ class LLMOrchestrator:
                         # Ensure fallback provider is always tried last
                         register_kwargs["weight"] = 100
                         register_kwargs["tags"] = ["fallback", "deterministic"]
-                    elif provider_name.lower() in ["builtin_vllm", "builtin_transformers"]:
+                    elif provider_name.lower() == "builtin_transformers":
                         # Tag built-in runtimes for live fallback in degraded mode
                         register_kwargs["tags"] = ["local", "fallback", "runtime"]
-                        # Give vLLM higher priority as a live fallback if available
-                        register_kwargs["weight"] = 10 if provider_name.lower() == "builtin_vllm" else 20
+                        register_kwargs["weight"] = 20
                     self.registry.register(
                         model_id,
                         provider,
                         capabilities,
                         **register_kwargs,
                     )
-                    latency = self._warm_model(model_id, provider) if warm_provider else None
-                    if latency is not None:
-                        info = self.registry._models.get(model_id)
-                        if info:
-                            info.warmed = True
-                            info.record_latency(latency)
-                except Exception as e:  # pragma: no cover - warmup is best effort
-                    logger.warning(f"Provider preload failed for {provider_name}:{m.name}: {e}")
+                    # Registration does not imply a successful warm-up or
+                    # provider attempt. RuntimePolicy and the original shared
+                    # meter own any actual generation or embedding execution.
+                    logger.debug(
+                        "Provider registered without explicit model warm-up",
+                        extra={"provider_id": model_id},
+                    )
+                except Exception as exc:  # pragma: no cover - optional registry discovery
+                    logger.warning(
+                        "Provider registration failed for %s:%s: %s",
+                        provider_name,
+                        m.name,
+                        exc,
+                    )
 
         # Register local models as fallback
         self._register_local_models()
@@ -804,32 +756,6 @@ class LLMOrchestrator:
                     existing.status = ModelStatus.ACTIVE
                     existing.tags = list({*existing.tags, "fallback", "offline"})
             return
-
-        latency = self._warm_model(fallback_model_id, fallback_provider)
-        if latency is not None:
-            info = self.registry._models.get(fallback_model_id)
-            if info:
-                info.warmed = True
-                info.record_latency(latency)
-
-    def _should_warm_provider(self, provider_name: str) -> bool:
-        """Warm only cheap/local providers by default.
-
-        Cloud providers often trigger expensive network calls and large model
-        catalog initialization during startup, which can interfere with active
-        requests and exhaust memory on constrained dev hosts.
-        """
-        if os.getenv("KARI_WARM_CLOUD_PROVIDERS", "").lower() in {"1", "true", "yes", "on"}:
-            return True
-
-        localish_providers = {
-            "fallback",
-            "local",
-            "local_gguf",
-            "transformers",
-            "huggingface-local",
-        }
-        return provider_name.lower() in localish_providers
 
     def _ensure_minimum_models_registered(self) -> None:
         """Synchronously ensure the registry is never empty during routing."""
@@ -1018,10 +944,6 @@ class LLMOrchestrator:
                 from ai_karen_engine.inference.factory import get_inference_service_factory
                 factory = get_inference_service_factory()
                 
-                # vLLM is represented only by the builtin_vllm provider, which
-                # must prove the OpenAI-compatible endpoint answered before it
-                # can be reported as the actual provider.
-
                 # Transformers check
                 try:
                     # Check if transformers is installed
@@ -1046,44 +968,6 @@ class LLMOrchestrator:
                 
         except Exception as e:
             logger.warning(f"Failed to register local models: {e}")
-
-    def _warm_model(self, model_id: str, provider: Any) -> Optional[float]:
-        """Warm a model and return latency in seconds if successful."""
-        start = time.time()
-        try:
-            # Skip warming if the model seems unhealthy or already warmed
-            info = self.registry._models.get(model_id)
-            if info and (info.warmed or info.status != ModelStatus.ACTIVE):
-                return None
-
-            if hasattr(provider, "warm_cache"):
-                # Use a timeout if supported, otherwise just call it
-                provider.warm_cache()
-            else:  # Fallback minimal generation
-                # We use a very small max_tokens to minimize impact
-                # In production, we might want to skip this if it causes hangs
-                try:
-                    # Try to call generate_text with a timeout if it's a wrapper
-                    # Local providers may block; keep warmup best-effort.
-                    from ai_karen_engine.core.model_runtime.model_manager import (
-                        ModelManager,
-                    )
-
-                    ModelManager.invoke_provider_sync(
-                        provider,
-                        "hello",
-                        max_tokens=1,
-                    )
-                except Exception as e:
-                    logger.debug(f"Minimal generation warmup failed for {model_id}: {e}")
-                    return None
-            
-            latency = time.time() - start
-            logger.info(f"Warmed {model_id} in {latency:.3f}s")
-            return latency
-        except Exception as e:
-            logger.warning(f"Warmup failed for {model_id}: {e}")
-            return None
 
     def _track_latency(self, model_id: str, latency: float) -> None:
         info = self.registry._models.get(model_id)
@@ -1437,13 +1321,6 @@ class LLMOrchestrator:
                         registration_error,
                     )
 
-        # Use PerformanceAdaptiveRouter for intelligent routing if available
-        use_performance_router = (
-            hasattr(self, 'performance_router') and
-            self.performance_router and
-            not preferred_models  # Don't override explicit copilotkit preference
-        )
-
         start_time = time.time()
         while True:
             if preferred_models:
@@ -1455,72 +1332,6 @@ class LLMOrchestrator:
                     if not model or not self._model_ready(candidate_id, model):
                         continue
                 model_id = candidate_id
-            elif use_performance_router:
-                # Get available models for performance routing
-                available_models = []
-                with self.registry._lock:
-                    for mid, info in self.registry._models.items():
-                        if self._model_ready(mid, info):
-                            available_models.append(mid)
-                
-                if available_models:
-                    try:
-                        # Use PerformanceAdaptiveRouter for routing decision
-                        import asyncio
-                        try:
-                            loop = asyncio.get_running_loop()
-                            # Run in thread pool to avoid blocking
-                            import concurrent.futures
-                            with concurrent.futures.ThreadPoolExecutor() as executor:
-                                future = executor.submit(
-                                    asyncio.run,
-                                    self.performance_router.route_request(
-                                        request_id=f"req_{int(time.time() * 1000)}_{len(attempted_models)}",
-                                        context=context.get('type', 'chat') if context else 'chat',
-                                        requirements={
-                                            'capabilities': [skill] if skill else ['generic'],
-                                            'max_latency': kwargs.get('max_latency'),
-                                            'max_cost': kwargs.get('max_cost'),
-                                            'cost_sensitive': kwargs.get('cost_sensitive', False),
-                                            'quality_sensitive': kwargs.get('quality_sensitive', False)
-                                        },
-                                        strategy=AdaptiveStrategy.BALANCED
-                                    )
-                                )
-                                routing_decision = future.result(timeout=5.0)
-                        except RuntimeError:
-                            # No event loop running, create one
-                            routing_decision = asyncio.run(
-                                self.performance_router.route_request(
-                                    request_id=f"req_{int(time.time() * 1000)}_{len(attempted_models)}",
-                                    context=context.get('type', 'chat') if context else 'chat',
-                                    requirements={
-                                        'capabilities': [skill] if skill else ['generic'],
-                                        'max_latency': kwargs.get('max_latency'),
-                                        'max_cost': kwargs.get('max_cost'),
-                                        'cost_sensitive': kwargs.get('cost_sensitive', False),
-                                        'quality_sensitive': kwargs.get('quality_sensitive', False)
-                                    },
-                                    strategy=AdaptiveStrategy.BALANCED
-                                )
-                            )
-                        
-                        # Get the selected model from routing decision
-                        if routing_decision and routing_decision.selected_provider:
-                            model_id = routing_decision.selected_provider
-                            with self.registry._lock:
-                                model = self.registry._models.get(model_id)
-                                if not model or not self._model_ready(model_id, model):
-                                    # Fall back to traditional selection if performance router fails
-                                    model_id, model = self._select_model(skill)
-                        else:
-                            # Fall back to traditional selection if no routing decision
-                            model_id, model = self._select_model(skill)
-                    except Exception as e:
-                        logger.warning(f"PerformanceAdaptiveRouter failed: {e}, falling back to traditional selection")
-                        model_id, model = self._select_model(skill)
-                else:
-                    model_id, model = self._select_model(skill)
             else:
                 model_id, model = self._select_model(skill)
 
@@ -2518,32 +2329,10 @@ class LLMOrchestrator:
             "timestamp": time.time(),
         }
         
-        # Add PerformanceAdaptiveRouter status
-        if hasattr(self, 'performance_router') and self.performance_router:
-            try:
-                router_analytics = self.performance_router.get_routing_analytics()
-                router_metrics = self.performance_router.get_all_provider_performance()
-                
-                health_data["performance_adaptive_router"] = {
-                    "status": "active",
-                    "total_requests": router_analytics.total_requests,
-                    "successful_requests": router_analytics.successful_requests,
-                    "success_rate": (
-                        router_analytics.successful_requests / max(router_analytics.total_requests, 1)
-                    ),
-                    "monitored_providers": len(router_metrics),
-                    "strategy_usage": router_analytics.strategy_usage,
-                    "routing_accuracy": router_analytics.routing_accuracy
-                }
-            except Exception as e:
-                health_data["performance_adaptive_router"] = {
-                    "status": "error",
-                    "error": str(e)
-                }
-        else:
-            health_data["performance_adaptive_router"] = {
-                "status": "not_initialized"
-            }
+        health_data["performance_adaptive_router"] = {
+            "status": "retired",
+            "detail": "Routing authority migrated to ChatRuntimeControlPlane / ProviderRouter",
+        }
         
         # Add response formatting health
         try:

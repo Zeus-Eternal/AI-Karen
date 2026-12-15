@@ -2,6 +2,37 @@
 Standard hook types for the unified hook system.
 """
 
+from __future__ import annotations
+
+from enum import Enum
+
+
+class HookTrustLevel(Enum):
+    """Trust classification for hook handlers.
+
+    OBSERVATIONAL: May read context, cannot alter execution.
+    TRANSFORMATIONAL: May augment metadata with typed inputs/outputs.
+    SIDE_EFFECTING: May perform I/O, network, memory mutation — requires
+        ActionExecutionGate authorization.
+    """
+
+    OBSERVATIONAL = "observational"
+    TRANSFORMATIONAL = "transformational"
+    SIDE_EFFECTING = "side_effecting"
+
+
+class HookCriticality(Enum):
+    """Criticality classification for hook failure handling.
+
+    BEST_EFFORT: Failure is logged, execution continues.
+    IMPORTANT: Execution continues degraded.
+    CRITICAL: Failure halts execution (rare — only for security invariants).
+    """
+
+    BEST_EFFORT = "best_effort"
+    IMPORTANT = "important"
+    CRITICAL = "critical"
+
 
 class HookTypes:
     """Standard hook types for chat enhancement and system integration."""
@@ -59,6 +90,14 @@ class HookTypes:
     SYSTEM_STARTUP = "system_startup"
     SYSTEM_SHUTDOWN = "system_shutdown"
     SYSTEM_ERROR = "system_error"
+
+    # Workflow lifecycle hooks
+    WORKFLOW_REGISTERED = "workflow_registered"
+    WORKFLOW_STARTED = "workflow_started"
+    WORKFLOW_COMPLETED = "workflow_completed"
+    WORKFLOW_FAILED = "workflow_failed"
+    WORKFLOW_STEP_STARTED = "workflow_step_started"
+    WORKFLOW_STEP_COMPLETED = "workflow_step_completed"
     
     # Authentication hooks
     USER_LOGIN = "user_login"

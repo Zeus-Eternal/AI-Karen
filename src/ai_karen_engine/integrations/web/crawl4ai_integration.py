@@ -27,7 +27,11 @@ import time
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
+
+from ai_karen_engine.integrations.web.web_utils import canonicalize_url, is_content_type_binary
+from ai_karen_engine.integrations.web.robots_policy import RobotsPolicy
+from ai_karen_engine.core.runtime.contracts import ExecutionBudgetMeter
 
 from prometheus_client import Counter, Histogram
 
@@ -68,6 +72,12 @@ CRAWL4AI_BATCH_SIZE = Histogram(
     "Number of URLs requested per Crawl4AI batch.",
 )
 
+CRAWL4AI_EGRESS_DENIED = Counter(
+    "karen_crawl4ai_egress_denied_total",
+    "Browser requests rejected by the canonical egress policy.",
+    ["reason"],
+)
+
 
 class CrawlFailureCode(str, Enum):
     """Stable failure codes for caller-side routing and observability."""
@@ -78,6 +88,7 @@ class CrawlFailureCode(str, Enum):
     BLOCKED_HOST = "blocked_host"
     PRIVATE_NETWORK_BLOCKED = "private_network_blocked"
     DNS_RESOLUTION_FAILED = "dns_resolution_failed"
+    ROBOTS_BLOCKED = "robots_blocked"
     TIMEOUT = "timeout"
     CRAWLER_ERROR = "crawler_error"
     EMPTY_RESULT = "empty_result"
@@ -96,6 +107,8 @@ class Crawl4AISettings:
     verbose: bool = False
     timeout_seconds: float = 45.0
     max_concurrency: int = 5
+    max_concurrency_per_domain: int = 2
+    max_response_bytes: int = 5 * 1024 * 1024
     user_agent: Optional[str] = None
     bypass_cache: bool = False
     include_raw_html: bool = False
@@ -104,6 +117,9 @@ class Crawl4AISettings:
     include_pdf: bool = False
     resolve_dns_for_safety: bool = True
     allow_private_networks: bool = False
+    respect_robots_txt: bool = True
+    max_browser_requests: int = 64
+    max_redirects: int = 5
     allowed_schemes: Sequence[str] = field(default_factory=lambda: ("http", "https"))
     blocked_hosts: Sequence[str] = field(
         default_factory=lambda: (
@@ -125,6 +141,7 @@ class CrawlRequest:
     bypass_cache: Optional[bool] = None
     timeout_seconds: Optional[float] = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    depth: int = 0
 
 
 @dataclass(frozen=True)
@@ -147,6 +164,7 @@ class CrawlResult:
     failure_code: Optional[str]
     elapsed_ms: float
     source: str = "crawl4ai"
+    depth: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         """Return JSON-serializable result payload."""
@@ -173,6 +191,8 @@ class Crawl4AIIntegration:
         headless: bool = True,
         timeout_seconds: float = 45.0,
         max_concurrency: int = 5,
+        max_concurrency_per_domain: int = 2,
+        max_response_bytes: int = 5 * 1024 * 1024,
         user_agent: Optional[str] = None,
         verbose: bool = False,
         include_raw_html: bool = False,
@@ -184,6 +204,9 @@ class Crawl4AIIntegration:
         allowed_schemes: Optional[Sequence[str]] = None,
         resolve_dns_for_safety: bool = True,
         allow_private_networks: bool = False,
+        respect_robots_txt: bool = True,
+        max_browser_requests: int = 64,
+        max_redirects: int = 5,
     ) -> None:
         default_settings = Crawl4AISettings()
 
@@ -192,6 +215,8 @@ class Crawl4AIIntegration:
             verbose=bool(verbose),
             timeout_seconds=max(float(timeout_seconds), 1.0),
             max_concurrency=max(int(max_concurrency), 1),
+            max_concurrency_per_domain=max(int(max_concurrency_per_domain), 1),
+            max_response_bytes=max(int(max_response_bytes), 1024),
             user_agent=user_agent,
             bypass_cache=bool(bypass_cache),
             include_raw_html=bool(include_raw_html),
@@ -200,6 +225,9 @@ class Crawl4AIIntegration:
             include_pdf=bool(include_pdf),
             resolve_dns_for_safety=bool(resolve_dns_for_safety),
             allow_private_networks=bool(allow_private_networks),
+            respect_robots_txt=bool(respect_robots_txt),
+            max_browser_requests=max(1, min(int(max_browser_requests), 512)),
+            max_redirects=max(0, min(int(max_redirects), 10)),
             blocked_hosts=tuple(blocked_hosts)
             if blocked_hosts is not None
             else default_settings.blocked_hosts,
@@ -216,7 +244,7 @@ class Crawl4AIIntegration:
 
         if not self.available:
             error_details = f": {_IMPORT_ERROR}" if _IMPORT_ERROR else ""
-            logger.warning(
+            logger.info(
                 f"Crawl4AI is not installed or could not be imported{error_details}. "
                 "Crawl4AIIntegration will return structured dependency failures. "
                 "To fix this, ensure 'crawl4ai' and 'playwright' are in requirements.txt "
@@ -224,6 +252,8 @@ class Crawl4AIIntegration:
             )
 
         self.browser_config = self._build_browser_config()
+        self.robots_policy = RobotsPolicy(user_agent=user_agent or "AI-Karen-Bot")
+        self._domain_semaphores: dict[str, asyncio.Semaphore] = {}
 
     @classmethod
     def from_settings(cls, settings: Crawl4AISettings) -> "Crawl4AIIntegration":
@@ -243,6 +273,11 @@ class Crawl4AIIntegration:
             allowed_schemes=settings.allowed_schemes,
             resolve_dns_for_safety=settings.resolve_dns_for_safety,
             allow_private_networks=settings.allow_private_networks,
+            respect_robots_txt=settings.respect_robots_txt,
+            max_concurrency_per_domain=settings.max_concurrency_per_domain,
+            max_response_bytes=settings.max_response_bytes,
+            max_browser_requests=settings.max_browser_requests,
+            max_redirects=settings.max_redirects,
         )
 
     def health(self) -> Dict[str, Any]:
@@ -263,6 +298,10 @@ class Crawl4AIIntegration:
             "allow_private_networks": self.settings.allow_private_networks,
             "allowed_schemes": list(self.settings.allowed_schemes),
             "blocked_hosts": list(self.settings.blocked_hosts),
+            "max_browser_requests": self.settings.max_browser_requests,
+            "max_redirects": self.settings.max_redirects,
+            "javascript_enabled": False,
+            "egress_policy": "browser_route_guard",
         }
 
     async def fetch_url(
@@ -272,6 +311,7 @@ class Crawl4AIIntegration:
         timeout_seconds: Optional[float] = None,
         metadata: Optional[Mapping[str, Any]] = None,
         extraction_strategy: Optional[Any] = None,
+        *, execution_meter: Optional[ExecutionBudgetMeter] = None,
     ) -> Dict[str, Any]:
         """
         Fetch a single URL and return normalized content.
@@ -287,12 +327,12 @@ class Crawl4AIIntegration:
                 "_extraction_strategy": extraction_strategy,
             },
         )
-        result = await self.fetch(request)
+        result = await self.fetch(request, **({"execution_meter": execution_meter} if execution_meter is not None else {}))
         return result.to_dict()
 
-    async def fetch(self, request: CrawlRequest) -> CrawlResult:
+    async def fetch(self, request: CrawlRequest, *, execution_meter: Optional[ExecutionBudgetMeter] = None) -> CrawlResult:
         """Fetch a single CrawlRequest and return a CrawlResult."""
-        results = await self.fetch_requests([request])
+        results = await self.fetch_requests([request], **({"execution_meter": execution_meter} if execution_meter is not None else {}))
         if not results:
             return self._failure_result(
                 url=request.url,
@@ -308,7 +348,9 @@ class Crawl4AIIntegration:
         urls: Sequence[str],
         bypass_cache: Optional[bool] = None,
         timeout_seconds: Optional[float] = None,
-    ) -> List[Dict[str, Any]]:
+        depth: int = 0,
+        *, execution_meter: Optional[ExecutionBudgetMeter] = None,
+    ) -> List[CrawlResult]:
         """
         Fetch multiple URLs concurrently with bounded concurrency.
 
@@ -320,14 +362,15 @@ class Crawl4AIIntegration:
                 bypass_cache=bypass_cache,
                 timeout_seconds=timeout_seconds,
                 metadata={"batch_index": index},
+                depth=depth,
             )
             for index, url in enumerate(urls)
         ]
 
-        results = await self.fetch_requests(requests)
-        return [result.to_dict() for result in results]
+        results = await self.fetch_requests(requests, **({"execution_meter": execution_meter} if execution_meter is not None else {}))
+        return results
 
-    async def fetch_requests(self, requests: Sequence[CrawlRequest]) -> List[CrawlResult]:
+    async def fetch_requests(self, requests: Sequence[CrawlRequest], *, execution_meter: Optional[ExecutionBudgetMeter] = None) -> List[CrawlResult]:
         """
         Fetch multiple CrawlRequest objects with bounded concurrency.
 
@@ -361,12 +404,15 @@ class Crawl4AIIntegration:
 
         try:
             async with crawler_factory(config=self.browser_config) as crawler:
+                # A missing route-capable Crawl4AI SDK must fail closed.
+                # This is installed before any public page navigation.
+                self._install_browser_egress_hook(crawler, **({"execution_meter": execution_meter} if execution_meter is not None else {}))
                 semaphore = asyncio.Semaphore(self.settings.max_concurrency)
 
                 async def crawl_one(index: int, req: CrawlRequest) -> None:
                     async with semaphore:
                         pending_results[index] = await self._fetch_with_crawler(
-                            crawler, req
+                            crawler, req, **({"execution_meter": execution_meter} if execution_meter is not None else {})
                         )
 
                 tasks = [
@@ -412,6 +458,150 @@ class Crawl4AIIntegration:
 
         return final_results
 
+    def _install_browser_egress_hook(self, crawler: Any, *, execution_meter: Optional[ExecutionBudgetMeter] = None) -> None:
+        """Install one network gate in the canonical acquisition owner.
+
+        Crawl4AI exposes on_page_context_created before page navigation.
+        Do not use an unguarded SDK when that hook is unavailable.
+        """
+        strategy = getattr(crawler, "crawler_strategy", None)
+        set_hook = getattr(strategy, "set_hook", None)
+        if not callable(set_hook):
+            raise RuntimeError("Crawl4AI browser egress hook is unavailable.")
+
+        installation_lock = asyncio.Lock()
+
+        async def on_page_context_created(page: Any, context: Any, **kwargs: Any) -> Any:
+            # Crawl4AI may reuse contexts for several pages, including under
+            # concurrency. Never register a second route with a fresh budget.
+            async with installation_lock:
+                if getattr(context, "_karen_public_egress_installed", False):
+                    return page
+
+                route = getattr(context, "route", None)
+                if not callable(route):
+                    raise RuntimeError("Browser context cannot enforce request routing.")
+                budget = {"count": 0, "lock": asyncio.Lock()}
+
+                async def guard(request_route: Any) -> None:
+                    await self._guard_browser_request(request_route, budget, **({"execution_meter": execution_meter} if execution_meter is not None else {}))
+
+                await route("**/*", guard)
+                setattr(context, "_karen_public_egress_installed", True)
+                return page
+
+        set_hook("on_page_context_created", on_page_context_created)
+
+    async def _guard_browser_request(
+        self,
+        route: Any,
+        budget: Dict[str, Any],
+        *, execution_meter: Optional[ExecutionBudgetMeter] = None,
+    ) -> None:
+        """Validate each target before fetching; follow redirects ourselves.
+
+        Playwright route.continue_() implicitly follows redirects and cannot
+        inspect intermediate targets. route.fetch(max_redirects=0) never
+        delegates redirect-following to the browser.
+        """
+        reason = "request_blocked"
+        response = None
+        try:
+            candidate = str(route.request.url)
+            original_url = urlparse(candidate)
+            original_host = (original_url.hostname or "").lower()
+            is_navigation = bool(route.request.is_navigation_request())
+            # Public search consumes rendered document text, not scripts,
+            # media, fonts, or CSS. Refusing them also removes optional
+            # subrequest network paths from the attack surface.
+            resource_type = getattr(route.request, "resource_type", "document")
+            if resource_type not in {"document"}:
+                reason = "non_document_resource"
+                raise PermissionError("Browser subresources are not permitted.")
+            for hop in range(self.settings.max_redirects + 1):
+                # Charge each redirect hop, not just the initial request. The
+                # counter is context-local and shared across concurrent pages.
+                async with budget["lock"]:
+                    if budget["count"] >= self.settings.max_browser_requests:
+                        reason = "request_budget"
+                        raise PermissionError("Browser request budget exceeded.")
+                    budget["count"] += 1
+
+                # URL/DNS resolution may block; keep it off the event loop.
+                policy_error = await asyncio.wait_for(
+                    asyncio.to_thread(self._validate_url, candidate),
+                    timeout=5.0,
+                )
+                if policy_error:
+                    reason = "unsafe_destination"
+                    raise PermissionError("Unsafe crawl destination.")
+
+                if is_navigation and self.settings.respect_robots_txt:
+                    allowed, _ = await self.robots_policy.is_allowed(candidate, **({"execution_meter": execution_meter} if execution_meter is not None else {}))
+                    if not allowed:
+                        reason = "robots_blocked"
+                        raise PermissionError("Redirect target denied by robots policy.")
+
+                if execution_meter is not None and (
+                    not isinstance(execution_meter, ExecutionBudgetMeter)
+                    or not execution_meter.retains_initial_budget_limits()
+                    or not await execution_meter.reserve_external_request()
+                ):
+                    reason = "external_request_budget"
+                    raise PermissionError("External request budget exhausted or invalid.")
+
+                response = await route.fetch(
+                    url=candidate,
+                    max_redirects=0,
+                    timeout=int(min(self.settings.timeout_seconds, 30.0) * 1000),
+                )
+                status = int(response.status)
+                location = response.headers.get("location", "")
+                if 300 <= status < 400 and location:
+                    if hop >= self.settings.max_redirects:
+                        reason = "redirect_limit"
+                        raise PermissionError("Browser redirect limit exceeded.")
+                    next_url = urljoin(candidate, location)
+                    next_parts = urlparse(next_url)
+                    # The browser will receive a synthetic response at the
+                    # original URL, so cross-host redirects would misattribute
+                    # the fetched content and might forward request secrets.
+                    if (next_parts.hostname or "").lower() != original_host:
+                        reason = "cross_host_redirect"
+                        raise PermissionError("Cross-host browser redirect denied.")
+                    if original_url.scheme == "https" and next_parts.scheme != "https":
+                        reason = "scheme_downgrade"
+                        raise PermissionError("HTTPS downgrade redirect denied.")
+                    candidate = next_url
+                    await response.dispose()
+                    response = None
+                    continue
+
+                size_header = response.headers.get("content-length")
+                if size_header and size_header.isdecimal():
+                    if int(size_header) > self.settings.max_response_bytes:
+                        reason = "response_size"
+                        raise PermissionError("Browser response size limit exceeded.")
+                content = await response.body()
+                if len(content) > self.settings.max_response_bytes:
+                    reason = "response_size"
+                    raise PermissionError("Browser response size limit exceeded.")
+                await route.fulfill(response=response, body=content)
+                return
+
+            reason = "redirect_limit"
+        except Exception as exc:
+            logger.warning(
+                "crawl4ai.browser_request_denied",
+                extra={"reason": reason, "error_type": type(exc).__name__},
+            )
+        finally:
+            if response is not None:
+                await response.dispose()
+
+        CRAWL4AI_EGRESS_DENIED.labels(reason=reason).inc()
+        await route.abort()
+
     async def close(self) -> None:
         """
         Reserved lifecycle hook.
@@ -422,7 +612,16 @@ class Crawl4AIIntegration:
         """
         return None
 
-    async def _fetch_with_crawler(self, crawler: Any, req: CrawlRequest) -> CrawlResult:
+    def _get_domain_semaphore(self, url: str) -> asyncio.Semaphore:
+        parsed = urlparse(url)
+        hostname = (parsed.hostname or "default").lower()
+        if hostname not in self._domain_semaphores:
+            self._domain_semaphores[hostname] = asyncio.Semaphore(
+                max(1, self.settings.max_concurrency_per_domain)
+            )
+        return self._domain_semaphores[hostname]
+
+    async def _fetch_with_crawler(self, crawler: Any, req: CrawlRequest, *, execution_meter: Optional[ExecutionBudgetMeter] = None) -> CrawlResult:
         """Fetch one request using an already-open Crawl4AI crawler."""
         started = time.perf_counter()
         normalized_url = self._normalize_url(req.url)
@@ -442,6 +641,22 @@ class Crawl4AIIntegration:
             self._observe_result(result)
             return result
 
+        if self.settings.respect_robots_txt and execution_meter is None:
+            allowed, reason = await self.robots_policy.is_allowed(normalized_url)
+            if not allowed:
+                result = self._failure_result(
+                    url=normalized_url,
+                    started=started,
+                    error=f"Blocked by robots.txt: {reason}",
+                    failure_code=CrawlFailureCode.ROBOTS_BLOCKED.value,
+                    metadata={
+                        "request_metadata": dict(req.metadata),
+                        "robots_reason": reason,
+                    },
+                )
+                self._observe_result(result)
+                return result
+
         try:
             timeout = max(float(req.timeout_seconds or self.settings.timeout_seconds), 1.0)
             bypass_cache = bool(
@@ -449,40 +664,17 @@ class Crawl4AIIntegration:
                 if req.bypass_cache is None
                 else req.bypass_cache
             )
-            
-            # Extract strategy from internal metadata key
-            extraction_strategy = req.metadata.get("_extraction_strategy")
-            run_config = self._build_run_config(
-                bypass_cache=bypass_cache,
-                extraction_strategy=extraction_strategy,
-            )
 
-            logger.info(f"🚀 Crawl4AI starting arun for {normalized_url} (timeout={timeout}s, strategy={type(extraction_strategy).__name__ if extraction_strategy else 'None'})")
-            raw_result = await asyncio.wait_for(
-                crawler.arun(url=normalized_url, config=run_config),
-                timeout=timeout,
-            )
-            logger.info(f"✅ Crawl4AI arun completed for {normalized_url}")
-
-            if raw_result is None:
-                result = self._failure_result(
-                    url=normalized_url,
-                    started=started,
-                    error="Crawl4AI returned an empty result.",
-                    failure_code=CrawlFailureCode.EMPTY_RESULT.value,
-                    metadata={"request_metadata": dict(req.metadata)},
+            domain_semaphore = self._get_domain_semaphore(normalized_url)
+            async with domain_semaphore:
+                return await self._crawl_one(
+                    crawler,
+                    req,
+                    normalized_url,
+                    timeout,
+                    bypass_cache,
+                    started,
                 )
-                self._observe_result(result)
-                return result
-
-            result = self._normalize_result(
-                result=raw_result,
-                requested_url=normalized_url,
-                started=started,
-                request_metadata=dict(req.metadata),
-            )
-            self._observe_result(result)
-            return result
 
         except asyncio.TimeoutError:
             result = self._failure_result(
@@ -507,6 +699,61 @@ class Crawl4AIIntegration:
             self._observe_result(result)
             return result
 
+    async def _crawl_one(
+        self,
+        crawler: Any,
+        req: CrawlRequest,
+        normalized_url: str,
+        timeout: float,
+        bypass_cache: bool,
+        started: float,
+    ) -> CrawlResult:
+        extraction_strategy = req.metadata.get("_extraction_strategy")
+        run_config = self._build_run_config(
+            bypass_cache=bypass_cache,
+            extraction_strategy=extraction_strategy,
+        )
+
+        logger.info(f"🚀 Crawl4AI starting arun for {normalized_url} (timeout={timeout}s, strategy={type(extraction_strategy).__name__ if extraction_strategy else 'None'})")
+        raw_result = await asyncio.wait_for(
+            crawler.arun(url=normalized_url, config=run_config),
+            timeout=timeout,
+        )
+        logger.info(f"✅ Crawl4AI arun completed for {normalized_url}")
+
+        if raw_result is None:
+            result = self._failure_result(
+                url=normalized_url,
+                started=started,
+                error="Crawl4AI returned an empty result.",
+                failure_code=CrawlFailureCode.EMPTY_RESULT.value,
+                metadata={"request_metadata": dict(req.metadata)},
+            )
+            self._observe_result(result)
+            return result
+
+        result = self._normalize_result(
+            result=raw_result,
+            requested_url=normalized_url,
+            started=started,
+            request_metadata=dict(req.metadata),
+        )
+
+        if result.success and result.metadata.get("content_lengths", {}).get("markdown", 0) > self.settings.max_response_bytes:
+            result = self._failure_result(
+                url=normalized_url,
+                started=started,
+                error=f"Response exceeded max size of {self.settings.max_response_bytes} bytes.",
+                failure_code=CrawlFailureCode.CRAWLER_ERROR.value,
+                metadata={
+                    "request_metadata": dict(req.metadata),
+                    "content_lengths": result.metadata.get("content_lengths"),
+                },
+            )
+
+        self._observe_result(result)
+        return result
+
     def _build_extraction_strategy(self, config: Optional[Dict[str, Any]]) -> Optional[Any]:
         """Build a Crawl4AI extraction strategy from a configuration dictionary."""
         if not config or not self.available:
@@ -530,21 +777,11 @@ class Crawl4AIIntegration:
                 return JsonXPathExtractionStrategy(schema, verbose=self.settings.verbose)
                 
             elif strategy_type in {"llm", "schema", "instruction"}:
-                from crawl4ai.extraction_strategy import LLMExtractionStrategy
-                
-                # LLM strategy requires provider and other details
-                # If they aren't provided, we use a default instruction-based one if possible
-                instruction = config.get("instruction") or config.get("schema")
-                if not instruction:
-                    return None
-                    
-                return LLMExtractionStrategy(
-                    provider=config.get("provider", "openai/gpt-4o-mini"),
-                    api_token=config.get("api_token"),
-                    instruction=str(instruction),
-                    schema=config.get("schema") if strategy_type == "schema" else None,
-                    verbose=self.settings.verbose
-                )
+                # Never construct an SDK model client from acquisition options.
+                # Deterministic schema/instruction processing belongs to the
+                # existing InternetCapabilityService. Model inference requires
+                # a separate authorized ChatRuntime plan and budget.
+                return None
         except Exception as e:
             logger.warning(f"Failed to build extraction strategy: {e}")
             
@@ -558,18 +795,25 @@ class Crawl4AIIntegration:
         kwargs: Dict[str, Any] = {
             "headless": self.settings.headless,
             "verbose": self.settings.verbose,
+            # Public crawling is untrusted. Disabling page scripts prevents
+            # Service Worker and WebSocket paths from bypassing HTTP routing.
+            # A JavaScript-capable browser needs separate SW/WS egress proof.
+            "java_script_enabled": False,
+            "use_persistent_context": False,
+            "accept_downloads": False,
         }
 
         if self.settings.user_agent:
             kwargs["user_agent"] = self.settings.user_agent
 
-        return self._safe_construct(
-            BrowserConfig,
-            kwargs=kwargs,
-            fallback_kwargs={
-                "headless": self.settings.headless,
-            },
-        )
+        # Do not silently downgrade the security configuration if an older
+        # Crawl4AI SDK does not support disabling scripts or persistence.
+        try:
+            return BrowserConfig(**kwargs)
+        except TypeError as exc:
+            raise RuntimeError(
+                "Installed Crawl4AI does not support required secure browser settings."
+            ) from exc
 
     def _build_run_config(
         self,
@@ -651,6 +895,18 @@ class Crawl4AIIntegration:
         status_code = self._extract_status_code(result)
         error = self._extract_error(result)
 
+        content_type = getattr(result, "content_type", None) or getattr(result, "media_type", None)
+        if not content_type and isinstance(metadata, Mapping):
+            content_type = metadata.get("content_type") or metadata.get("media_type")
+
+        if is_content_type_binary(content_type):
+            success = False
+            error = error or f"Binary content type '{content_type}' is not allowed for text extraction."
+            markdown = ""
+            text = ""
+            html = ""
+            cleaned_html = ""
+
         final_url = first_non_empty(
             getattr(result, "final_url", None),
             getattr(result, "redirected_url", None),
@@ -668,6 +924,9 @@ class Crawl4AIIntegration:
                 "cleaned_html": len(cleaned_html),
             },
         }
+
+        if content_type:
+            normalized_metadata["content_type"] = content_type
 
         screenshot = getattr(result, "screenshot", None)
         pdf = getattr(result, "pdf", None)
@@ -852,8 +1111,9 @@ class Crawl4AIIntegration:
                 link.get("title"),
                 link.get("label"),
             )
+            canonical = canonicalize_url(href) if href else ""
             return {
-                "url": href,
+                "url": canonical,
                 "text": text,
                 "category": category or str(link.get("category") or ""),
                 "metadata": {
@@ -872,8 +1132,9 @@ class Crawl4AIIntegration:
                 },
             }
 
+        canonical = canonicalize_url(str(link)) if link else ""
         return {
-            "url": str(link),
+            "url": canonical,
             "text": "",
             "category": category or "",
             "metadata": {},
@@ -931,6 +1192,12 @@ class Crawl4AIIntegration:
                 "failure_code": CrawlFailureCode.INVALID_URL.value,
             }
 
+        if parsed.username is not None or parsed.password is not None:
+            return {
+                "error": "Credential-bearing browser URLs are not allowed.",
+                "failure_code": CrawlFailureCode.INVALID_URL.value,
+            }
+
         hostname = (parsed.hostname or "").lower().strip("[]")
 
         if not hostname:
@@ -952,10 +1219,21 @@ class Crawl4AIIntegration:
                     "failure_code": CrawlFailureCode.PRIVATE_NETWORK_BLOCKED.value,
                 }
 
-        if self.settings.resolve_dns_for_safety and not self.settings.allow_private_networks:
-            dns_error = self._validate_dns_safety(hostname)
-            if dns_error is not None:
-                return dns_error
+        if not self.settings.allow_private_networks:
+            if self.settings.resolve_dns_for_safety:
+                dns_error = self._validate_dns_safety(hostname)
+                if dns_error is not None:
+                    return dns_error
+            else:
+                # Disabling DNS checks must not silently allow arbitrary
+                # hostnames (including localhost. or custom internal DNS).
+                try:
+                    ipaddress.ip_address(hostname)
+                except ValueError:
+                    return {
+                        "error": "Domain-name crawling requires DNS safety checks.",
+                        "failure_code": CrawlFailureCode.DNS_RESOLUTION_FAILED.value,
+                    }
 
         return None
 
@@ -986,6 +1264,12 @@ class Crawl4AIIntegration:
             ip_value = sockaddr[0]
             if ip_value:
                 resolved_ips.add(str(ip_value))
+
+        if not resolved_ips:
+            return {
+                "error": "DNS resolution yielded no usable IP addresses.",
+                "failure_code": CrawlFailureCode.DNS_RESOLUTION_FAILED.value,
+            }
 
         for ip_value in resolved_ips:
             if self._is_ip_private_or_reserved(ip_value):
@@ -1018,7 +1302,7 @@ class Crawl4AIIntegration:
 
     @staticmethod
     def _normalize_url(url: str) -> str:
-        """Normalize user-provided URL."""
+        """Normalize and canonicalize user-provided URL."""
         cleaned = str(url or "").strip()
 
         if not cleaned:
@@ -1027,9 +1311,9 @@ class Crawl4AIIntegration:
         parsed = urlparse(cleaned)
 
         if not parsed.scheme and "." in cleaned:
-            return f"https://{cleaned}"
+            cleaned = f"https://{cleaned}"
 
-        return cleaned
+        return canonicalize_url(cleaned)
 
     @staticmethod
     def _elapsed_ms(started: float) -> float:
@@ -1056,6 +1340,7 @@ class Crawl4AIIntegration:
             links=[],
             media={},
             metadata=dict(metadata or {}),
+            extracted_content=None,
             success=False,
             status_code=status_code,
             error=error,
@@ -1077,6 +1362,29 @@ class Crawl4AIIntegration:
             status=status,
             failure_code=failure_code,
         ).observe(result.elapsed_ms / 1000)
+
+
+_integration_instance: Optional[Crawl4AIIntegration] = None
+
+
+def get_crawl4ai_integration() -> Crawl4AIIntegration:
+    """
+    Get or create the singleton Crawl4AI integration instance.
+    """
+    global _integration_instance
+    if _integration_instance is None:
+        _integration_instance = Crawl4AIIntegration()
+    return _integration_instance
+
+
+async def close_crawl4ai_integration() -> None:
+    """
+    Close the global Crawl4AI integration instance.
+    """
+    global _integration_instance
+    if _integration_instance:
+        await _integration_instance.close()
+        _integration_instance = None
 
 
 def first_non_empty(*values: Any) -> str:

@@ -37,6 +37,10 @@ from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Protocol, Union
 
 from ai_karen_engine.core.logging import get_logger
+from ai_karen_engine.core.runtime.composition import (
+    RuntimeComposition,
+    get_runtime_composition,
+)
 
 logger = get_logger(__name__)
 
@@ -72,27 +76,12 @@ class RuntimeConstants:
     """Centralized strings and labels for runtime communication."""
 
     # Standard fallback messages
-    DEGRADED_BRAIN_ERROR = "I'm having trouble connecting to my brain right now. Please try again in a moment."
     EMERGENCY_UNAVAILABLE = "Service temporarily unavailable. Please try again shortly."
     MAINTENANCE_MESSAGE = (
         "We're performing scheduled improvements to enhance your experience."
     )
 
-    # Detection patterns for placeholder responses
-    PLACEHOLDER_PATTERNS = [
-        DEGRADED_BRAIN_ERROR,
-        EMERGENCY_UNAVAILABLE,
-        "Service is temporarily operating with limited capabilities",
-        "I understand you're asking about:",
-        "I'm currently operating with limited capabilities",
-        "limited assistant with:",
-        "trouble connecting",
-        "Error: Generation failed",
-        "Error:",
-    ]
-
     # Source labels
-    SOURCE_DEGRADED_LLM = "degraded_fallback_llm"
     SOURCE_DEGRADED_STATIC = "degraded_fallback"
     SOURCE_EMERGENCY = "emergency_fallback"
 
@@ -170,6 +159,21 @@ class DegradedResponse:
 
 
 @dataclass
+class ApprovalRequiredResponse:
+    """Structured pre-execution human approval gate."""
+
+    approval_id: str
+    message: str = "Approval required before KAREN can continue this action."
+    mode: str = "approval_required"
+    status: str = "pending"
+    intent: Optional[str] = None
+    risk_level: Optional[str] = None
+    reason_codes: List[str] = field(default_factory=list)
+    expires_at: Optional[str] = None
+    system_status_code: int = 409
+
+
+@dataclass
 class DependencyHealth:
     """Health snapshot for a single dependency."""
 
@@ -180,6 +184,7 @@ class DependencyHealth:
     response_time_ms: float = 0.0
     consecutive_successes: int = 0
     consecutive_failures: int = 0
+    evidence_scope: Optional[str] = None
 
     def __post_init__(self):
         if self.checked_at is None:
@@ -234,6 +239,7 @@ RuntimeResponse = Union[
     MaintenanceResponse,
     EmergencyFallbackResponse,
     DegradedResponse,
+    ApprovalRequiredResponse,
     None,
 ]
 
@@ -353,23 +359,7 @@ class RedisProbe:
     async def check(self) -> DependencyHealth:
         start = time.time()
         try:
-            # Prefer the production Redis client path used by the chat stack.
-            try:
-                from ai_karen_engine.clients.factory import get_redis_client
-
-                client = get_redis_client()
-                elapsed = (time.time() - start) * 1000
-                if bool(client and hasattr(client, "health") and client.health()):
-                    return DependencyHealth(
-                        name=self.name,
-                        status=DependencyStatus.HEALTHY,
-                        response_time_ms=elapsed,
-                    )
-            except Exception:
-                pass
-
-            # Fall back to the legacy manager path where older health probes still report.
-            from ai_karen_engine.core.memory.redis_connection_manager import (
+            from ai_karen_engine.platform.memory.redis.redis_connection_manager import (
                 get_redis_manager,
             )
 
@@ -406,40 +396,26 @@ class RedisProbe:
 
 
 class ProviderRouterProbe:
-    """Probes whether at least one LLM provider is available."""
+    """Probe expression routing availability without generating model output."""
 
     name = "provider_router"
+
+    def __init__(self, gateway: Any):
+        self._gateway = gateway
 
     async def check(self) -> DependencyHealth:
         start = time.time()
         try:
-            from ai_karen_engine.core.expression.gateway import ExpressionGateway
-            from ai_karen_engine.core.expression.contracts import ExpressionTask
-
-            gateway = ExpressionGateway()
-            # Perform a lightweight health task to verify at least one engine is available
-            test_task = ExpressionTask(
-                task_id="health_probe",
-                kind="probe",
-                messages=[{"role": "user", "content": "Hello"}],
-                max_tokens=10,
-                timeout_ms=5000,
-                required_capabilities=[],
-                forbidden_capabilities=[],
-                response_mode="text"
-            )
-            
-            # Use generate as a health check - disabled_engine will return text if no other engine works
-            result = await gateway.generate(test_task)
-            
-            elapsed = (time.time() - start) * 1000
-            is_healthy = result.engine_id != "disabled"
-            
+            healthy, reason = self._gateway.availability()
             return DependencyHealth(
                 name=self.name,
-                status=DependencyStatus.HEALTHY if is_healthy else DependencyStatus.UNHEALTHY,
-                reason=None if is_healthy else "No expression engines available",
-                response_time_ms=elapsed,
+                status=(
+                    DependencyStatus.HEALTHY
+                    if healthy
+                    else DependencyStatus.UNHEALTHY
+                ),
+                reason=reason,
+                response_time_ms=(time.time() - start) * 1000,
             )
         except Exception as e:
             return DependencyHealth(
@@ -451,104 +427,89 @@ class ProviderRouterProbe:
 
 
 class MemorySubsystemProbe:
-    """Probes whether the memory subsystem is reachable."""
+    """Verify memory infrastructure, never certify user memory operations."""
 
     name = "memory_subsystem"
 
     async def check(self) -> DependencyHealth:
-        start = time.time()
+        start = time.monotonic()
+        ready = False
+        reason = "memory_operational_readiness_unavailable"
         try:
-            from ai_karen_engine.core.services.service_registry import get_service_registry
-
-            registry = get_service_registry()
-            svc = await registry.get_service("memory_service")
-            elapsed = (time.time() - start) * 1000
-            return DependencyHealth(
-                name=self.name,
-                status=DependencyStatus.HEALTHY if svc else DependencyStatus.UNHEALTHY,
-                reason=None if svc else "Memory service not found in registry",
-                response_time_ms=elapsed,
-            )
-        except Exception as e:
-            return DependencyHealth(
-                name=self.name,
-                status=DependencyStatus.UNHEALTHY,
-                reason=str(e),
-                response_time_ms=(time.time() - start) * 1000,
+            from ai_karen_engine.core.memory.runtime_gateway import (
+                resolve_memory_runtime,
             )
 
+            resolution = await resolve_memory_runtime()
+            svc = resolution.service if resolution.available else None
+            probe = getattr(svc, "operational_readiness", None)
+            if svc is None:
+                reason = "memory_runtime_unavailable"
+            elif callable(probe):
+                readiness = await probe()
+                if isinstance(readiness, dict) and readiness.get("scope") == "memory_infrastructure_only":
+                    checks = readiness.get("checks")
+                    ready = (
+                        readiness.get("ready") is True
+                        and readiness.get("reason") is None
+                        and isinstance(checks, dict)
+                        and all(checks.get(key) is True for key in (
+                            "components", "ledger_schema", "stm_connection",
+                        ))
+                    )
+                    # Reasons are server-owned bounded codes, never raw
+                    # exception strings or backend-provided diagnostic payloads.
+                    code = readiness.get("reason")
+                    if isinstance(code, str) and code in {
+                        "memory_adapter_readiness_unverified",
+                        "memory_stm_readiness_unavailable",
+                        "memory_ledger_schema_unavailable",
+                        "memory_stm_connection_unavailable",
+                    }:
+                        reason = code
+                    elif isinstance(checks, dict) and checks.get("components") is False:
+                        reason = "memory_components_not_ready"
+                    else:
+                        reason = "memory_operational_readiness_unverified"
+                else:
+                    reason = "invalid_memory_readiness_response"
+        except Exception as exc:
+            logger.debug("memory_dependency_probe_failed", extra={
+                "error_type": type(exc).__name__,
+            })
+            reason = "memory_operational_readiness_unavailable"
 
-class ChatOrchestratorProbe:
-    """Probes whether the LLM orchestrator is initialized and has active models."""
+        return DependencyHealth(
+            name=self.name,
+            status=DependencyStatus.HEALTHY if ready else DependencyStatus.UNHEALTHY,
+            reason=None if ready else reason,
+            response_time_ms=(time.monotonic() - start) * 1000,
+            evidence_scope="memory_infrastructure_only",
+        )
 
-    name = "chat_orchestrator"
+
+class ProviderRegistryProbe:
+    """Probes whether at least one provider is registered and available."""
+
+    name = "provider_registry"
 
     async def check(self) -> DependencyHealth:
         start = time.time()
         try:
-            from ai_karen_engine.llm_orchestrator import get_orchestrator
+            from ai_karen_engine.core.model_runtime.provider_registry_service import (
+                get_provider_registry_service,
+            )
 
-            orchestrator = get_orchestrator()
-            # If orchestrator has a registry, use it. Otherwise it might be initializing.
-            registry = getattr(orchestrator, "registry", None)
-            if not registry:
-                return DependencyHealth(
-                    name=self.name,
-                    status=DependencyStatus.HEALTHY, # Assume healthy while initializing
-                    reason="Orchestrator initializing",
-                    response_time_ms=(time.time() - start) * 1000,
-                )
-            
-            models = registry.list_models()
-            active_models = [m for m in models if m.get("status") == "ACTIVE"]
+            registry = get_provider_registry_service()
+            providers = registry.get_all_provider_names()
 
             elapsed = (time.time() - start) * 1000
-            healthy = len(active_models) > 0
+            healthy = len(providers) > 0
             return DependencyHealth(
                 name=self.name,
                 status=DependencyStatus.HEALTHY if healthy else DependencyStatus.UNHEALTHY,
-                reason=None if healthy else "No active models in orchestrator",
+                reason=None if healthy else "No providers registered",
                 response_time_ms=elapsed,
-            )
-        except Exception as e:
-            return DependencyHealth(
-                name=self.name,
-                status=DependencyStatus.UNHEALTHY,
-                reason=str(e),
-                response_time_ms=(time.time() - start) * 1000,
-            )
-
-
-class LocalModelProbe:
-    """Probes whether a local fallback model (vLLM, Transformers) is registered and active."""
-
-    name = "local_model"
-
-    async def check(self) -> DependencyHealth:
-        start = time.time()
-        try:
-            from ai_karen_engine.llm_orchestrator import get_orchestrator, ModelStatus
-
-            orchestrator = get_orchestrator()
-            with orchestrator.registry._lock:
-                fallback_models = [
-                    m_id for m_id, info in orchestrator.registry._models.items()
-                    if info.status == ModelStatus.ACTIVE and ("fallback" in info.tags or m_id.startswith("local:"))
-                ]
-
-            if fallback_models:
-                return DependencyHealth(
-                    name=self.name,
-                    status=DependencyStatus.HEALTHY,
-                    reason=f"Found {len(fallback_models)} active local fallback models: {', '.join(fallback_models[:2])}",
-                    response_time_ms=(time.time() - start) * 1000,
-                )
-
-            return DependencyHealth(
-                name=self.name,
-                status=DependencyStatus.UNHEALTHY,
-                reason="No active local fallback models found in orchestrator",
-                response_time_ms=(time.time() - start) * 1000,
             )
         except Exception as e:
             return DependencyHealth(
@@ -589,7 +550,9 @@ class ChatRuntimeControlPlane:
         }
     )
 
-    def __init__(self):
+    def __init__(self, *, composition: Optional[RuntimeComposition] = None):
+        self._composition = composition or get_runtime_composition()
+
         # Runtime state
         self._current_mode: RuntimeMode = RuntimeMode.EMERGENCY_FALLBACK  # Safe default
         self._dependency_health: Dict[str, DependencyHealth] = {}
@@ -632,10 +595,9 @@ class ChatRuntimeControlPlane:
         self._probes: List[DependencyProbe] = [
             PostgreSQLProbe(),
             RedisProbe(),
-            ProviderRouterProbe(),
+            ProviderRouterProbe(self._composition.expression_gateway),
             MemorySubsystemProbe(),
-            ChatOrchestratorProbe(),
-            LocalModelProbe(),
+            ProviderRegistryProbe(),
         ]
 
         # Enhanced hardening features
@@ -901,10 +863,9 @@ class ChatRuntimeControlPlane:
         if mode == RuntimeMode.MAINTENANCE:
             return self._build_maintenance_response()
         elif mode == RuntimeMode.EMERGENCY_FALLBACK:
-            # Chat emergency static is owned by the provider/router fallback path.
-            # A failed dependency snapshot must degrade chat, not bypass every live
-            # provider attempt. Routes still catch orchestrator setup failures and
-            # return emergency static only after execution paths fail.
+            # Emergency mode is a control-plane state only. A failed dependency
+            # snapshot must not bypass live provider attempts or manufacture
+            # assistant output.
             logger.warning(
                 "Runtime is marked emergency_fallback; allowing chat route/provider fallback to execute",
                 extra={
@@ -1422,40 +1383,13 @@ class ChatRuntimeControlPlane:
         return False
 
     async def _has_live_provider_path(self) -> bool:
-        """Query the existing provider router/registry before blocking chat in emergency mode."""
+        """Return composed expression-path availability without provider execution."""
         try:
-            from ai_karen_engine.integrations.llm_registry import get_registry
-
-            registry = get_registry()
-
-            for provider_name in registry.list_providers():
-                if provider_name in {"fallback", "copilotkit", "custom_copilotkit"}:
-                    continue
-                provider_info = registry.get_provider_info(provider_name)
-                if not isinstance(provider_info, dict):
-                    continue
-                if provider_info.get("health_status") != "healthy":
-                    continue
-                if provider_name == "builtin_vllm":
-                    if (
-                        provider_info.get("runtime") == "vllm"
-                        and not provider_info.get("initialization_error")
-                    ):
-                        return True
-                    continue
-                if provider_name == "builtin_transformers":
-                    if provider_info.get("transformers_available") is True:
-                        return True
-                    continue
-                available_models = provider_info.get("available_models")
-                if provider_info.get("requires_api_key") is False and isinstance(
-                    available_models,
-                    list,
-                ) and available_models:
-                    return True
+            healthy, _ = self._composition.expression_gateway.availability()
+            return healthy
         except Exception as exc:
             logger.debug("Live provider path probe failed: %s", exc)
-        return False
+            return False
 
     def _compute_optimal_mode(self) -> RuntimeMode:
         """
@@ -2419,6 +2353,19 @@ def serialize_runtime_response(response: RuntimeResponse) -> Optional[Dict[str, 
             "support_hint": response.support_hint,
         }
 
+    if isinstance(response, ApprovalRequiredResponse):
+        return {
+            "mode": response.mode,
+            "message": response.message,
+            "approval_id": response.approval_id,
+            "status": response.status,
+            "intent": response.intent,
+            "risk_level": response.risk_level,
+            "reason_codes": list(response.reason_codes),
+            "expires_at": response.expires_at,
+            "system_status_code": response.system_status_code,
+        }
+
     raise TypeError(f"Unsupported runtime response type: {type(response)!r}")
 
 
@@ -2435,7 +2382,9 @@ async def get_chat_runtime_control_plane() -> ChatRuntimeControlPlane:
     """Get the global control plane instance (lazy-initialized)."""
     global _runtime_control_plane
     if _runtime_control_plane is None:
-        _runtime_control_plane = ChatRuntimeControlPlane()
+        _runtime_control_plane = ChatRuntimeControlPlane(
+            composition=get_runtime_composition()
+        )
         await _runtime_control_plane.initialize()
     return _runtime_control_plane
 
@@ -2449,6 +2398,7 @@ __all__ = [
     "MaintenanceResponse",
     "EmergencyFallbackResponse",
     "DegradedResponse",
+    "ApprovalRequiredResponse",
     "RuntimeSnapshot",
     "RuntimeResponse",
     "serialize_runtime_response",

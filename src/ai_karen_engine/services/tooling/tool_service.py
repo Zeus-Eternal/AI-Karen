@@ -6,6 +6,7 @@ creating a standardized way to discover, validate, and execute tools across the 
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import time
@@ -74,6 +75,11 @@ class ToolMetadata:
     rate_limit: Optional[int] = None  # requests per minute
     timeout: int = 30  # seconds
     status: ToolStatus = ToolStatus.AVAILABLE
+    # Explicit opt-in by an audited implementation: no external or filesystem
+    # effects, no credential access, no independent model dispatch.
+    workflow_local_compute: bool = False
+    # Explicit deterministic, side-effect-free result reuse contract.
+    cacheable_local_compute: bool = False
 
 
 class ToolInput(BaseModel):
@@ -84,6 +90,8 @@ class ToolInput(BaseModel):
     user_id: Optional[str] = None
     session_id: Optional[str] = None
     request_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    governed_execution: bool = False
+    workflow_local_compute: bool = False
 
 
 class ToolOutput(BaseModel):
@@ -184,9 +192,21 @@ class BaseTool(ABC):
             
         except Exception as e:
             execution_time = time.time() - start_time
-            error_message = str(e)
-            
-            logger.error(f"Tool {self.metadata.name} execution failed: {error_message}")
+            # Governed execution errors must not emit provider text that may
+            # contain credentials or secret-bearing request data.
+            if tool_input.governed_execution:
+                error_message = f"Tool execution failed ({type(e).__name__})"
+                logger.error(
+                    "tool.governed_execution_failed",
+                    extra={
+                        "tool": self.metadata.name,
+                        "request_id": tool_input.request_id,
+                        "error_type": type(e).__name__,
+                    },
+                )
+            else:
+                error_message = str(e)
+                logger.error(f"Tool {self.metadata.name} execution failed: {error_message}")
             
             return ToolOutput(
                 success=False,
@@ -621,7 +641,9 @@ class ToolService:
     def __init__(self, registry: Optional[ToolRegistry] = None):
         """Initialize tool service."""
         self.registry = registry or ToolRegistry()
-        self.execution_cache: Dict[str, ToolOutput] = {}
+        self.execution_cache: Dict[str, tuple[BaseTool, float, ToolOutput]] = {}
+        self._cache_generation = 0
+        self.max_cache_entries = 1000
         self.cache_ttl = 300  # 5 minutes
         
         # Service settings
@@ -642,13 +664,14 @@ class ToolService:
     def _bootstrap_builtin_tools(self) -> None:
         """Register built-in production tools so the registry is not empty on startup."""
         try:
-            from ai_karen_engine.tools.production_tools import get_production_tools
+            from ai_karen_engine.tools import register_production_tools
 
-            for tool in get_production_tools():
-                if self.registry.get_tool(tool.metadata.name) is None:
-                    self.registry.register_tool(tool)
-        except Exception as e:
-            logger.warning(f"Failed to register production tools: {e}")
+            register_production_tools(self.registry)
+        except Exception as exc:
+            logger.warning(
+                "tool.production_bootstrap_failed",
+                extra={"error_type": type(exc).__name__},
+            )
 
     async def execute_tool(self, tool_input: ToolInput) -> ToolOutput:
         """
@@ -661,14 +684,8 @@ class ToolService:
             Tool output with result or error
         """
         try:
-            # Check cache first
-            if self.enable_caching:
-                cached_result = self._get_cached_result(tool_input)
-                if cached_result:
-                    self.metrics["executions_cached"] += 1
-                    return cached_result
-            
-            # Get tool
+            # Resolve the registered implementation before consulting cache:
+            # aliases must not bypass the governed Search admission boundary.
             tool = self.registry.get_tool(tool_input.tool_name)
             if not tool:
                 return ToolOutput(
@@ -679,6 +696,19 @@ class ToolService:
                     request_id=tool_input.request_id
                 )
             
+            runtime_search = getattr(tool.metadata, "name", None) == "web_search"
+            if runtime_search and not tool_input.governed_execution:
+                raise PermissionError(
+                    "Original runtime search authority required; use Chat or Search workspace."
+                )
+            # Check the actual resolved implementation, not a graph alias.
+            if tool_input.workflow_local_compute and (
+                not tool_input.governed_execution
+                or tool.metadata.workflow_local_compute is not True
+                or tool.metadata.name != tool_input.tool_name
+            ):
+                raise PermissionError("workflow_tool_not_local_compute")
+
             # Check tool status
             if tool.metadata.status != ToolStatus.AVAILABLE:
                 return ToolOutput(
@@ -689,12 +719,27 @@ class ToolService:
                     request_id=tool_input.request_id
                 )
             
-            # Execute tool
+            # Admission/status checks must precede reuse. Cache only explicitly
+            # audited local compute, never governed or rate-limited actions.
+            cache_key = self._generate_cache_key(tool_input, tool)
+            cache_generation = self._cache_generation
+            if cache_key is not None:
+                cached_result = self._get_cached_result(cache_key, tool, tool_input)
+                if cached_result is not None:
+                    self.metrics["executions_cached"] += 1
+                    return cached_result
+
             result = await tool.execute(tool_input)
-            
-            # Cache successful results
-            if self.enable_caching and result.success:
-                self._cache_result(tool_input, result)
+
+            # Do not repopulate after a concurrent invalidation, replacement,
+            # scope/parameter mutation or status/eligibility change.
+            if (
+                cache_key is not None and result.success
+                and cache_generation == self._cache_generation
+                and self.registry.get_tool(tool_input.tool_name) is tool
+                and self._generate_cache_key(tool_input, tool) == cache_key
+            ):
+                self._cache_result(cache_key, tool, result)
             
             # Update metrics
             self.metrics["executions_total"] += 1
@@ -711,81 +756,146 @@ class ToolService:
             return result
             
         except Exception as e:
-            logger.error(f"Tool service execution error: {e}")
+            if tool_input.governed_execution:
+                logger.error(
+                    "tool.governed_service_failed",
+                    extra={
+                        "tool": tool_input.tool_name,
+                        "request_id": tool_input.request_id,
+                        "error_type": type(e).__name__,
+                    },
+                )
+            else:
+                logger.error(f"Tool service execution error: {e}")
             self.metrics["executions_total"] += 1
             self.metrics["executions_failed"] += 1
             
             return ToolOutput(
                 success=False,
                 result=None,
-                error=f"Tool service error: {str(e)}",
+                error=(
+                    f"Tool service failed ({type(e).__name__})"
+                    if tool_input.governed_execution
+                    else f"Tool service error: {str(e)}"
+                ),
                 execution_time=0.0,
                 request_id=tool_input.request_id
             )
     
-    def _get_cached_result(self, tool_input: ToolInput) -> Optional[ToolOutput]:
-        """Get cached result if available and not expired."""
-        cache_key = self._generate_cache_key(tool_input)
-        
-        if cache_key in self.execution_cache:
-            cached_result = self.execution_cache[cache_key]
-            
-            # Check if cache is still valid
-            age = (datetime.utcnow() - cached_result.timestamp).total_seconds()
-            if age < self.cache_ttl:
-                # Create new output with updated request_id
-                return ToolOutput(
-                    success=cached_result.success,
-                    result=cached_result.result,
-                    error=cached_result.error,
-                    execution_time=0.0,  # Cached, so no execution time
-                    request_id=tool_input.request_id,
-                    metadata={**(cached_result.metadata or {}), "cached": True}
-                )
-            else:
-                # Remove expired cache entry
-                del self.execution_cache[cache_key]
-        
-        return None
-    
-    def _cache_result(self, tool_input: ToolInput, result: ToolOutput):
-        """Cache execution result."""
-        cache_key = self._generate_cache_key(tool_input)
-        self.execution_cache[cache_key] = result
-        
-        # Clean up old cache entries periodically
-        if len(self.execution_cache) > 1000:  # Arbitrary limit
-            self._cleanup_cache()
-    
-    def _generate_cache_key(self, tool_input: ToolInput) -> str:
-        """Generate cache key for tool input."""
-        # Create deterministic key from tool name and parameters
-        key_data = {
-            "tool_name": tool_input.tool_name,
-            "parameters": tool_input.parameters
-        }
-        return f"{tool_input.tool_name}:{hash(json.dumps(key_data, sort_keys=True))}"
-    
-    def _cleanup_cache(self):
-        """Clean up expired cache entries."""
-        now = datetime.utcnow()
-        expired_keys = []
-        
-        for key, result in self.execution_cache.items():
-            age = (now - result.timestamp).total_seconds()
-            if age >= self.cache_ttl:
-                expired_keys.append(key)
-        
-        for key in expired_keys:
-            del self.execution_cache[key]
-    
+    @staticmethod
+    def _is_plain_json(value: Any, depth: int = 0) -> bool:
+        """Do not collapse tuples, custom mappings or non-string keys into JSON."""
+        if depth > 64:
+            return False
+        if value is None or type(value) in (str, bool, int, float):
+            return True
+        if type(value) is list:
+            return all(ToolService._is_plain_json(item, depth + 1) for item in value)
+        if type(value) is dict:
+            return all(type(key) is str and ToolService._is_plain_json(item, depth + 1)
+                       for key, item in value.items())
+        return False
+
+    def _generate_cache_key(self, tool_input: ToolInput, tool: BaseTool) -> Optional[str]:
+        """Only complete scoped local compute may reuse a result.
+
+        Scope is supplied by trusted callers, not established by this cache.
+        Unknown implementations and non-JSON context are deliberately uncached.
+        """
+        metadata = tool.metadata
+        if (
+            not self.enable_caching or tool_input.governed_execution
+            or tool_input.workflow_local_compute
+            or getattr(metadata, "workflow_local_compute", False) is not True
+            or getattr(metadata, "cacheable_local_compute", False) is not True
+            or getattr(metadata, "requires_auth", True) is not False
+            or getattr(metadata, "rate_limit", None) is not None
+            or metadata.status != ToolStatus.AVAILABLE
+            or getattr(metadata, "name", None) == "web_search"
+        ):
+            return None
+        context = tool_input.user_context or {}
+        actor, tenant, session = tool_input.user_id, context.get("tenant_id"), tool_input.session_id
+        if not all(isinstance(v, str) and v and v == v.strip() for v in (actor, tenant, session)):
+            return None
+        if actor.lower() == "anonymous" or tenant.lower() in {"default", "dev-tenant"}:
+            return None
+        if context.get("user_id", actor) != actor or context.get("session_id", session) != session:
+            return None
+        if not self._is_plain_json(tool_input.parameters) or not self._is_plain_json(context):
+            return None
+        try:
+            data = json.dumps({
+                "tool": tool_input.tool_name,
+                "implementation": id(tool),
+                "version": metadata.version,
+                "actor": actor, "tenant": tenant, "session": session,
+                "parameters": tool_input.parameters, "context": context,
+            }, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+            # Bound key generation and retained response size independently.
+            encoded = data.encode("utf-8")
+            if len(encoded) > 256 * 1024:
+                return None
+            return hashlib.sha256(encoded).hexdigest()
+        except (TypeError, ValueError, OverflowError, RecursionError, UnicodeError):
+            return None
+
+    def _get_cached_result(self, key: str, tool: BaseTool, tool_input: ToolInput) -> Optional[ToolOutput]:
+        entry = self.execution_cache.get(key)
+        if entry is None:
+            return None
+        owner, expiry, result = entry
+        if owner is not tool or time.monotonic() >= expiry:
+            self.execution_cache.pop(key, None)
+            return None
+        try:
+            # Detached result prevents a caller mutating another response.
+            detached = result.model_copy(deep=True)
+            detached.request_id = tool_input.request_id
+            detached.execution_time = 0.0
+            detached.metadata = {**(detached.metadata or {}), "cached": True}
+            return detached
+        except Exception:
+            self.execution_cache.pop(key, None)
+            return None
+
+    def _cache_result(self, key: str, tool: BaseTool, result: ToolOutput) -> None:
+        """Bound process-local retention; never cache non-JSON tool results."""
+        try:
+            if not self._is_plain_json(result.result) or not self._is_plain_json(result.metadata):
+                return
+            encoded = result.model_dump_json().encode("utf-8")
+            if len(encoded) > 256 * 1024:
+                return
+            detached = result.model_copy(deep=True)
+        except Exception:
+            return
+        self._cleanup_cache()
+        if self.cache_ttl <= 0 or self.max_cache_entries <= 0:
+            return
+        if key not in self.execution_cache and len(self.execution_cache) >= self.max_cache_entries:
+            self.execution_cache.pop(next(iter(self.execution_cache)))
+        self.execution_cache[key] = (tool, time.monotonic() + self.cache_ttl, detached)
+
+    def _cleanup_cache(self) -> None:
+        now = time.monotonic()
+        for key, (_, expiry, _) in tuple(self.execution_cache.items()):
+            if expiry <= now:
+                self.execution_cache.pop(key, None)
+
     def register_tool(self, tool: BaseTool, aliases: Optional[List[str]] = None) -> bool:
         """Register a tool."""
-        return self.registry.register_tool(tool, aliases)
+        registered = self.registry.register_tool(tool, aliases)
+        if registered:
+            self.clear_cache()
+        return registered
     
     def unregister_tool(self, tool_name: str) -> bool:
         """Unregister a tool."""
-        return self.registry.unregister_tool(tool_name)
+        removed = self.registry.unregister_tool(tool_name)
+        if removed:
+            self.clear_cache()
+        return removed
     
     def list_tools(self, category: Optional[ToolCategory] = None, status: Optional[ToolStatus] = None) -> List[str]:
         """List available tools."""
@@ -814,6 +924,7 @@ class ToolService:
     
     def clear_cache(self):
         """Clear execution cache."""
+        self._cache_generation += 1
         self.execution_cache.clear()
     
     async def health_check(self) -> Dict[str, Any]:

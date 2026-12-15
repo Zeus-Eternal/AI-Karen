@@ -1,515 +1,646 @@
-"""
-Secure Chat Runtime API Routes with Comprehensive Validation
+"""Canonical HTTP/SSE ingress for AI KAREN chat execution.
 
-This module provides secure chat API endpoints with:
-- Comprehensive input validation using Pydantic models
-- Parameterized database queries to prevent injection
-- Rate limiting and abuse prevention
-- Proper error handling with structured logging
-- Authentication and authorization checks
+This module owns transport validation and response translation only. Provider
+selection, fallback policy, memory, prompt assembly, persistence, and execution
+remain authoritative in ChatRuntime.
 """
+
+from __future__ import annotations
 
 import json
 import logging
-import time
-from typing import Dict, List, Optional, Any
-from datetime import datetime
-
-from fastapi import APIRouter, HTTPException, Depends, Request, BackgroundTasks
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field, field_validator
 import re
+import time
 import uuid
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from contextlib import aclosing, suppress
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
-from ai_karen_engine.core.services.dependencies import bypass_user_context_func
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, ValidationError, field_validator, model_validator
 
-from ai_karen_engine.core.logging import get_logger
+from ai_karen_engine.core.logging import get_structured_logger
+from ai_karen_engine.core.runtime.chat_runtime import get_chat_runtime
+from ai_karen_engine.core.runtime.ag_ui_event_projection import AGUIEventProjection
+from ai_karen_engine.core.runtime.owned_history_projection import (
+    UnreplayableHistory, project_owned_history,
+)
+from ai_karen_engine.persistence.repositories.chat_run_repository import (
+    DraftSubmissionConflict,
+    SqlChatRunRepository,
+    draft_revision_from_submission_id,
+    draft_attachment_digest_from_submission_id,
+)
+from ai_karen_engine.core.model_runtime.provider_contracts import NativeRetirementUnverified
+from ai_karen_engine.core.runtime.chat_run_lifecycle import (
+    ChatRunConflict,
+    ChatRunCancellationRequested,
+    ChatRunLease,
+    ChatRunLeaseLost,
+    get_chat_run_coordinator,
+)
+from ai_karen_engine.config.runtime import (
+    ag_ui_attachment_submission_enabled,
+    get_runtime_settings,
+)
+from ai_karen_engine.core.runtime.chat_runtime_contract import (
+    ChatExecutionContext,
+    SearchRetrievalOptions,
+    ChatExecutionRequest,
+    ChatExecutionResult,
+    ChatExecutionStatus,
+    ChatStreamChunk,
+    ChatStreamEventType,
+)
 from ai_karen_engine.core.runtime.chat_runtime_control_plane import (
-    MaintenanceResponse,
-    EmergencyFallbackResponse,
-    DegradedResponse,
-    serialize_runtime_response,
     runtime_response_http_status,
+    serialize_runtime_response,
 )
-from ai_karen_engine.core.runtime.chat_runtime_service import get_chat_runtime_service
-from ai_karen_engine.models.shared_types import (
-    CanonicalChatRequest,
-    CanonicalChatResponse,
+from ai_karen_engine.core.services.dependencies import (
+    bypass_user_context_func,
+    get_chat_execution_context,
 )
-from ai_karen_engine.utils.chat_helpers import normalize_session_id as normalize_chat_session_id
-from ai_karen_engine.services.streaming.stream_processor import AsyncStreamProcessor
-from ai_karen_engine.core.operations.metrics_manager import get_metrics_manager
+from ai_karen_engine.auth.models import UserData
+from ai_karen_engine.services.database.repositories.conversation_repository import (
+    validate_draft_attachment_references,
+)
+from ai_karen_engine.services.approvals import (
+    ApprovalNotFoundError,
+    ApprovalScopeError,
+    ApprovalStateError,
+    get_approval_service,
+)
 
 logger = logging.getLogger(__name__)
-router = APIRouter(prefix="/api/chat", tags=["chat"])
-security = HTTPBearer()
+router = APIRouter(tags=["chat"])
 
 
-def _runtime_metadata_from_orchestrator_response(
-    response: CanonicalChatResponse,
-    *,
-    response_id: str,
-    requested_model: Optional[str],
-) -> Dict[str, Any]:
-    """Expose a stable backend-confirmed metadata shape for chat runtime clients."""
-    metadata = dict(response.metadata or {})
-    metadata.setdefault("response_id", response_id)
-    metadata.setdefault("request_id", getattr(response, "request_id", None))
-    metadata.setdefault("correlation_id", response.correlation_id)
-    metadata.setdefault("conversation_id", getattr(response, "conversation_id", None))
-    metadata.setdefault(
-        "assistant_message_id", getattr(response, "assistant_message_id", None)
-    )
-    metadata.setdefault(
-        "status",
-        response.status.value
-        if hasattr(response.status, "value")
-        else str(response.status),
-    )
-    metadata.setdefault("execution_path", getattr(response, "execution_path", None))
-    metadata.setdefault("processing_time", response.processing_time)
-    metadata.setdefault("used_fallback", response.used_fallback)
-    metadata.setdefault("context_used", response.context_used)
-    metadata.setdefault("telemetry", getattr(response, "telemetry", {}) or {})
-    metadata.setdefault(
-        "persistence",
-        {
-            "canonical_store": "postgres",
-            "assistant_persisted": bool(
-                getattr(response, "assistant_message_id", None)
-            ),
-        },
-    )
-    metadata.setdefault("model", requested_model or "orchestrated")
-    return metadata
-
-
-# Pydantic models for request/response validation
 class ChatMessage(BaseModel):
-    """Chat message model with comprehensive validation"""
+    """Validated chat message accepted by the HTTP ingress."""
 
-    content: str = Field(
-        ...,
-        min_length=1,
-        max_length=10000,
-        description="Message content",
-        examples=["Hello, how can I help you today?"],
-    )
-    message_type: str = Field(
-        default="user",
-        pattern=r"^(user|assistant|system)$",
-        description="Type of message",
-    )
-    metadata: Optional[Dict[str, Any]] = Field(
-        default=None, description="Optional message metadata"
-    )
+    content: str = Field(..., min_length=1, max_length=10000)
+    message_type: str = Field(default="user", pattern=r"^(user|assistant|system)$")
+    metadata: Optional[Dict[str, Any]] = None
 
     @field_validator("content")
     @classmethod
-    def validate_content(cls, v):
-        """Validate message content for security issues"""
-        if not isinstance(v, str):
-            raise ValueError("Content must be a string")
+    def validate_content(cls, value: str) -> str:
+        return value.strip()
 
-        # Check for injection patterns
-        dangerous_patterns = [
-            r"<script[^>]*>.*?</script>",  # XSS
-            r"javascript:",  # JavaScript protocol
-            r"vbscript:",  # VBScript protocol
-            r"onload\s*=",  # Event handlers
-            r"onerror\s*=",  # Event handlers
-            r"SELECT\s+.*\s+FROM",  # SQL injection
-            r"DROP\s+TABLE",  # SQL injection
-            r"INSERT\s+INTO",  # SQL injection
-            r"UPDATE\s+.*\s+SET",  # SQL injection
-            r"DELETE\s+FROM",  # SQL injection
-            r"exec\s*\(",  # Code execution
-            r"system\s*\(",  # System command execution
-            r"subprocess\.",  # Subprocess calls
-            r"os\.",  # OS module access
-            r"__import__",  # Python import
-            r"eval\s*\(",  # Code evaluation
-        ]
 
-        content_lower = v.lower()
-        for pattern in dangerous_patterns:
-            if re.search(pattern, content_lower, re.IGNORECASE):
-                raise ValueError(f"Potentially dangerous content detected: {pattern}")
+class SearchRetrievalInput(BaseModel):
+    """Untrusted retrieval preferences; no execution grants or provider authority."""
 
-        return v.strip()
+    model_config = ConfigDict(extra="forbid")
+    allowed_domains: tuple[StrictStr, ...] = ()
+    blocked_domains: tuple[StrictStr, ...] = ()
+    time_range: Optional[StrictStr] = None
+    prefer_recent: Optional[StrictBool] = None
+    max_urls: Optional[StrictInt] = None
+
+    def to_runtime(self) -> SearchRetrievalOptions:
+        return SearchRetrievalOptions(**self.model_dump())
+
+    @model_validator(mode="after")
+    def validate_runtime_contract(self) -> "SearchRetrievalInput":
+        self.to_runtime()
+        return self
 
 
 class ChatRequest(BaseModel):
-    """Chat request model with comprehensive validation"""
+    """Validated non-streaming or streaming chat request."""
 
-    messages: List[ChatMessage] = Field(
-        ..., min_length=1, max_length=50, description="List of chat messages"
-    )
-    preferred_llm_provider: Optional[str] = Field(
-        default=None,
-        max_length=100,
-        description="Canonical preferred provider ID.",
-    )
-    preferred_model: Optional[str] = Field(
-        default=None,
-        max_length=200,
-        description="Canonical preferred model ID.",
-    )
+    messages: List[ChatMessage] = Field(..., min_length=1, max_length=50)
+    attachment_references: List[Dict[str, str]] = Field(default_factory=list, max_length=12)
+
+    @field_validator("attachment_references")
+    @classmethod
+    def validate_attachment_references(
+        cls, value: List[Dict[str, str]],
+    ) -> List[Dict[str, str]]:
+        return validate_draft_attachment_references(value)
+    preferred_llm_provider: Optional[str] = Field(default=None, max_length=100)
+    preferred_model: Optional[str] = Field(default=None, max_length=200)
     provider: Optional[str] = Field(
         default=None,
         max_length=100,
-        description="Deprecated alias for preferred_llm_provider.",
+        description="Deprecated compatibility alias for preferred_llm_provider.",
     )
     model: Optional[str] = Field(
         default=None,
         max_length=200,
-        description="Deprecated alias for preferred_model.",
+        description="Deprecated compatibility alias for preferred_model.",
     )
-    temperature: Optional[float] = Field(
-        default=0.7, ge=0.0, le=2.0, description="Sampling temperature"
-    )
+    temperature: Optional[float] = Field(default=0.7, ge=0.0, le=2.0)
     max_tokens: Optional[int] = Field(
-        default=None, ge=1, le=4096, description="Maximum tokens to generate"
+        default=None, ge=1,
+        description="Maximum output tokens per chat generation, subject to provider and execution limits.",
     )
-    stream: Optional[bool] = Field(
-        default=False, description="Whether to stream the response"
-    )
+    approval_id: Optional[str] = Field(default=None, max_length=64)
+    # Only a client-held per-action key may authorize retry-safe planner writes.
+    planner_idempotency_key: Optional[uuid.UUID] = None
+    stream: bool = False
     session_id: Optional[str] = Field(
         default=None,
         pattern=r"^[a-zA-Z0-9_-]+$",
         max_length=100,
-        description="Session identifier",
     )
+    conversation_id: Optional[str] = Field(default=None, max_length=100)
+    timezone: Optional[str] = Field(default=None, max_length=100)
+    search_retrieval_options: Optional[SearchRetrievalInput] = None
+
+    @field_validator("timezone")
+    @classmethod
+    def validate_timezone(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        normalized = value.strip()
+        if not normalized:
+            return None
+        if not re.fullmatch(r"[A-Za-z0-9_+\-/]+", normalized):
+            raise ValueError("Invalid timezone format")
+        return normalized
 
     @field_validator("messages")
     @classmethod
-    def validate_messages(cls, v):
-        """Validate message list for security issues"""
-        if not v:
-            raise ValueError("Messages list cannot be empty")
-
-        # Check total content length
-        total_length = sum(len(msg.content) for msg in v)
-        if total_length > 50000:  # 50KB total
+    def validate_messages(cls, messages: List[ChatMessage]) -> List[ChatMessage]:
+        if sum(len(message.content) for message in messages) > 50000:
             raise ValueError("Total message content too long")
-
-        return v
+        return messages
 
 
 class ChatResponse(BaseModel):
-    """Chat response model"""
+    """HTTP chat response envelope."""
 
-    response_id: str = Field(..., description="Unique response identifier")
-    content: str = Field(..., description="Generated response content")
-    model: str = Field(..., description="Model used for generation")
-    usage: Dict[str, int] = Field(..., description="Token usage information")
-    metadata: Dict[str, Any] = Field(..., description="Response metadata")
-    timestamp: datetime = Field(..., description="Response timestamp")
-
-
-class StreamChunk(BaseModel):
-    """Streaming response chunk model"""
-
-    response_id: str = Field(..., description="Response identifier")
-    chunk_id: int = Field(..., description="Chunk sequence number")
-    content: str = Field(..., description="Chunk content")
-    finished: bool = Field(default=False, description="Whether this is the final chunk")
-    metadata: Dict[str, Any] = Field(default_factory=dict, description="Chunk metadata")
+    response_id: str
+    content: str
+    model: str
+    usage: Dict[str, int]
+    metadata: Dict[str, Any]
+    structured_content: Dict[str, Any] = Field(default_factory=dict)
+    actions: List[Dict[str, Any]] = Field(default_factory=list)
+    citations: List[Dict[str, Any]] = Field(default_factory=list)
+    sources: List[Dict[str, Any]] = Field(default_factory=list)
+    attachments: List[Dict[str, Any]] = Field(default_factory=list)
+    artifacts: List[Dict[str, Any]] = Field(default_factory=list)
+    timestamp: datetime
 
 
-# Rate limiting and security
+class ChatStreamRequest(BaseModel):
+    """Compact request accepted by the canonical chat SSE route."""
+
+    message: str = Field(..., min_length=1, max_length=10000)
+    # Provisional same-session user turns only. Durable history still comes
+    # exclusively from the conversation repository in the runtime.
+    recent_user_messages: List[str] = Field(default_factory=list, max_length=12)
+    attachment_references: List[Dict[str, str]] = Field(default_factory=list, max_length=12)
+
+    @field_validator("attachment_references")
+    @classmethod
+    def validate_attachment_references(
+        cls, value: List[Dict[str, str]],
+    ) -> List[Dict[str, str]]:
+        return validate_draft_attachment_references(value)
+    workspace_run_id: Optional[str] = Field(default=None, min_length=1, max_length=128)
+    session_id: Optional[str] = Field(
+        default=None,
+        pattern=r"^[a-zA-Z0-9_-]+$",
+        max_length=100,
+    )
+    conversation_id: Optional[str] = Field(default=None, max_length=100)
+
+    preferred_llm_provider: Optional[str] = Field(default=None, max_length=100)
+    preferred_model: Optional[str] = Field(default=None, max_length=200)
+    temperature: Optional[float] = Field(default=0.7, ge=0.0, le=2.0)
+    max_tokens: Optional[int] = Field(
+        default=None, ge=1,
+        description="Maximum output tokens per chat generation, subject to provider and execution limits.",
+    )
+    approval_id: Optional[str] = Field(default=None, max_length=64)
+    planner_idempotency_key: Optional[uuid.UUID] = None
+    timezone: Optional[str] = Field(default=None, max_length=100)
+    search_retrieval_options: Optional[SearchRetrievalInput] = None
+
+    @field_validator("timezone")
+    @classmethod
+    def validate_timezone(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        normalized = value.strip()
+        if not normalized:
+            return None
+        if not re.fullmatch(r"[A-Za-z0-9_+\-/]+", normalized):
+            raise ValueError("Invalid timezone format")
+        return normalized
+
+    @field_validator("message")
+    @classmethod
+    def validate_message(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator("recent_user_messages")
+    @classmethod
+    def validate_recent_user_messages(cls, values: List[str]) -> List[str]:
+        normalized = [value.strip() for value in values]
+        if any(not value or len(value) > 500 for value in normalized):
+            raise ValueError("Recent user messages must contain 1-500 characters")
+        return normalized
+
+
+
+class AGUIRunRequest(BaseModel):
+    """Restricted AG-UI RunAgentInput ingress.
+
+    The caller may provide a thread identity and its current user turn.
+    Backend-owned history, tools, model selection, policy, and state are never
+    accepted as authority from this transport.
+    """
+
+    threadId: str = Field(..., min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    runId: str = Field(..., min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    messages: List[Dict[str, Any]] = Field(..., min_length=1, max_length=50)
+    tools: List[Dict[str, Any]] = Field(default_factory=list)
+    context: List[Dict[str, Any]] = Field(default_factory=list)
+    state: Dict[str, Any] = Field(default_factory=dict)
+    forwardedProps: Dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("state", mode="before")
+    @classmethod
+    def normalize_empty_ag_ui_state(cls, value: Any) -> Any:
+        """AG-UI clients may send null when no shared state is initialized.
+
+        Only null is normalized; nonempty dictionaries and all other types
+        remain subject to the existing strict schema and authorization gate.
+        """
+        return {} if value is None else value
+
+    def latest_user_submission_id(self) -> str:
+        """Untrusted, retry-stable user turn identity; never authorization."""
+        last = self.messages[-1]
+        value = last.get("id")
+        if (
+            last.get("role") != "user"
+            or not isinstance(value, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", value)
+        ):
+            raise ValueError("Invalid AG-UI user submission identity")
+        return value
+
+    def latest_user_message(self) -> str:
+        last = self.messages[-1]
+        if last.get("role") != "user":
+            raise ValueError("AG-UI run must end with a user message")
+        content = last.get("content")
+        if isinstance(content, str):
+            text = content
+        elif isinstance(content, list):
+            parts: List[str] = []
+            for part in content:
+                if not isinstance(part, dict) or part.get("type") != "text":
+                    raise ValueError("AG-UI multimodal messages are not yet supported")
+                value = part.get("text")
+                if not isinstance(value, str):
+                    raise ValueError("Invalid AG-UI text message part")
+                parts.append(value)
+            text = "".join(parts)
+        else:
+            raise ValueError("AG-UI user message must contain text")
+        if not 1 <= len(text.strip()) <= 10000:
+            raise ValueError("AG-UI user message must contain 1-10000 characters")
+        return text.strip()
+
+
 class SecurityValidator:
-    """Security validation utilities"""
+    """Transport-level input validation helpers."""
 
     @staticmethod
     def sanitize_session_id(session_id: Optional[str]) -> str:
-        """Generate secure session ID if not provided"""
         if not session_id:
             return f"session_{uuid.uuid4().hex[:16]}"
-
-        # Validate existing session ID
-        if not re.match(r"^[a-zA-Z0-9_-]+$", session_id):
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", session_id):
             raise ValueError("Invalid session ID format")
-
         return session_id
 
     @staticmethod
     def validate_user_input(user_input: str, max_length: int = 10000) -> str:
-        """Validate and sanitize user input"""
-        if not user_input:
-            return ""
-
-        # Length check
         if len(user_input) > max_length:
             raise ValueError(f"Input too long: {len(user_input)} > {max_length}")
-
-        # Remove null bytes and control characters
         sanitized = re.sub(r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]", "", user_input)
-
         return sanitized.strip()
 
 
-class ChatRuntimeHelper:
-    """Helper for chat runtime operations to keep routes thin."""
+def _require_execution_identity(user: Dict[str, Any]) -> Tuple[str, str]:
+    """Resolve authenticated user and tenant scope without synthesizing either."""
+    user_id = str(user.get("user_id") or "").strip()
+    tenant_id = str(user.get("tenant_id") or "").strip()
 
-    @staticmethod
-    async def gate_request() -> Optional[Any]:
-        """Consult the control plane for maintenance or degradation."""
-        runtime_response = await get_chat_runtime_service().ensure_control_plane_ready()
-
-        if runtime_response is not None:
-            if isinstance(runtime_response, DegradedResponse):
-                if runtime_response.is_minimal:
-                    from fastapi.responses import JSONResponse
-
-                    payload = serialize_runtime_response(runtime_response) or {}
-                    return JSONResponse(
-                        status_code=runtime_response_http_status(runtime_response)
-                        or 200,
-                        content=payload,
-                        headers={
-                            "Retry-After": str(runtime_response.retry_after_seconds)
-                        },
-                    )
-            elif isinstance(
-                runtime_response, (MaintenanceResponse, EmergencyFallbackResponse)
-            ):
-                from fastapi.responses import JSONResponse
-
-                payload = serialize_runtime_response(runtime_response) or {}
-                status_code = runtime_response_http_status(runtime_response) or 503
-                return JSONResponse(
-                    status_code=status_code,
-                    content=payload,
-                    headers={"Retry-After": str(runtime_response.retry_after_seconds)},
-                )
-        return None
-
-    @staticmethod
-    async def validate_provider_model(provider: Optional[str], model: Optional[str]) -> None:
-        """Validate provider/model against canonical runtime provider catalog."""
-        if not provider and not model:
-            return
-        from ai_karen_engine.api_routes.models.runtime_api import get_runtime_provider_catalog
-
-        catalog = await get_runtime_provider_catalog(current_user={"user_id":"system"})
-        providers = {p.id: p for p in (catalog.providers or [])}
-        if provider and provider not in providers:
-            raise HTTPException(status_code=400, detail=f"Provider '{provider}' not available in runtime catalog")
-        if provider and model and model != "auto":
-            provider_models = {m.id for m in (providers.get(provider).models or [])}
-            if provider_models and model not in provider_models:
-                raise HTTPException(status_code=400, detail=f"Model '{model}' not available for provider '{provider}'")
-
-    @staticmethod
-    async def get_user_provider_preferences() -> Dict[str, str]:
-        """Get user's preferred provider and model from settings."""
-        try:
-            from ai_karen_engine.services.formatting.settings_manager import get_settings_manager
-
-            settings = get_settings_manager()
-            provider = settings.get_setting("provider")
-            model = settings.get_setting("model")
-
-            if provider and model:
-                logger.debug(f"User provider preferences loaded: provider={provider}, model={model}")
-                return {"provider": provider, "model": model}
-
-            logger.debug("No user provider preferences found in settings")
-            return {}
-        except Exception as e:
-            logger.debug(f"Failed to load user preferences: {e}")
-            return {}
-
-
-    @staticmethod
-    def resolve_preferred_provider_model(
-        request: "ChatRequest",
-        user_preferences: Optional[Dict[str, str]] = None,
-    ) -> tuple[Optional[str], Optional[str]]:
-        """Resolve canonical provider/model with backward-compatible aliases."""
-        preferred_provider = (
-            request.preferred_llm_provider
-            or request.provider
-            or ((user_preferences or {}).get("provider"))
+    if not user_id:
+        raise HTTPException(
+            status_code=401,
+            detail="Authenticated user identity is incomplete",
         )
-        preferred_model = (
-            request.preferred_model
-            or request.model
-            or ((user_preferences or {}).get("model"))
+    if not tenant_id:
+        raise HTTPException(
+            status_code=401,
+            detail="Authenticated tenant context is required",
         )
-        return preferred_provider, preferred_model
-    @staticmethod
-    def normalize_messages(messages: List[ChatMessage]) -> List[Dict[str, Any]]:
-        """Normalize and sanitize messages for the orchestrator."""
-        validated = []
-        for msg in messages:
-            sanitized_content = SecurityValidator.validate_user_input(msg.content)
-            validated.append(
-                {
-                    "content": sanitized_content,
-                    "message_type": msg.message_type,
-                    "metadata": msg.metadata or {},
-                }
-            )
-        return validated
+    return user_id, tenant_id
 
-    @staticmethod
-    def to_langchain_messages(messages: List[Dict[str, Any]]) -> List[BaseMessage]:
-        """Convert normalized chat messages into LangChain messages."""
-        converted: List[BaseMessage] = []
-        for msg in messages:
-            content = str(msg.get("content") or "")
-            message_type = str(msg.get("message_type") or "user").lower()
-            if message_type == "assistant":
-                converted.append(AIMessage(content=content))
-            elif message_type == "system":
-                converted.append(SystemMessage(content=content))
-            else:
-                converted.append(HumanMessage(content=content))
-        return converted
 
-    @staticmethod
-    def extract_response_payload(state: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
-        """Pull final content/metadata from orchestrator state."""
-        formatted_response = state.get("formatted_response")
-        if formatted_response is not None:
-            if hasattr(formatted_response, "data"):
-                data = getattr(formatted_response, "data") or {}
-                metadata = getattr(formatted_response, "metadata") or {}
-                response_text = str(data.get("response") or data.get("content") or "")
-                return response_text, metadata
-            if isinstance(formatted_response, dict):
-                data = formatted_response.get("data") or {}
-                metadata = formatted_response.get("metadata") or {}
-                response_text = str(data.get("response") or data.get("content") or "")
-                return response_text, metadata
+def _normalize_messages(messages: List[ChatMessage]) -> List[Dict[str, Any]]:
+    return [
+        {
+            "role": message.message_type,
+            "content": SecurityValidator.validate_user_input(message.content),
+        }
+        for message in messages
+    ]
 
-        response_text = str(state.get("response") or state.get("llm_response") or "")
-        metadata = dict(state.get("response_metadata") or {})
-        return response_text, metadata
 
-    @staticmethod
-    def extract_stream_payload(chunk: Any) -> tuple[str, Dict[str, Any]]:
-        """Normalize stream updates into content plus metadata."""
-        if isinstance(chunk, dict):
-            for state_update in chunk.values():
-                if not isinstance(state_update, dict):
-                    continue
-                if "formatted_response" in state_update or "llm_response" in state_update:
-                    return ChatRuntimeHelper.extract_response_payload(state_update)
-                if "error" in state_update:
-                    return f"Error: {state_update['error']}", {
-                        "error": state_update["error"]
-                    }
-        if isinstance(chunk, str):
-            return chunk, {}
-        return "", {}
+def _execution_context(
+    *,
+    user: Dict[str, Any],
+    session_id: str,
+    conversation_id: Optional[str],
+    request_id: str,
+    correlation_id: str,
+) -> ChatExecutionContext:
+    user_id, tenant_id = _require_execution_identity(user)
+    return ChatExecutionContext(
+        user_id=user_id,
+        tenant_id=tenant_id,
+        session_id=session_id,
+        conversation_id=conversation_id,
+        request_id=request_id,
+        correlation_id=correlation_id,
+        roles=list(user.get("roles") or []),
+        permissions=list(user.get("permissions") or []),
+        authenticated_user=UserData.ensure(user),
+    )
 
-    @staticmethod
-    def build_orchestrator_request(
-        request: ChatRequest,
-        user: Dict[str, Any],
-        validated_messages: List[Dict[str, Any]],
-        response_id: str,
-        correlation_id: str,
-        session_id: str,
-        user_preferences: Optional[Dict[str, str]] = None,
-    ) -> CanonicalChatRequest:
-        """Build the canonical orchestrator request object."""
-        conversation_id = normalize_chat_session_id(session_id)
-        flattened_prompt = "\n".join(
-            msg["content"]
-            for msg in validated_messages
-            if msg.get("message_type") == "user"
-        ).strip()
 
-        preferred_provider, preferred_model = ChatRuntimeHelper.resolve_preferred_provider_model(request, user_preferences)
-
-        logger.info(f"Building chat request - preferred_provider: {preferred_provider}, preferred_model: {preferred_model}")
-
-        return CanonicalChatRequest(
+def _stream_execution_request(
+    *,
+    request: ChatStreamRequest,
+    user: Dict[str, Any],
+    session_id: str,
+    correlation_id: str,
+    response_id: str,
+) -> ChatExecutionRequest:
+    return ChatExecutionRequest(
+        messages=[
+            {
+                "role": "user",
+                "content": SecurityValidator.validate_user_input(request.message),
+            }
+        ],
+        context=_execution_context(
+            user=user,
+            session_id=session_id,
+            conversation_id=request.conversation_id,
             request_id=response_id,
             correlation_id=correlation_id,
-            tenant_id=str(user.get("tenant_id") or "default"),
-            message=flattened_prompt,
-            user_id=user["user_id"],
-            org_id=str(user.get("tenant_id") or "default"),
-            conversation_id=conversation_id,
-            session_id=conversation_id,
-            message_id=str(uuid.uuid4()),
-            streaming=bool(request.stream),
-            stream=bool(request.stream),
-            include_context=True,
-            attachments=[],
-            metadata={
-                "preferred_llm_provider": preferred_provider,
-                "preferred_model": preferred_model,
-                "provider": preferred_provider,
-                "model": preferred_model,
-                "temperature": request.temperature,
-                "max_tokens": request.max_tokens,
-                "messages": validated_messages,
-                "response_id": response_id,
+        ),
+        preferred_provider=request.preferred_llm_provider,
+        preferred_model=request.preferred_model,
+        temperature=request.temperature,
+        max_tokens=request.max_tokens,
+        search_retrieval_options=request.search_retrieval_options.to_runtime() if request.search_retrieval_options is not None else None,
+        stream=True,
+        attachment_references=list(request.attachment_references),
+        metadata={
+            "transport": "sse",
+            "ingress_recent_user_messages": [
+                SecurityValidator.validate_user_input(value, max_length=500)
+                for value in request.recent_user_messages
+            ],
+            **({"user_timezone": request.timezone} if request.timezone else {}),
+            **({"approval_id": request.approval_id} if request.approval_id else {}),
+            **({"planner_mutation_idempotency_key": str(request.planner_idempotency_key)}
+               if request.planner_idempotency_key else {}),
+        },
+    )
+
+
+async def _verified_workspace_run_reference(
+    *, run_id: str, user: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Resolve a chat work reference from the canonical owner-checked Medusa record.
+
+    This is context evidence, never an execution capability or approval.
+    """
+    from ai_karen_engine.api_routes.agents.runtime import (
+        get_my_run_context, get_run_control_plane,
+    )
+    return await get_my_run_context(
+        run_id,
+        current_user=UserData.ensure(user),
+        control_plane=get_run_control_plane(),
+    )
+
+
+def _runtime_error_response(
+    result: ChatExecutionResult, correlation_id: str,
+) -> JSONResponse:
+    """Translate the canonical runtime failure without exposing answer bytes."""
+    uncertain = (
+        result.metadata.extra.get("error_code") == "CHAT_TRANSCRIPT_FINALITY_UNVERIFIED"
+    )
+    return JSONResponse(
+        status_code=409 if uncertain else 503,
+        content={
+            "error_code": result.metadata.extra.get("error_code") or "CHAT_EXECUTION_FAILED",
+            "message": (
+                "Chat persistence is unverified. Check saved history before sending again."
+                if uncertain else "The chat runtime could not complete the response."
+            ),
+            "correlation_id": correlation_id,
+            "requires_retry": not uncertain,
+        },
+        headers={"X-Correlation-Id": correlation_id},
+    )
+
+
+async def _terminalized_chat_json_events(runtime_request: ChatExecutionRequest):
+    """Serialize runtime events once for every authenticated chat transport.
+
+    This ingress-owned serializer never chooses models, constructs answers,
+    claims persistence, or changes RuntimePolicy decisions. The first COMPLETE
+    or ERROR is final. Missing terminal/serialization/runtime failures produce
+    a safe ERROR; cancellation propagates without a fabricated terminal.
+    """
+    correlation_id = runtime_request.context.correlation_id
+    terminal_seen = False
+    consumer_closed = False
+    try:
+        # A client can disconnect just after receiving one SSE frame. Keep
+        # canonical producer cleanup deterministic, not dependent on GC.
+        async with aclosing(get_chat_runtime().execute_stream(runtime_request)) as stream:
+            async for chunk in stream:
+                if (
+                    chunk.type == ChatStreamEventType.COMPLETE
+                    and isinstance(chunk.metadata, dict)
+                    and chunk.metadata.get("transcript_persistence_status") == "unverified"
+                ):
+                    # A runtime COMPLETE envelope is not a durable success
+                    # receipt. All legacy wire adapters share this serializer.
+                    chunk = ChatStreamChunk(
+                        type=ChatStreamEventType.ERROR,
+                        content="Chat persistence is unverified. Check saved history before sending again.",
+                        correlation_id=correlation_id,
+                        metadata={
+                            "error_code": "CHAT_TRANSCRIPT_FINALITY_UNVERIFIED",
+                            "transcript_persistence_status": "unverified",
+                            "requires_retry": False,
+                        },
+                    )
+                encoded = json.dumps(
+                    chunk.to_sse_payload(), ensure_ascii=False, allow_nan=False,
+                )
+                # Set finality *before* yielding the terminal frame. An SSE
+                # consumer may close immediately at that suspension point.
+                if chunk.type in (ChatStreamEventType.COMPLETE, ChatStreamEventType.ERROR):
+                    terminal_seen = True
+                try:
+                    yield chunk.type, encoded
+                except GeneratorExit:
+                    # A downstream close is not a request for more SSE bytes.
+                    # Remember it even when producer cleanup replaces the
+                    # GeneratorExit with an ordinary exception.
+                    consumer_closed = True
+                    raise
+                if terminal_seen:
+                    return
+    except Exception as exc:
+        if consumer_closed:
+            logger.error(
+                "chat_stream_cleanup_failed_on_consumer_close",
+                extra={
+                    "correlation_id": correlation_id,
+                    "error_type": type(exc).__name__,
+                },
+            )
+            return
+        if terminal_seen:
+            # A producer teardown failure cannot put a second terminal event
+            # after one the consumer already received.
+            logger.error(
+                "chat_stream_cleanup_failed_after_terminal",
+                extra={
+                    "correlation_id": correlation_id,
+                    "error_type": type(exc).__name__,
+                },
+            )
+            return
+        # Driver/provider errors may embed prompts, SQL parameters, or secrets.
+        # Record the type and correlation only, never the raw exception text.
+        logger.error(
+            "chat_stream_transport_failed",
+            extra={
+                "correlation_id": correlation_id,
+                "error_type": type(exc).__name__,
             },
         )
+        event = ChatStreamChunk(
+            type=ChatStreamEventType.ERROR,
+            content="Chat streaming failed before completion.",
+            correlation_id=correlation_id,
+            metadata={
+                "error_code": "CHAT_STREAM_RUNTIME_EXCEPTION",
+                "error_type": type(exc).__name__,
+                "correlation_id": correlation_id,
+            },
+        )
+        yield ChatStreamEventType.ERROR, json.dumps(event.to_sse_payload())
+        return
+
+    logger.error(
+        "chat_stream_missing_terminal",
+        extra={
+            "correlation_id": correlation_id,
+            "error_code": "CHAT_SSE_MISSING_TERMINAL",
+        },
+    )
+    event = ChatStreamChunk(
+        type=ChatStreamEventType.ERROR,
+        content="The chat runtime stopped before completing its response.",
+        correlation_id=correlation_id,
+        metadata={
+            "error_code": "CHAT_SSE_MISSING_TERMINAL",
+            "error_type": "MissingTerminalEvent",
+            "correlation_id": correlation_id,
+        },
+    )
+    yield ChatStreamEventType.ERROR, json.dumps(event.to_sse_payload())
 
 
-# Dependency functions
-async def get_chat_orchestrator():
-    """Get chat orchestrator instance through canonical runtime service."""
-    return await get_chat_runtime_service().get_orchestrator()
+async def _sse(runtime_request: ChatExecutionRequest):
+    """Canonical SSE framing of one terminalized, authoritative runtime turn."""
+    # The first comment flushes headers without claiming model progress.
+    yield ": stream_connected\n\n"
+    # Close the serializer when the SSE consumer disconnects between frames.
+    # It in turn closes ChatRuntime.execute_stream, preserving cancellation.
+    async with aclosing(_terminalized_chat_json_events(runtime_request)) as events:
+        async for _event_type, packet in events:
+            yield f"data: {packet}\n\n"
+    yield "data: [DONE]\n\n"
 
 
-async def get_stream_processor():
-    """Get stream processor instance"""
-    # Create a new instance with default parameters
-    return AsyncStreamProcessor()
-
-
-# API endpoints
 @router.post("/chat", response_model=ChatResponse)
 async def create_chat_response(
     request: ChatRequest,
     background_tasks: BackgroundTasks,
     http_request: Request,
-    credentials: HTTPAuthorizationCredentials = Depends(security),
-    user: Dict[str, Any] = Depends(bypass_user_context_func),
+    user: Dict[str, Any] = Depends(get_chat_execution_context),
 ):
-    """
-    Create a chat response with comprehensive validation and security checks
-    """
+    """Validate HTTP input and delegate all chat execution to ChatRuntime."""
+    del background_tasks
     start_time = time.time()
     correlation_id = http_request.headers.get("X-Correlation-Id", str(uuid.uuid4()))
     response_id = str(uuid.uuid4())
     structured_logger = get_structured_logger()
+    session_id = "unknown"
 
     try:
-        # 1. Control Plane Gate
-        gate_response = await ChatRuntimeHelper.gate_request()
-        if gate_response:
-            return gate_response
-
-        # 2. Basic Validation & Normalization
+        user_id, _ = _require_execution_identity(user)
         session_id = SecurityValidator.sanitize_session_id(request.session_id)
-        validated_messages = ChatRuntimeHelper.normalize_messages(request.messages)
+        preferred_provider = request.preferred_llm_provider or request.provider
+        preferred_model = request.preferred_model or request.model
 
-        # Get user's preferred provider/model from settings
-        user_preferences = await ChatRuntimeHelper.get_user_provider_preferences()
-        preferred_provider, preferred_model = ChatRuntimeHelper.resolve_preferred_provider_model(request, user_preferences)
-        await ChatRuntimeHelper.validate_provider_model(preferred_provider, preferred_model)
+        runtime_request = ChatExecutionRequest(
+            messages=_normalize_messages(request.messages),
+            context=_execution_context(
+                user=user,
+                session_id=session_id,
+                conversation_id=request.conversation_id,
+                request_id=response_id,
+                correlation_id=correlation_id,
+            ),
+            preferred_provider=preferred_provider,
+            preferred_model=preferred_model,
+            temperature=request.temperature,
+            max_tokens=request.max_tokens,
+            search_retrieval_options=request.search_retrieval_options.to_runtime() if request.search_retrieval_options is not None else None,
+            stream=request.stream,
+            attachment_references=list(request.attachment_references),
+            metadata={
+                "transport": "http",
+                **({"user_timezone": request.timezone} if request.timezone else {}),
+                **({"approval_id": request.approval_id} if request.approval_id else {}),
+                **({"planner_mutation_idempotency_key": str(request.planner_idempotency_key)}
+                   if request.planner_idempotency_key else {}),
+            },
+        )
 
-        # 3. Log request start
         structured_logger.log_event(
             event="chat_request_started",
-            user_id=user["user_id"],
+            user_id=user_id,
             details={
                 "method": "POST",
-                "endpoint": "/api/chat/chat",
+                "endpoint": "/api/chat",
                 "correlation_id": correlation_id,
-                "message_count": len(validated_messages),
+                "message_count": len(runtime_request.messages),
                 "preferred_llm_provider": preferred_provider,
                 "preferred_model": preferred_model,
                 "stream": request.stream,
@@ -517,75 +648,9 @@ async def create_chat_response(
             },
         )
 
-        # 4. Build Orchestrator Request
-        orchestrator = await get_chat_orchestrator()
-        chat_request = ChatRuntimeHelper.build_orchestrator_request(
-            request, user, validated_messages, response_id, correlation_id, session_id, user_preferences
-        )
-        langchain_messages = ChatRuntimeHelper.to_langchain_messages(validated_messages)
-
-        # 5. Process Request
-        selected_model = preferred_model
-        selected_provider = preferred_provider
-
         if request.stream:
-            async def generate_stream():
-                try:
-                    async for chunk in orchestrator.stream_process(
-                        messages=langchain_messages,
-                        user_id=user["user_id"],
-                        session_id=session_id,
-                        config={
-                            "model": selected_model,
-                            "provider": selected_provider,
-                            "temperature": request.temperature,
-                            "max_tokens": request.max_tokens,
-                            "correlation_id": correlation_id,
-                            "request_config": chat_request.metadata,
-                        },
-                    ):
-                        content, metadata = ChatRuntimeHelper.extract_stream_payload(chunk)
-                        if content or metadata:
-                            event_type = "status" if metadata.get("status") and not content else "content"
-                            payload = {
-                                "content": content,
-                                "metadata": metadata,
-                                "finished": False,
-                                "event_type": event_type,
-                            }
-                            yield f"data: {json.dumps(payload)}\n\n"
-
-                    # Terminal event
-                    terminal_payload = {
-                        "content": "",
-                        "metadata": {"session_id": session_id},
-                        "finished": True,
-                        "event_type": "complete"
-                    }
-                    yield f"data: {json.dumps(terminal_payload)}\n\n"
-
-                except Exception as e:
-                    structured_logger.log_error(
-                        error=str(e),
-                        endpoint="/api/chat/chat",
-                        user_id=user["user_id"],
-                        correlation_id=correlation_id,
-                        context="orchestrator_stream_error",
-                    )
-                    error_chunk = {
-                        "content": "",
-                        "metadata": {
-                            "event": "error",
-                            "error": str(e),
-                            "session_id": session_id,
-                        },
-                        "finished": True,
-                        "event_type": "error",
-                    }
-                    yield f"data: {json.dumps(error_chunk)}\n\n"
-
             return StreamingResponse(
-                generate_stream(),
+                _sse(runtime_request),
                 media_type="text/event-stream",
                 headers={
                     "X-Correlation-Id": correlation_id,
@@ -594,190 +659,1564 @@ async def create_chat_response(
                     "Connection": "keep-alive",
                 },
             )
-        else:
-            final_state = await orchestrator.process(
-                messages=langchain_messages,
-                user_id=user["user_id"],
-                session_id=session_id,
-                config={
-                    "model": selected_model,
-                    "provider": selected_provider,
-                    "temperature": request.temperature,
-                    "max_tokens": request.max_tokens,
-                    "correlation_id": correlation_id,
-                    "request_config": chat_request.metadata,
-                },
-            )
-            processing_time = time.time() - start_time
-            response_text, response_metadata = ChatRuntimeHelper.extract_response_payload(
-                final_state
-            )
-            response_metadata = dict(response_metadata or {})
-            response_metadata.setdefault("response_id", response_id)
-            response_metadata.setdefault("correlation_id", correlation_id)
-            response_metadata.setdefault("session_id", session_id)
-            response_metadata.setdefault("used_fallback", bool(final_state.get("used_fallback", False)))
-            response_metadata.setdefault("context_used", bool(final_state.get("context_used", False)))
-            
-            # Extract LLM metadata from orchestrator state for provider fallback tracking
-            llm_metadata = final_state.get("llm_metadata", {})
-            if llm_metadata:
-                response_metadata.update({
-                    "requested_provider": llm_metadata.get("requested_provider"),
-                    "actual_provider": llm_metadata.get("actual_provider"),
-                    "requested_model": llm_metadata.get("requested_model"),
-                    "actual_model": llm_metadata.get("actual_model"),
-                    "runtime_engine": llm_metadata.get("runtime_engine"),
-                    "response_source": llm_metadata.get("response_source"),
-                    "fallback_level": llm_metadata.get("fallback_level", 0),
-                    "fallback_chain": llm_metadata.get("fallback_chain", []),
-                    "attempted_providers": llm_metadata.get("attempted_providers", []),
-                })
-                # Update used_fallback if fallback was actually used
-                if llm_metadata.get("used_fallback"):
-                    response_metadata["used_fallback"] = True
-                if llm_metadata.get("degraded_mode"):
-                    response_metadata["degraded_mode"] = True
 
-            # Log & Metrics (Thin wrapper around telemetry)
-            structured_logger.log_response(
-                status_code=200,
-                endpoint="/api/chat/chat",
-                user_id=user["user_id"],
-                correlation_id=correlation_id,
-                response_data={
-                    "response_id": response_id,
-                    "model": preferred_model or "orchestrated",
-                    "processing_time": processing_time,
-                },
-            )
+        result = await get_chat_runtime().execute(runtime_request)
 
-            return ChatResponse(
-                response_id=response_id,
-                content=response_text,
-                model=preferred_model or "orchestrated",
-                usage=(response_metadata.get("llm") or {}).get("usage", {}),
-                metadata=response_metadata,
-                timestamp=datetime.utcnow(),
-            )
+        if result.status == ChatExecutionStatus.GATE and result.gate_response is not None:
+            gate = result.gate_response
+            payload = serialize_runtime_response(gate) or {}
+            status_code = runtime_response_http_status(gate) or 503
+            headers: Dict[str, str] = {}
+            retry_after = getattr(gate, "retry_after_seconds", None)
+            if retry_after is not None:
+                headers["Retry-After"] = str(retry_after)
+            return JSONResponse(status_code=status_code, content=payload, headers=headers)
+
+        if result.status == ChatExecutionStatus.ERROR:
+            return _runtime_error_response(result, correlation_id)
+
+        response_metadata = result.metadata.to_dict()
+        actual_model = response_metadata.get("actual_model") or "unknown"
+        processing_time = time.time() - start_time
+
+        structured_logger.log_response(
+            status_code=200,
+            endpoint="/api/chat",
+            user_id=user_id,
+            correlation_id=correlation_id,
+            response_data={
+                "response_id": response_id,
+                "model": actual_model,
+                "processing_time": processing_time,
+            },
+        )
+
+        llm_metadata = response_metadata.get("llm")
+        usage = (
+            llm_metadata.get("usage", {})
+            if isinstance(llm_metadata, dict)
+            else {}
+        )
+        return ChatResponse(
+            response_id=response_id,
+            content=result.answer,
+            model=actual_model,
+            usage=usage,
+            metadata=response_metadata,
+            structured_content=result.structured_content,
+            actions=result.actions,
+            citations=result.citations,
+            sources=result.sources,
+            attachments=result.attachments,
+            artifacts=result.artifacts,
+            timestamp=datetime.now(timezone.utc),
+        )
 
     except HTTPException:
         raise
-    except ValueError as e:
+    except ValueError as exc:
         structured_logger.log_error(
-            error=str(e),
-            endpoint="/api/chat/chat",
-            user_id=user.get("user_id") or "unknown",
+            error="Invalid chat request",
+            endpoint="/api/chat",
+            user_id=str(user.get("user_id") or "unknown"),
             correlation_id=correlation_id,
             context="validation_error",
         )
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        structured_logger.log_error(
-            error=str(e),
-            endpoint=f"/api/chat/sessions/{session_id}",
-            user_id=user.get("user_id") or "unknown",
-            correlation_id=correlation_id,
-            context="unexpected_error",
-        )
-        raise HTTPException(status_code=500, detail="Internal server error")
+        raise HTTPException(status_code=400, detail="Invalid chat request") from exc
 
 
-@router.get("/sessions/{session_id}")
-async def get_chat_session(
-    session_id: str,
+@router.post("/chat/stream")
+async def stream_chat_response(
+    request: ChatStreamRequest,
     http_request: Request,
-    user: Dict[str, Any] = Depends(bypass_user_context_func),
+    user: Dict[str, Any] = Depends(get_chat_execution_context),
 ):
-    """
-    Get chat session history with validation and access control
-    """
+    """Validate SSE input and delegate streaming execution to ChatRuntime."""
     correlation_id = http_request.headers.get("X-Correlation-Id", str(uuid.uuid4()))
+    response_id = str(uuid.uuid4())
     structured_logger = get_structured_logger()
 
     try:
-        # Validate session ID format
-        if not re.match(r"^[a-zA-Z0-9_-]+$", session_id):
-            raise HTTPException(status_code=400, detail="Invalid session ID format")
+        user_id, _ = _require_execution_identity(user)
+        session_id = SecurityValidator.sanitize_session_id(request.session_id)
+        runtime_request = _stream_execution_request(
+            request=request,
+            user=user,
+            session_id=session_id,
+            correlation_id=correlation_id,
+            response_id=response_id,
+        )
+        if request.workspace_run_id:
+            verified = await _verified_workspace_run_reference(
+                run_id=request.workspace_run_id, user=user,
+            )
+            runtime_request.metadata["verified_workspace_run"] = verified
+        conversation_id = runtime_request.context.conversation_id or session_id
 
-        # Session management is not part of the current production chat orchestrator contract.
-        raise HTTPException(
-            status_code=501,
-            detail="Chat session retrieval is not implemented on the production orchestrator",
+        structured_logger.log_event(
+            event="chat_stream_started",
+            user_id=user_id,
+            details={
+                "endpoint": "/api/chat/stream",
+                "correlation_id": correlation_id,
+                "response_id": response_id,
+                "session_id": session_id,
+                "conversation_id": conversation_id,
+                "preferred_provider": runtime_request.preferred_provider,
+                "preferred_model": runtime_request.preferred_model,
+            },
         )
 
-        # Log access
-        structured_logger.log_event(
-            event="chat_session_access",
-            user_id=user["user_id"],
-            details={
-                "method": "GET",
-                "endpoint": f"/api/chat/sessions/{session_id}",
-                "correlation_id": correlation_id,
-                "session_id": session_id,
+        return StreamingResponse(
+            _sse(runtime_request),
+            media_type="text/event-stream",
+            headers={
+                "X-Correlation-Id": correlation_id,
+                "X-Response-Id": response_id,
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
             },
         )
 
     except HTTPException:
         raise
-    except Exception as e:
+    except ValueError as exc:
         structured_logger.log_error(
-            error=str(e),
-            endpoint=f"/api/chat/sessions/{session_id}",
-            user_id=user.get("user_id") or "unknown",
+            error="Invalid chat request",
+            endpoint="/api/chat/stream",
+            user_id=str(user.get("user_id") or "unknown"),
             correlation_id=correlation_id,
-            context="unexpected_error",
+            context="validation_error",
         )
-        raise HTTPException(status_code=500, detail="Internal server error")
+        raise HTTPException(status_code=400, detail="Invalid chat request") from exc
 
 
-@router.delete("/sessions/{session_id}")
-async def delete_chat_session(
-    session_id: str,
-    http_request: Request,
-    user: Dict[str, Any] = Depends(bypass_user_context_func),
+
+class _AGUIEventJournalWriteError(RuntimeError):
+    """Private classifier for a failed durable AG-UI event append."""
+
+
+async def _ag_ui_sse(
+    runtime_request: ChatExecutionRequest, *, thread_id: str, run_id: str,
+    run_lease: Optional[ChatRunLease] = None,
 ):
-    """
-    Delete chat session with validation and access control
-    """
-    correlation_id = http_request.headers.get("X-Correlation-Id", str(uuid.uuid4()))
-    structured_logger = get_structured_logger()
+    """Project canonical runtime chunks, with optional fenced observed cursor.
 
-    try:
-        # Validate session ID format
-        if not re.match(r"^[a-zA-Z0-9_-]+$", session_id):
-            raise HTTPException(status_code=400, detail="Invalid session ID format")
+    Every journaled AG-UI event is durably appended before the wire sends it.
+    Journal failure never turns an interrupted or unverified run into success.
+    Inference and the canonical transcript stay owned by ChatRuntime.
+    """
+    projection = AGUIEventProjection(thread_id=thread_id, run_id=run_id)
+    settings = get_runtime_settings()
+    journal_enabled = bool(
+        run_lease is not None
+        and getattr(settings.features, "enable_ag_ui_event_journal", False)
+        and settings.features.enable_ag_ui_bridge
+        and getattr(settings.features, "enable_ag_ui_durable_runs", False)
+    )
+    journal = get_chat_run_coordinator() if journal_enabled else None
+    canonical_stream = None
 
-        raise HTTPException(
-            status_code=501,
-            detail="Chat session deletion is not implemented on the production orchestrator",
+    async def frame(event: dict[str, Any]) -> str:
+        payload = json.dumps(event, ensure_ascii=False, allow_nan=False)
+        if journal is not None and run_lease is not None:
+            try:
+                seq = await journal.append_observed_event(run_lease, event)
+            except (ChatRunLeaseLost, ChatRunCancellationRequested):
+                # A revoked fence or authorized cancellation is not a
+                # storage outage and must retain its dedicated terminal code.
+                raise
+            except Exception as exc:
+                raise _AGUIEventJournalWriteError(
+                    "Durable AG-UI event append failed"
+                ) from exc
+            return f"id: {seq}\ndata: {payload}\n\n"
+        return f"data: {payload}\n\n"
+
+    async def error_frames(code: str, message: str):
+        # A journal error can occur AFTER projection marked itself terminal.
+        # Never let that terminal bit hide an honest transport failure.
+        chunk = ChatStreamChunk(
+            type=ChatStreamEventType.ERROR,
+            content=message,
+            correlation_id=runtime_request.context.correlation_id,
+            metadata={"error_code": code},
         )
+        projected = projection.project(chunk)
+        if not projected:
+            projected = [{"type": "RUN_ERROR", "message": message, "code": code}]
+        for event in projected:
+            try:
+                yield await frame(event)
+            except Exception as exc:
+                logger.error(
+                    "AG-UI event journal unavailable for error receipt",
+                    extra={
+                        "correlation_id": runtime_request.context.correlation_id,
+                        "error_type": type(exc).__name__,
+                    },
+                )
+                # An unjournaled diagnostic is not represented as durable.
+                yield f"data: {json.dumps(event)}\n\n"
 
-        # Log deletion
-        structured_logger.log_event(
-            event="chat_session_deletion_attempted",
-            user_id=user["user_id"],
-            details={
-                "method": "DELETE",
-                "endpoint": f"/api/chat/sessions/{session_id}",
-                "correlation_id": correlation_id,
-                "session_id": session_id,
+    yield ": stream_connected\n\n"
+    try:
+        # A failed first append must not start a provider execution.
+        yield await frame(projection.begin())
+        canonical_stream = get_chat_runtime().execute_stream(runtime_request)
+        if run_lease is not None:
+            canonical_stream = get_chat_run_coordinator().stream(
+                canonical_stream, lease=run_lease,
+            )
+        async for chunk in canonical_stream:
+            projected = projection.project(chunk)
+            if any(
+                event.get("type") == "RUN_ERROR"
+                and event.get("code") == "CHAT_TRANSCRIPT_FINALITY_UNVERIFIED"
+                for event in projected
+            ):
+                # This diagnostic is NOT a durable journal terminal. The
+                # existing ledger may already be completed or still running.
+                # Do not append a contradictory RUN_ERROR or assign a cursor.
+                for event in projected:
+                    yield f"data: {json.dumps(event, ensure_ascii=False, allow_nan=False)}\n\n"
+                break
+            for event in projected:
+                yield await frame(event)
+            if projection.terminal:
+                break
+    except NativeRetirementUnverified:
+        # This is a diagnostic only. Do not append a terminal event to a
+        # still-unresolved run, or project an acknowledged cancellation.
+        event = {
+            "type": "RUN_ERROR",
+            "code": "CHAT_NATIVE_RETIREMENT_UNVERIFIED",
+            "message": "Native execution retirement is unverified. Check run status before retrying.",
+        }
+        projection.project(ChatStreamChunk(
+            type=ChatStreamEventType.ERROR,
+            content=event["message"],
+            correlation_id=runtime_request.context.correlation_id,
+            metadata={"error_code": event["code"]},
+        ))
+        yield f"data: {json.dumps(event, ensure_ascii=False, allow_nan=False)}\n\n"
+    except ChatRunCancellationRequested:
+        # When cancellation is detected during a mid-stream event append
+        # (before ChatRunCoordinator.stream() has committed terminal status),
+        # retire the upstream stream and commit durable 'cancelled' state FIRST
+        # so TEXT_MESSAGE_END and RUN_ERROR journal cleanly with zero errors.
+        retirement_unverified = False
+        if canonical_stream is not None:
+            stream_to_close, canonical_stream = canonical_stream, None
+            try:
+                await stream_to_close.aclose()
+            except NativeRetirementUnverified:
+                retirement_unverified = True
+        if retirement_unverified:
+            event = {
+                "type": "RUN_ERROR",
+                "code": "CHAT_NATIVE_RETIREMENT_UNVERIFIED",
+                "message": "Native execution retirement is unverified. Check run status before retrying.",
+            }
+            projection.project(ChatStreamChunk(
+                type=ChatStreamEventType.ERROR,
+                content=event["message"],
+                correlation_id=runtime_request.context.correlation_id,
+                metadata={"error_code": event["code"]},
+            ))
+            yield f"data: {json.dumps(event, ensure_ascii=False, allow_nan=False)}\n\n"
+        else:
+            async for packet in error_frames(
+                "CHAT_STREAM_CANCELLED", "This chat run was cancelled.",
+            ):
+                yield packet
+    except ChatRunLeaseLost as exc:
+        if canonical_stream is not None:
+            stream_to_close, canonical_stream = canonical_stream, None
+            with suppress(Exception):
+                await stream_to_close.aclose()
+        logger.error(
+            "Fenced AG-UI run ended without authorized terminal",
+            extra={
+                "correlation_id": runtime_request.context.correlation_id,
+                "error_type": type(exc).__name__,
             },
         )
-
-        return {"message": "Session deleted successfully"}
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        structured_logger.log_error(
-            error=str(e),
-            endpoint=f"/api/chat/sessions/{session_id}",
-            user_id=user.get("user_id") or "unknown",
-            correlation_id=correlation_id,
-            context="unexpected_error",
+        code = (
+            "CHAT_SSE_MISSING_TERMINAL"
+            if str(exc) == "chat_run_missing_terminal"
+            else "CHAT_RUN_LEASE_LOST"
         )
-        raise HTTPException(status_code=500, detail="Internal server error")
+        async for packet in error_frames(
+            code, "Chat execution ended without verified completion.",
+        ):
+            yield packet
+    except Exception as exc:
+        logger.error(
+            "AG-UI runtime projection or journal failed",
+            extra={
+                "correlation_id": runtime_request.context.correlation_id,
+                "error_type": type(exc.__cause__ or exc).__name__,
+                "failure_source": (
+                    "event_journal" if isinstance(exc, _AGUIEventJournalWriteError)
+                    else "runtime_or_projection"
+                ),
+            },
+        )
+        if (
+            isinstance(exc, _AGUIEventJournalWriteError)
+            and canonical_stream is None
+            and run_lease is not None
+        ):
+            # Before inference, a failed start-event write is a durable
+            # failed run, not a user-visible fake model response.
+            with suppress(Exception):
+                await journal.fail_unstarted_event_journal(run_lease)
+        async for packet in error_frames(
+            "CHAT_EVENT_JOURNAL_UNAVAILABLE"
+            if isinstance(exc, _AGUIEventJournalWriteError)
+            else "CHAT_STREAM_RUNTIME_EXCEPTION",
+            "Chat streaming failed before verified completion.",
+        ):
+            yield packet
+    finally:
+        if canonical_stream is not None:
+            with suppress(Exception):
+                await canonical_stream.aclose()
+
+    for event in projection.fail_incomplete():
+        try:
+            yield await frame(event)
+        except Exception:
+            yield f"data: {json.dumps(event)}\n\n"
+
+@router.get("/chat/ag-ui/capabilities")
+async def get_ag_ui_transport_capabilities(
+    user: Dict[str, Any] = Depends(bypass_user_context_func),
+) -> Dict[str, Any]:
+    """Truthful, authenticated transport enablement; not a model health claim.
+
+    This read-only projection uses the same flag as the actual AG-UI route.
+    SDK discovery must not advertise an agent while backend ingress is disabled.
+    """
+    _require_execution_identity(user)
+    features = get_runtime_settings().features
+    return {
+        "enabled": bool(features.enable_ag_ui_bridge),
+        "governed_history": bool(
+            features.enable_ag_ui_bridge
+            and getattr(features, "enable_ag_ui_durable_runs", False)
+        ),
+        # Explicit protocol support, not inferred from governed history.
+        # This is not a claim of database, Storage or model readiness.
+        "attachment_draft_submission": ag_ui_attachment_submission_enabled(features),
+        "observed_event_journal": bool(
+            features.enable_ag_ui_bridge
+            and getattr(features, "enable_ag_ui_durable_runs", False)
+            and getattr(features, "enable_ag_ui_event_journal", False)
+        ),
+    }
+
+
+@router.get("/chat/ag-ui/runs/{thread_id}/{run_id}/events")
+async def get_ag_ui_run_observed_events(
+    thread_id: str,
+    run_id: str,
+    after: int = 0,
+    limit: int = 50,
+    user: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    """Read exactly one owner's observed AG-UI cursor, never execute/resume AI.
+
+    A crashed or expired worker is disclosed as interrupted; missing terminal
+    events are never invented from model intent or a UI-selected label.
+    """
+    features = get_runtime_settings().features
+    if not (
+        features.enable_ag_ui_bridge
+        and getattr(features, "enable_ag_ui_durable_runs", False)
+        and getattr(features, "enable_ag_ui_event_journal", False)
+    ):
+        raise HTTPException(status_code=404, detail="Run event history unavailable")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", run_id):
+        raise HTTPException(status_code=422, detail="Invalid run identity")
+    if type(after) is not int or not 0 <= after <= 2048:
+        raise HTTPException(status_code=422, detail="Invalid event cursor")
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise HTTPException(status_code=422, detail="Invalid event page limit")
+    try:
+        thread = str(uuid.UUID(thread_id))
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(
+            status_code=422, detail="Invalid conversation identity",
+        ) from exc
+    request_id = str(uuid.uuid4())
+    context = _execution_context(
+        user=user, session_id=thread, conversation_id=thread,
+        request_id=request_id, correlation_id=request_id,
+    )
+    try:
+        result = await get_chat_run_coordinator().read_observed_events(
+            context, run_id=run_id, after=after, limit=limit,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=404, detail="Chat run unavailable") from exc
+    except RuntimeError as exc:
+        if str(exc) == "conversation_not_found":
+            raise HTTPException(status_code=404, detail="Chat run unavailable") from exc
+        logger.error("Observed run-event read failed", extra={
+            "correlation_id": request_id, "error_type": type(exc).__name__,
+        })
+        raise HTTPException(status_code=503, detail="Run event history unavailable") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid run event query") from exc
+    except Exception as exc:
+        logger.error("Observed run-event storage failed", extra={
+            "correlation_id": request_id, "error_type": type(exc).__name__,
+        })
+        raise HTTPException(status_code=503, detail="Run event history unavailable") from exc
+    if result is None:
+        raise HTTPException(status_code=404, detail="Chat run unavailable")
+    return JSONResponse(
+        status_code=200, content=result,
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
+@router.get("/chat/ag-ui/pins")
+async def get_ag_ui_authorized_pins(
+    user: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    """List only freshly authorized, completed-run-attested saved pin pointers.
+
+    This is a non-executing, read-only transport adapter. All authorization
+    lives in the canonical runtime principal, conversation gateway and saved
+    presentation admission service. Neither raw pin ledger rows nor private
+    presentation payloads are exposed. Mutation APIs are not enabled.
+    """
+    features = get_runtime_settings().features
+    if not (
+        features.enable_ag_ui_bridge
+        and getattr(features, "enable_ag_ui_durable_runs", False)
+    ):
+        raise HTTPException(status_code=404, detail="Pin readback unavailable")
+
+    correlation_id = str(uuid.uuid4())
+    try:
+        context = _execution_context(
+            user=user, session_id=correlation_id,
+            conversation_id=None,
+            request_id=correlation_id, correlation_id=correlation_id,
+        )
+        context.require_authenticated_user()
+    except (PermissionError, ValueError, TypeError, AttributeError) as exc:
+        raise HTTPException(
+            status_code=401, detail="Authenticated pin readback required",
+        ) from exc
+
+    from ai_karen_engine.core.runtime.presentation_pin_readback import (
+        PresentationPinReadback,
+    )
+
+    try:
+        verified = await PresentationPinReadback().list_authorized(context=context)
+    except PermissionError as exc:
+        raise HTTPException(
+            status_code=403, detail="Pin readback denied",
+        ) from exc
+    except Exception as exc:
+        logger.error(
+            "Authorized presentation pin readback unavailable",
+            extra={
+                "correlation_id": correlation_id,
+                "event": "presentation_pin_readback_unavailable",
+                "error_type": type(exc).__name__,
+            },
+        )
+        raise HTTPException(
+            status_code=503, detail="Pin readback temporarily unavailable",
+            headers={"X-Correlation-Id": correlation_id},
+        ) from exc
+
+    return JSONResponse(
+        status_code=200,
+        content={
+            "schema_version": 1,
+            "read_only": True,
+            "pins": [
+                {
+                    "pin_id": pin.pin_id,
+                    "position": pin.position,
+                    "revision": pin.revision,
+                    "source": {
+                        "conversation_id": pin.admitted.reference.conversation_id,
+                        "assistant_message_id": pin.admitted.reference.assistant_message_id,
+                        "presentation_id": pin.admitted.reference.presentation_id,
+                        "evidence_ref": pin.admitted.reference.evidence_ref,
+                        "component_type": pin.admitted.component_type,
+                        "schema_version": pin.admitted.schema_version,
+                    },
+                }
+                for pin in verified
+            ],
+        },
+        headers={
+            "Cache-Control": "private, no-store",
+            "X-Correlation-Id": correlation_id,
+        },
+    )
+
+
+class PresentationPinMutationSourceRequest(BaseModel):
+    """Untrusted pointer identity, never authorization evidence."""
+
+    conversation_id: str = Field(..., min_length=36, max_length=36)
+    assistant_message_id: str = Field(..., min_length=36, max_length=36)
+    presentation_id: str = Field(..., min_length=1, max_length=160)
+    evidence_ref: str = Field(..., min_length=1, max_length=160)
+
+
+class PresentationPinMutationRequest(BaseModel):
+    """Logical mutation request; principal and evidence come from the server."""
+
+    operation: Literal["pin", "unpin", "reorder"]
+    idempotency_key: str = Field(..., min_length=36, max_length=36)
+    source: Optional[PresentationPinMutationSourceRequest] = None
+    pin_id: Optional[str] = Field(default=None, min_length=36, max_length=36)
+    expected_revision: Optional[int] = Field(default=None, ge=1, le=9223372036854775805)
+    position: Optional[int] = Field(default=None, ge=0, lt=100)
+
+    @model_validator(mode="after")
+    def validate_operation_shape(self) -> "PresentationPinMutationRequest":
+        """Reject mismatched logical identities before any receipt replay."""
+        if self.operation == "pin":
+            if self.source is None or self.pin_id is not None or self.expected_revision is not None:
+                raise ValueError("PIN requires source and cannot specify pin ID or revision")
+        elif self.operation == "unpin":
+            if (
+                self.source is not None or self.pin_id is None
+                or self.expected_revision is not None or self.position is not None
+            ):
+                raise ValueError("UNPIN requires only a pin ID")
+        else:
+            if (
+                self.source is not None or self.pin_id is None
+                or self.expected_revision is None or self.position is None
+            ):
+                raise ValueError("REORDER requires pin ID, revision and position")
+        return self
+
+
+@router.get("/chat/ag-ui/pins/capabilities")
+async def get_ag_ui_pin_mutation_capabilities(
+    user: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    """Report authenticated server eligibility without granting execution.
+
+    No token or source reference is issued. The existing POST independently
+    rechecks authentication, runtime flags and canonical persistence guards.
+    """
+    from ai_karen_engine.core.runtime.presentation_pin_mutation import (
+        PresentationPinMutation,
+    )
+
+    correlation_id = str(uuid.uuid4())
+    try:
+        context = _execution_context(
+            user=user,
+            session_id=correlation_id,
+            conversation_id=None,
+            request_id=correlation_id,
+            correlation_id=correlation_id,
+        )
+        capabilities = PresentationPinMutation.describe_capabilities(
+            context=context,
+            features=get_runtime_settings().features,
+        )
+    except (PermissionError, ValueError, TypeError, AttributeError) as exc:
+        raise HTTPException(
+            status_code=401, detail="Authenticated pin capability required",
+        ) from exc
+
+    return JSONResponse(
+        status_code=200,
+        content=capabilities,
+        headers={
+            "Cache-Control": "private, no-store",
+            "X-Correlation-Id": correlation_id,
+        },
+    )
+
+
+@router.post("/chat/ag-ui/pins/mutations")
+async def mutate_ag_ui_authorized_pin(
+    mutation: PresentationPinMutationRequest,
+    user: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    """Thin authenticated ingress into the single receipt-aware runtime owner.
+
+    A successful HTTP response means only that a committed mutation receipt
+    exists. Presentation restoration still requires fresh readback admission.
+    No transport-supplied tenant, user, attestation, or receipt is authoritative.
+    """
+    from ai_karen_engine.core.runtime.presentation_pin_mutation import (
+        PresentationPinMutation,
+    )
+
+    if not PresentationPinMutation.mutations_enabled(get_runtime_settings().features):
+        raise HTTPException(status_code=404, detail="Pin mutations unavailable")
+
+    correlation_id = str(uuid.uuid4())
+    try:
+        context = _execution_context(
+            user=user,
+            session_id=correlation_id,
+            conversation_id=None,
+            request_id=correlation_id,
+            correlation_id=correlation_id,
+        )
+        context.require_authenticated_user()
+    except (PermissionError, ValueError, TypeError, AttributeError) as exc:
+        raise HTTPException(status_code=401, detail="Authenticated pin mutation required") from exc
+
+    from ai_karen_engine.core.runtime.presentation_pin_admission import (
+        PresentationPinReference,
+    )
+    from ai_karen_engine.core.runtime.presentation_pin_mutation import (
+        PresentationPinMutation,
+    )
+    from ai_karen_engine.persistence.repositories.presentation_pin_repository import (
+        PresentationPinConflict,
+        PresentationPinUnavailable,
+    )
+
+    source = (
+        PresentationPinReference(
+            conversation_id=mutation.source.conversation_id,
+            assistant_message_id=mutation.source.assistant_message_id,
+            presentation_id=mutation.source.presentation_id,
+            evidence_ref=mutation.source.evidence_ref,
+        )
+        if mutation.source is not None
+        else None
+    )
+    try:
+        receipt = await PresentationPinMutation().execute(
+            context=context,
+            idempotency_key=mutation.idempotency_key,
+            operation=mutation.operation,
+            reference=source,
+            pin_id=mutation.pin_id,
+            expected_revision=mutation.expected_revision,
+            position=mutation.position,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid pin mutation") from exc
+    except PresentationPinConflict as exc:
+        raise HTTPException(status_code=409, detail="Pin mutation conflict") from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="Pin mutation denied") from exc
+    except PresentationPinUnavailable as exc:
+        logger.warning(
+            "pin_mutation_storage_unavailable",
+            extra={"event": "presentation_pin_mutation_unavailable", "correlation_id": correlation_id, "error_type": type(exc).__name__},
+        )
+        raise HTTPException(
+            status_code=503, detail="Pin mutation temporarily unavailable",
+            headers={"X-Correlation-Id": correlation_id},
+        ) from exc
+    except RuntimeError as exc:
+        if str(exc) == "conversation_not_found":
+            raise HTTPException(status_code=404, detail="Pin source unavailable") from exc
+        logger.error(
+            "pin_mutation_failed",
+            extra={"event": "presentation_pin_mutation_failed", "correlation_id": correlation_id, "error_type": type(exc).__name__},
+        )
+        raise HTTPException(
+            status_code=503, detail="Pin mutation temporarily unavailable",
+            headers={"X-Correlation-Id": correlation_id},
+        ) from exc
+    except Exception as exc:
+        logger.error(
+            "pin_mutation_failed",
+            extra={"event": "presentation_pin_mutation_failed", "correlation_id": correlation_id, "error_type": type(exc).__name__},
+        )
+        raise HTTPException(
+            status_code=503, detail="Pin mutation temporarily unavailable",
+            headers={"X-Correlation-Id": correlation_id},
+        ) from exc
+
+    logger.info(
+        "pin_mutation_receipt_committed",
+        extra={
+            "event": "presentation_pin_mutation_committed",
+            "correlation_id": correlation_id,
+            "receipt_id": receipt.receipt_id,
+            "operation": receipt.operation,
+            "outcome": receipt.outcome,
+        },
+    )
+    return JSONResponse(
+        status_code=200,
+        content={
+            "schema_version": 1,
+            "committed": True,
+            "receipt": {
+                "receipt_id": receipt.receipt_id,
+                "idempotency_key": receipt.idempotency_key,
+                "request_id": receipt.request_id,
+                "correlation_id": receipt.correlation_id,
+                "operation": receipt.operation,
+                "outcome": receipt.outcome,
+                "pin_id": receipt.pin_id,
+                "expected_revision": receipt.expected_revision,
+                "committed_revision": receipt.committed_revision,
+            },
+        },
+        headers={"Cache-Control": "private, no-store", "X-Correlation-Id": correlation_id},
+    )
+
+
+class ResponseFeedbackMutationRequest(BaseModel):
+    """Untrusted logical rating request; never an identity or receipt grant."""
+
+    model_config = ConfigDict(extra="forbid")
+    conversation_id: StrictStr = Field(min_length=36, max_length=36)
+    assistant_message_id: StrictStr = Field(min_length=36, max_length=36)
+    idempotency_key: StrictStr = Field(min_length=36, max_length=36)
+    expected_revision: StrictInt = Field(ge=0, lt=9007199254740991)
+    rating: Literal["helpful", "not_helpful"] | None
+
+    @field_validator("conversation_id", "assistant_message_id", "idempotency_key")
+    @classmethod
+    def validate_identity(cls, value: str) -> str:
+        if str(uuid.UUID(value)) != value:
+            raise ValueError("Canonical UUID required")
+        return value
+
+
+@router.get("/chat/ag-ui/feedback/capabilities")
+async def get_ag_ui_feedback_capabilities(
+    user: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    """Authenticated feature hint; every response still needs fresh readback."""
+    from ai_karen_engine.core.runtime.response_feedback_mutation import ResponseFeedbackMutation
+
+    correlation_id = str(uuid.uuid4())
+    headers = {"Cache-Control": "private, no-store", "X-Correlation-Id": correlation_id}
+    try:
+        context = _execution_context(
+            user=user, session_id=correlation_id, conversation_id=None,
+            request_id=correlation_id, correlation_id=correlation_id,
+        )
+        capabilities = ResponseFeedbackMutation.describe_capabilities(
+            context=context, features=get_runtime_settings().features,
+        )
+    except (PermissionError, ValueError, TypeError, AttributeError) as exc:
+        raise HTTPException(
+            status_code=401, detail="Authentication required", headers=headers,
+        ) from exc
+    return JSONResponse(status_code=200, content=capabilities, headers=headers)
+
+
+@router.post("/chat/ag-ui/feedback/mutations")
+async def mutate_ag_ui_response_feedback(
+    mutation: ResponseFeedbackMutationRequest,
+    user: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    """Translate authenticated transport to a committed owner-feedback receipt."""
+    from ai_karen_engine.core.runtime.response_feedback_contract import (
+        FeedbackConflict, FeedbackMutation,
+    )
+    from ai_karen_engine.core.runtime.response_feedback_mutation import ResponseFeedbackMutation
+    from ai_karen_engine.persistence.repositories.response_feedback_repository import FeedbackUnavailable
+
+    correlation_id = str(uuid.uuid4())
+    headers = {"Cache-Control": "private, no-store", "X-Correlation-Id": correlation_id}
+    if not ResponseFeedbackMutation.mutations_enabled(get_runtime_settings().features):
+        raise HTTPException(status_code=404, detail="Feedback unavailable", headers=headers)
+    try:
+        context = _execution_context(
+            user=user, session_id=correlation_id, conversation_id=mutation.conversation_id,
+            request_id=correlation_id, correlation_id=correlation_id,
+        )
+        context.require_authenticated_user()
+    except (PermissionError, ValueError, TypeError, AttributeError) as exc:
+        raise HTTPException(status_code=401, detail="Authentication required", headers=headers) from exc
+    try:
+        request = FeedbackMutation(**mutation.model_dump())
+        receipt = await ResponseFeedbackMutation().execute(context=context, mutation=request)
+    except FeedbackConflict as exc:
+        raise HTTPException(status_code=409, detail="Feedback conflict", headers=headers) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="Feedback denied", headers=headers) from exc
+    except FeedbackUnavailable as exc:
+        raise HTTPException(status_code=404, detail="Feedback source unavailable", headers=headers) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid feedback mutation", headers=headers) from exc
+    except Exception as exc:
+        logger.error("feedback_mutation_failed", extra={
+            "event": "feedback_mutation_failed", "correlation_id": correlation_id,
+            "error_type": type(exc).__name__,
+        })
+        raise HTTPException(status_code=503, detail="Feedback temporarily unavailable", headers=headers) from exc
+    logger.info("feedback_mutation_committed", extra={
+        "event": "feedback_mutation_committed", "correlation_id": correlation_id,
+        "revision": receipt.revision,
+    })
+    return JSONResponse(status_code=200, content={
+        "schema_version": 1,
+        "committed": True,
+        "receipt": {
+            "idempotency_key": mutation.idempotency_key,
+            "conversation_id": mutation.conversation_id,
+            "assistant_message_id": mutation.assistant_message_id,
+            "rating": receipt.rating,
+            "revision": receipt.revision,
+        },
+    }, headers=headers)
+
+
+@router.get("/chat/ag-ui/feedback/{conversation_id}/{assistant_message_id}")
+async def get_ag_ui_response_feedback(
+    conversation_id: str, assistant_message_id: str,
+    user: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    """Read current owner feedback; a historical mutation receipt is not state."""
+    from ai_karen_engine.core.runtime.response_feedback_contract import FeedbackTarget
+    from ai_karen_engine.core.runtime.response_feedback_mutation import ResponseFeedbackMutation
+    from ai_karen_engine.persistence.repositories.response_feedback_repository import FeedbackUnavailable
+
+    correlation_id = str(uuid.uuid4())
+    headers = {"Cache-Control": "private, no-store", "X-Correlation-Id": correlation_id}
+    if not ResponseFeedbackMutation.mutations_enabled(get_runtime_settings().features):
+        raise HTTPException(status_code=404, detail="Feedback unavailable", headers=headers)
+    try:
+        target = FeedbackTarget(conversation_id, assistant_message_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid feedback target", headers=headers) from exc
+    try:
+        context = _execution_context(
+            user=user, session_id=correlation_id, conversation_id=conversation_id,
+            request_id=correlation_id, correlation_id=correlation_id,
+        )
+        context.require_authenticated_user()
+    except (PermissionError, ValueError, TypeError, AttributeError) as exc:
+        raise HTTPException(status_code=401, detail="Authentication required", headers=headers) from exc
+    try:
+        state = await ResponseFeedbackMutation().read_current(context=context, target=target)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="Feedback denied", headers=headers) from exc
+    except FeedbackUnavailable as exc:
+        raise HTTPException(status_code=404, detail="Feedback source unavailable", headers=headers) from exc
+    except Exception as exc:
+        logger.error("feedback_read_failed", extra={
+            "event": "feedback_read_failed", "correlation_id": correlation_id,
+            "error_type": type(exc).__name__,
+        })
+        raise HTTPException(status_code=503, detail="Feedback temporarily unavailable", headers=headers) from exc
+    return JSONResponse(status_code=200, content={
+        "schema_version": 1,
+        "conversation_id": conversation_id,
+        "assistant_message_id": assistant_message_id,
+        "rating": state.rating,
+        "revision": state.revision,
+    }, headers=headers)
+
+
+@router.get("/chat/ag-ui/threads/{thread_id}/history")
+async def get_ag_ui_owned_history(
+    thread_id: str,
+    user: Dict[str, Any] = Depends(bypass_user_context_func),
+    view: Literal["full", "text_continuation"] = "full",
+):
+    """Governed, non-executing completed-run replay from canonical storage.
+
+    The text and runtime receipts come from the same owned conversation
+    repository and attested run/message pair. No CopilotKit transcript store,
+    graph execution, or provider is called by this endpoint.
+    """
+    features = get_runtime_settings().features
+    if not (
+        features.enable_ag_ui_bridge
+        and getattr(features, "enable_ag_ui_durable_runs", False)
+    ):
+        raise HTTPException(status_code=404, detail="Governed history unavailable")
+    try:
+        thread = str(uuid.UUID(thread_id))
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail="Invalid conversation identity") from exc
+    correlation_id = str(uuid.uuid4())
+    context = _execution_context(
+        user=user, session_id=thread, conversation_id=thread,
+        request_id=correlation_id, correlation_id=correlation_id,
+    )
+    from ai_karen_engine.core.runtime.conversation_runtime_gateway import (
+        get_conversation_runtime_gateway, read_owned_history_evidence,
+    )
+    text_mode = view == "text_continuation"
+    try:
+        evidence = await read_owned_history_evidence(
+            context,
+            gateway=get_conversation_runtime_gateway(),
+            ledger_factory=SqlChatRunRepository,
+            text_mode=text_mode,
+            include_activity=getattr(features, "enable_ag_ui_event_journal", False),
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=404, detail="Conversation unavailable") from exc
+    except Exception as exc:
+        if isinstance(exc, RuntimeError) and str(exc) == "conversation_not_found":
+            raise HTTPException(status_code=404, detail="Conversation unavailable") from exc
+        logger.error("Governed history read failed", extra={
+            "correlation_id": correlation_id, "error_type": type(exc).__name__,
+        })
+        raise HTTPException(status_code=503, detail="History temporarily unavailable") from exc
+    try:
+        history = project_owned_history(
+            evidence.snapshot, attestations=evidence.attestations,
+            observed_activity=evidence.observed_activity,
+            text_continuation=text_mode,
+        )
+        history["recovery_run"] = evidence.recovery_run
+        if text_mode:
+            history.update({
+                "history_window_has_older": evidence.window_has_older,
+                "history_window_message_limit": 500,
+            })
+    except UnreplayableHistory as exc:
+        # Keep the public response fail-closed and generic. An internal,
+        # allow-listed reason code makes the reported 409 diagnosable without
+        # logging conversation content, metadata, or database exceptions.
+        reason_code = exc.safe_reason_code
+        logger.warning(
+            "governed_history_replay_rejected",
+            extra={
+                "correlation_id": correlation_id,
+                "reason_code": reason_code,
+                "failure_class": "governed_history_replay",
+                "projection_view": view,
+            },
+        )
+        # A truncated/oversized history is an incomplete backend projection;
+        # an unsupported/unauthenticated projection is intentionally 409.
+        status = (
+            502 if reason_code in {"history_message_limit", "history_byte_limit"}
+            else 409
+        )
+        raise HTTPException(
+            status_code=status,
+            detail="Complete governed replay is unavailable",
+            headers={
+                # This is a fixed, allow-listed classification from the
+                # canonical projection owner, never user content or metadata.
+                "X-Karen-History-Replay-Reason": reason_code,
+                "X-Correlation-Id": correlation_id,
+            },
+        ) from exc
+    except Exception as exc:
+        logger.error("History attestation unavailable", extra={
+            "correlation_id": correlation_id, "error_type": type(exc).__name__,
+        })
+        raise HTTPException(
+            status_code=503, detail="History verification unavailable",
+        ) from exc
+    return JSONResponse(
+        status_code=200, content=history,
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
+# The AG-UI SDK can send a JSON body without a Content-Type header.
+# FastAPI then treats a model-typed body as raw bytes and Pydantic emits 422
+# model_attributes_type even for valid JSON. Keep decoding at the thin ingress
+# and leave all execution, ownership, and policy decisions unchanged.
+AG_UI_MAX_REQUEST_BYTES = 262144
+
+
+async def _parse_ag_ui_request(http_request: Request) -> AGUIRunRequest:
+    """Bound and decode the AG-UI transport independently of media-type hints."""
+    body = bytearray()
+    async for chunk in http_request.stream():
+        if len(body) + len(chunk) > AG_UI_MAX_REQUEST_BYTES:
+            raise HTTPException(status_code=413, detail="AG-UI request exceeds size limit")
+        body.extend(chunk)
+    if not body:
+        raise HTTPException(status_code=422, detail="Invalid AG-UI request")
+    try:
+        return AGUIRunRequest.model_validate_json(bytes(body))
+    except ValidationError as exc:
+        # Pydantic exceptions can embed message contents and must not enter logs
+        # or the public HTTP response.
+        raise HTTPException(status_code=422, detail="Invalid AG-UI request") from None
+
+
+@router.post("/chat/ag-ui")
+async def stream_ag_ui_chat(
+    http_request: Request,
+    request: AGUIRunRequest = Depends(_parse_ag_ui_request),
+    user: Dict[str, Any] = Depends(get_chat_execution_context),
+):
+    """AG-UI-compatible wire adapter; never a second chat execution path."""
+    features = get_runtime_settings().features
+    if not features.enable_ag_ui_bridge:
+        raise HTTPException(status_code=404, detail="AG-UI bridge is disabled")
+    # AG-UI may carry only a bounded resource lookup hint. Never trust the
+    # client-supplied context, tools, or state as authorization.
+    workspace_ref = request.forwardedProps.get("workspace_run_id")
+    requested_provider = request.forwardedProps.get("preferred_llm_provider")
+    requested_model = request.forwardedProps.get("preferred_model")
+    selected_attachments = request.forwardedProps.get("attachment_references", [])
+    # Only declared request hints are accepted. ChatRuntime remains responsible
+    # for provider eligibility, permissions, model routing, and fallback.
+    if (
+        set(request.forwardedProps) - {
+            "workspace_run_id", "preferred_llm_provider", "preferred_model",
+            "attachment_references"
+        }
+        or (workspace_ref is not None and (
+            not isinstance(workspace_ref, str)
+            or not 1 <= len(workspace_ref) <= 128
+        ))
+        or ((requested_provider is None) != (requested_model is None))
+        or any(
+            not isinstance(value, str)
+            or not value.strip()
+            or len(value) > limit
+            for value, limit in (
+                (requested_provider, 100),
+                (requested_model, 200),
+            )
+            if value is not None
+        )
+    ):
+        raise HTTPException(status_code=422, detail="Unsupported AG-UI request hints")
+    try:
+        selected_attachments = validate_draft_attachment_references(selected_attachments)
+    except ValueError:
+        raise HTTPException(
+            status_code=422, detail="Invalid attachment references",
+        ) from None
+    # Reject ungoverned client-provided tools, shared state and context.
+    if request.tools or request.state or request.context:
+        raise HTTPException(
+            status_code=422,
+            detail="Client-supplied tools, state and context are not supported by Karen",
+        )
+    try:
+        user_id, _tenant_id = _require_execution_identity(user)
+        current_text = request.latest_user_message()
+        durable_runs = getattr(features, "enable_ag_ui_durable_runs", False)
+        submission_id = request.latest_user_submission_id() if durable_runs else None
+        draft_revision = draft_revision_from_submission_id(submission_id)
+        attachment_digest = draft_attachment_digest_from_submission_id(submission_id)
+        # Both reserved draft identity versions require durable admission.
+        if not durable_runs and str(request.messages[-1].get("id", "")).startswith(("draft-v1-", "draft-v2-")):
+            raise ValueError("durable_draft_submission_unavailable")
+        if draft_revision is not None and attachment_digest is None and selected_attachments:
+            raise ValueError("draft_attachment_submission_unavailable")
+        # Do not admit new attached sends or v2 identities during source-only
+        # rollout. Empty/omitted references cannot bypass the v2 boundary.
+        if (selected_attachments or attachment_digest is not None) and not ag_ui_attachment_submission_enabled(features):
+            raise HTTPException(status_code=404, detail="AG-UI attachment submission unavailable")
+        correlation_id = http_request.headers.get("X-Correlation-Id") or str(uuid.uuid4())
+        response_id = str(uuid.uuid4())
+        # Assistant-ui's canonical threadId is Karen's already-persisted
+        # conversation UUID. Resolve its owner and actual runtime session
+        # using the SAME runtime gateway as existing conversation ingress.
+        # A foreign or missing thread must never silently create a new one.
+        session_id = SecurityValidator.sanitize_session_id(request.threadId)
+        conversation_id = None
+        try:
+            uuid.UUID(request.threadId)
+        except (TypeError, ValueError):
+            # Attachment-bound drafts must already belong to a persisted
+            # conversation; never bootstrap one from an opaque session hint.
+            if attachment_digest is not None:
+                raise ValueError("draft_attachment_conversation_required")
+            # Historical opaque AG-UI session ids retain their existing path.
+            pass
+        else:
+            from ai_karen_engine.core.runtime.conversation_runtime_gateway import (
+                get_conversation_runtime_gateway,
+            )
+            lookup_context = _execution_context(
+                user=user,
+                session_id=session_id,
+                conversation_id=request.threadId,
+                request_id=response_id,
+                correlation_id=correlation_id,
+            )
+            try:
+                owned = await get_conversation_runtime_gateway().get_owned_snapshot(
+                    lookup_context, message_limit=0,
+                )
+            except PermissionError as exc:
+                # Do not disclose the existence of another user's conversation.
+                raise HTTPException(
+                    status_code=404, detail="Conversation is unavailable",
+                ) from exc
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=422, detail="Invalid conversation identity",
+                ) from exc
+            except RuntimeError as exc:
+                # Missing conversations and backend storage failures are not
+                # interchangeable. Preserve fail-closed ownership checks while
+                # surfacing infrastructure failure as a retryable condition.
+                if str(exc) == "conversation_not_found":
+                    raise HTTPException(
+                        status_code=404, detail="Conversation is unavailable",
+                    ) from exc
+                raise HTTPException(
+                    status_code=503, detail="Conversation lookup temporarily unavailable",
+                ) from exc
+            conversation_id = str(owned.conversation.id)
+            session_id = SecurityValidator.sanitize_session_id(
+                str(owned.conversation.session_id)
+            )
+        canonical_request = _stream_execution_request(
+            request=ChatStreamRequest(
+                message=current_text,
+                attachment_references=selected_attachments,
+                session_id=session_id,
+                conversation_id=conversation_id,
+                # The durable path binds planner idempotency to the original
+                # submitted user message, not a regenerated SDK run ID.
+                # Keep the historical key only for the legacy bridge.
+                planner_idempotency_key=uuid.uuid5(
+                    uuid.NAMESPACE_URL,
+                    (
+                        f"ag-ui-submission-planner:{request.threadId}:{submission_id}"
+                        if submission_id is not None else
+                        f"ag-ui-planner:{request.threadId}:{request.runId}"
+                    ),
+                ),
+                workspace_run_id=workspace_ref,
+                preferred_llm_provider=requested_provider,
+                preferred_model=requested_model,
+            ),
+            user=user,
+            session_id=session_id,
+            correlation_id=correlation_id,
+            response_id=response_id,
+        )
+        if attachment_digest is not None and canonical_request.messages[-1]["content"] != current_text:
+            # Do not admit one draft text and execute a transformed turn.
+            raise ValueError("draft_attachment_text_changed")
+        if workspace_ref:
+            canonical_request.metadata["verified_workspace_run"] = (
+                await _verified_workspace_run_reference(run_id=workspace_ref, user=user)
+            )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid AG-UI request") from exc
+
+    # CK-07A: admission is durable, scoped, and must precede any model work.
+    # The legacy bridge remains unchanged until operators enable the opt-in
+    # feature following migration 43. SDK stop remains explicitly denied.
+    run_lease: Optional[ChatRunLease] = None
+    if durable_runs:
+        try:
+            run_lease = await get_chat_run_coordinator().admit(
+                canonical_request.context, request.runId, submission_id=submission_id,
+                **({"submitted_text": current_text} if draft_revision is not None else {}),
+                **({"submitted_attachment_references": canonical_request.attachment_references}
+                   if attachment_digest is not None else {}),
+            )
+            canonical_request.runtime_run_lease = run_lease
+        except DraftSubmissionConflict as exc:
+            raise HTTPException(
+                status_code=409, detail="Saved draft changed before execution admission",
+            ) from exc
+        except ChatRunConflict as exc:
+            raise HTTPException(
+                status_code=409, detail="Chat execution has already been admitted",
+            ) from exc
+        except Exception as exc:
+            logger.error(
+                "Durable chat run admission failed",
+                extra={
+                    "correlation_id": correlation_id,
+                    "error_type": type(exc).__name__,
+                },
+            )
+            raise HTTPException(
+                status_code=503, detail="Chat run admission unavailable",
+            ) from exc
+
+    get_structured_logger().log_event(
+        event="chat_stream_started",
+        user_id=user_id,
+        details={
+            "endpoint": "/api/chat/ag-ui",
+            "correlation_id": correlation_id,
+            "response_id": response_id,
+            # Caller-issued AG-UI run correlation is not a durable ledger ID.
+            "ag_ui_transport_run_id": request.runId,
+            "conversation_id": canonical_request.context.conversation_id,
+            "transport": "ag-ui",
+        },
+    )
+    return StreamingResponse(
+        _ag_ui_sse(
+            canonical_request,
+            thread_id=request.threadId,
+            run_id=request.runId,
+            run_lease=run_lease,
+        ),
+        media_type="text/event-stream",
+        headers={
+            "X-Correlation-Id": correlation_id,
+            "X-Response-Id": response_id,
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+        },
+    )
+
+
+
+@router.get("/chat/ag-ui/runs/{thread_id}/{run_id}/status")
+async def get_ag_ui_chat_run_status(
+    thread_id: str,
+    run_id: str,
+    user: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    """Read only an owned durable run's persisted state. Never reissue a stop."""
+    return await _read_ag_ui_status(thread_id, run_id, user, by_submission=False)
+
+
+@router.get("/chat/ag-ui/submissions/{thread_id}/{submission_id}/status")
+async def get_ag_ui_chat_submission_status(
+    thread_id: str,
+    submission_id: str,
+    user: Dict[str, Any] = Depends(bypass_user_context_func),
+    view: Optional[Literal["admission"]] = None,
+):
+    """Observe the exact original submission without starting another execution."""
+    return await _read_ag_ui_status(
+        thread_id, submission_id, user, by_submission=True,
+        observe_absence=view == "admission",
+    )
+
+
+async def _read_ag_ui_status(
+    thread_id: str, identity: str, user: Dict[str, Any], *, by_submission: bool,
+    observe_absence: bool = False,
+):
+    features = get_runtime_settings().features
+    if (
+        not features.enable_ag_ui_bridge
+        or not getattr(features, "enable_ag_ui_durable_runs", False)
+    ):
+        raise HTTPException(status_code=404, detail="Run status unavailable")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", identity):
+        raise HTTPException(status_code=422, detail="Invalid run identity")
+    if observe_absence:
+        try:
+            if not by_submission or draft_revision_from_submission_id(identity) is None:
+                raise ValueError("invalid draft identity")
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="Invalid run identity") from exc
+    try:
+        thread = str(uuid.UUID(thread_id))
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail="Invalid conversation identity") from exc
+    request_id = str(uuid.uuid4())
+    context = _execution_context(
+        user=user, session_id=thread, conversation_id=thread,
+        request_id=request_id, correlation_id=request_id,
+    )
+    try:
+        coordinator = get_chat_run_coordinator()
+        result = (
+            await coordinator.read_submission_status(context, submission_id=identity)
+            if by_submission else await coordinator.read_status(context, run_id=identity)
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=404, detail="Chat run unavailable") from exc
+    except RuntimeError as exc:
+        if str(exc) == "conversation_not_found":
+            raise HTTPException(status_code=404, detail="Chat run unavailable") from exc
+        logger.error("Chat run status unavailable", extra={
+            "correlation_id": request_id, "error_type": type(exc).__name__,
+        })
+        raise HTTPException(status_code=503, detail="Chat run status unavailable") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid run identity") from exc
+    if result is None:
+        if observe_absence:
+            # Only an authorized exact ledger read may attest absence.
+            # This is not a lease, retry grant or guarantee against a race.
+            return JSONResponse(
+                content={"submissionId": identity, "status": "not_admitted"},
+                headers={"Cache-Control": "private, no-store"},
+            )
+        raise HTTPException(status_code=404, detail="Chat run unavailable")
+    if (
+        not isinstance(result, dict)
+        or result.get("status") not in {
+            "running", "cancelling", "cancelled", "completed",
+            "failed", "orphaned", "interrupted",
+        }
+        or type(result.get("cancel_requested")) is not bool
+        or type(result.get("cancellation_confirmed")) is not bool
+        or (result["cancellation_confirmed"] and (
+            result["status"] != "cancelled" or not result["cancel_requested"]
+        ))
+    ):
+        raise HTTPException(status_code=503, detail="Chat run status unavailable")
+    # Publish only the fixed observation fields, never internal ledger data.
+    public: Dict[str, Any] = {
+        "status": result["status"],
+        "cancel_requested": result["cancel_requested"],
+        "cancellation_confirmed": result["cancellation_confirmed"],
+    }
+    if by_submission:
+        run_id = result.get("runId")
+        if (
+            not isinstance(run_id, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", run_id)
+            or result.get("submissionId") != identity
+        ):
+            raise HTTPException(status_code=503, detail="Chat run status unavailable")
+        public.update({"runId": run_id, "submissionId": identity})
+    return JSONResponse(
+        content=public,
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
+class AGUIDraftRetryRequest(BaseModel):
+    """Explicit retry preparation; this request cannot start a model run."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    submitted_text: StrictStr = Field(min_length=1, max_length=10000)
+    attachment_references: list[dict[StrictStr, StrictStr]] = Field(max_length=12)
+
+    @field_validator("attachment_references")
+    @classmethod
+    def validate_references(cls, value: list[dict[str, str]]) -> list[dict[str, str]]:
+        return validate_draft_attachment_references(value)
+
+
+async def _ag_ui_draft_retry(
+    thread_id: str, submission_id: str, user: Dict[str, Any],
+    payload: Optional[AGUIDraftRetryRequest],
+) -> JSONResponse:
+    features = get_runtime_settings().features
+    if not features.enable_ag_ui_bridge or not getattr(features, "enable_ag_ui_durable_runs", False):
+        raise HTTPException(status_code=404, detail="Draft retry unavailable")
+    try:
+        thread = str(uuid.UUID(thread_id))
+        revision = draft_revision_from_submission_id(submission_id)
+        if revision is None or revision >= 9007199254740990:
+            raise ValueError("invalid_draft_retry_identity")
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail="Invalid draft retry identity") from exc
+    # Preserve authenticated read-only observation of historical runs even
+    # when attached execution is disabled; deny new attached retry mutation.
+    if payload is not None and (
+        draft_attachment_digest_from_submission_id(submission_id) is not None
+        or payload.attachment_references
+    ) and not ag_ui_attachment_submission_enabled(features):
+        raise HTTPException(status_code=404, detail="Draft retry unavailable")
+    request_id = str(uuid.uuid4())
+    context = _execution_context(
+        user=user, session_id=thread, conversation_id=thread,
+        request_id=request_id, correlation_id=request_id,
+    )
+    try:
+        coordinator = get_chat_run_coordinator()
+        if payload is None:
+            result = await coordinator.read_failed_draft_revision(
+                context, submission_id=submission_id,
+            )
+        else:
+            result = await coordinator.advance_failed_draft_revision(
+                context, submission_id=submission_id,
+                submitted_text=payload.submitted_text,
+                attachment_references=payload.attachment_references,
+            )
+    except PermissionError as exc:
+        raise HTTPException(status_code=404, detail="Draft retry unavailable") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid draft retry request") from exc
+    except Exception as exc:
+        if isinstance(exc, RuntimeError) and str(exc) == "conversation_not_found":
+            raise HTTPException(status_code=404, detail="Draft retry unavailable") from exc
+        logger.error("Draft retry unavailable", extra={
+            "correlation_id": request_id, "error_type": type(exc).__name__,
+        })
+        raise HTTPException(status_code=503, detail="Draft retry unavailable") from exc
+    if payload is None:
+        if (
+            not isinstance(result, dict)
+            or set(result) != {"eligible", "prepared_revision", "prepared_current"}
+            or type(result["eligible"]) is not bool
+            or type(result["prepared_current"]) is not bool
+            or (result["prepared_revision"] is not None and (
+                type(result["prepared_revision"]) is not int
+                or result["prepared_revision"] != revision + 1
+            ))
+            or (result["eligible"] and result["prepared_revision"] is not None)
+            or (result["prepared_current"] and result["prepared_revision"] is None)
+        ):
+            raise HTTPException(status_code=503, detail="Invalid draft retry receipt")
+        public = result
+    else:
+        if result is None:
+            raise HTTPException(status_code=409, detail="Draft retry is no longer eligible")
+        if type(result) is not int or result != revision + 1:
+            raise HTTPException(status_code=503, detail="Invalid draft retry receipt")
+        public = {"revision": result}
+    return JSONResponse(
+        content={"submission_id": submission_id, **public},
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
+@router.get("/chat/ag-ui/draft-retry/{thread_id}/{submission_id}")
+async def get_ag_ui_draft_retry(
+    thread_id: str, submission_id: str,
+    user: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    """Observe an owned retained draft, without advancing or executing it."""
+    return await _ag_ui_draft_retry(thread_id, submission_id, user, None)
+
+
+@router.post("/chat/ag-ui/draft-retry/{thread_id}/{submission_id}")
+async def post_ag_ui_draft_retry(
+    thread_id: str, submission_id: str, payload: AGUIDraftRetryRequest,
+    user: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    """Prepare exactly one new draft revision; execution remains separate."""
+    return await _ag_ui_draft_retry(thread_id, submission_id, user, payload)
+
+
+@router.post("/chat/ag-ui/runs/{thread_id}/{run_id}/cancel")
+async def cancel_ag_ui_chat_run(
+    thread_id: str,
+    run_id: str,
+    user: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    """Request exactly one owner-scoped run stop; the worker confirms outcome.
+
+    The SDK thread ID is NOT a bearer capability. The Runtime coordinator
+    revalidates the authenticated principal, conversation ownership, and
+    canonical PostgreSQL principal-scoped row before signaling anything.
+    """
+    features = get_runtime_settings().features
+    if (
+        not features.enable_ag_ui_bridge
+        or not getattr(features, "enable_ag_ui_durable_runs", False)
+    ):
+        raise HTTPException(status_code=404, detail="Run cancellation unavailable")
+
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", run_id):
+        raise HTTPException(status_code=422, detail="Invalid run identity")
+    try:
+        thread = str(uuid.UUID(thread_id))
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail="Invalid conversation identity") from exc
+    request_id = str(uuid.uuid4())
+    context = _execution_context(
+        user=user,
+        session_id=thread,
+        conversation_id=thread,
+        request_id=request_id,
+        correlation_id=request_id,
+    )
+    try:
+        status = await get_chat_run_coordinator().request_cancel(
+            context, run_id=run_id,
+        )
+    except PermissionError as exc:
+        # Foreign and absent run IDs must be indistinguishable.
+        raise HTTPException(status_code=404, detail="Chat run unavailable") from exc
+    except RuntimeError as exc:
+        if str(exc) == "conversation_not_found":
+            raise HTTPException(status_code=404, detail="Chat run unavailable") from exc
+        logger.error("Chat run cancellation unavailable", extra={
+            "correlation_id": request_id, "error_type": type(exc).__name__,
+        })
+        raise HTTPException(status_code=503, detail="Chat cancellation unavailable") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid run identity") from exc
+
+    if status is None:
+        raise HTTPException(status_code=404, detail="Chat run unavailable")
+
+    get_structured_logger().log_event(
+        event="chat_run_cancel_decision",
+        user_id=context.user_id,
+        details={
+            "tenant_id": context.tenant_id,
+            "conversation_id": thread,
+            "transport_run_id": run_id,
+            "request_id": request_id,
+            "status": status,
+        },
+    )
+    if status == "cancelling":
+        # This is an accepted intent, NOT proof the model has stopped.
+        return JSONResponse(
+            status_code=202,
+            content={"status": "cancelling", "cancel_requested": True,
+                     "cancellation_confirmed": False},
+            headers={"Cache-Control": "private, no-store"},
+        )
+    if status == "cancelled":
+        return JSONResponse(
+            status_code=200,
+            content={"status": "cancelled", "cancel_requested": True,
+                     "cancellation_confirmed": True},
+            headers={"Cache-Control": "private, no-store"},
+        )
+    # Completed/failed/orphaned cannot be retrospectively reported as stopped.
+    return JSONResponse(
+        status_code=409,
+        content={"detail": "This chat run is no longer cancellable"},
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
+@router.post("/chat/approvals/{approval_id}/resume")
+async def resume_approved_chat(
+    approval_id: str,
+    http_request: Request,
+    user: Dict[str, Any] = Depends(get_chat_execution_context),
+):
+    """Resume an approved request through the canonical streaming runtime."""
+    correlation_id = http_request.headers.get("X-Correlation-Id", str(uuid.uuid4()))
+    response_id = str(uuid.uuid4())
+    principal = UserData.ensure(user)
+
+    try:
+        runtime_request = await get_approval_service().build_resume_request(
+            approval_id,
+            user=principal,
+            request_id=response_id,
+            correlation_id=correlation_id,
+            fresh_permissions=list(user.get("permissions") or []),
+            stream=True,
+        )
+    except ApprovalNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Approval not found") from exc
+    except ApprovalScopeError as exc:
+        raise HTTPException(status_code=403, detail="Approval scope denied") from exc
+    except ApprovalStateError as exc:
+        raise HTTPException(status_code=409, detail="Approval cannot be resumed") from exc
+
+    return StreamingResponse(
+        _sse(runtime_request),
+        media_type="text/event-stream",
+        headers={
+            "X-Correlation-Id": correlation_id,
+            "X-Response-Id": response_id,
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+        },
+    )
 
 
 @router.get("/models")
@@ -785,81 +2224,40 @@ async def get_available_models(
     http_request: Request,
     user: Dict[str, Any] = Depends(bypass_user_context_func),
 ):
-    """
-    Get available chat models with user-specific filtering
-    """
+    """Delegate user-scoped model discovery to the canonical runtime orchestrator."""
     correlation_id = http_request.headers.get("X-Correlation-Id", str(uuid.uuid4()))
     structured_logger = get_structured_logger()
 
     try:
-        # Get configuration
-        from ai_karen_engine.config.config_manager import get_config_value
+        user_id, _ = _require_execution_identity(user)
+        orchestrator = await get_chat_runtime().get_orchestrator()
+        get_models = getattr(orchestrator, "get_available_models", None)
+        if not callable(get_models):
+            raise HTTPException(status_code=501, detail="Model listing not supported")
 
-        all_models = get_config_value("available_models", [])
-
-        # Filter models based on user permissions
-        user_permissions = user.get("permissions", [])
-        available_models = []
-
-        for model in all_models:
-            model_permissions = model.get("required_permissions", [])
-            if all(perm in user_permissions for perm in model_permissions):
-                available_models.append(
-                    {
-                        "id": model["id"],
-                        "name": model["name"],
-                        "description": model.get("description", ""),
-                        "max_tokens": model.get("max_tokens", 4096),
-                        "supports_streaming": model.get("supports_streaming", True),
-                    }
-                )
-
-        # Log access
+        models = await get_models(user_context=user)
         structured_logger.log_event(
-            event="chat_models_accessed",
-            user_id=user["user_id"],
-            details={
-                "method": "GET",
-                "endpoint": "/api/chat/models",
-                "correlation_id": correlation_id,
-                "model_count": len(available_models),
-            },
+            event="chat_models_listed",
+            user_id=user_id,
+            details={"correlation_id": correlation_id, "count": len(models)},
         )
+        return {"models": models, "count": len(models)}
 
-        return {"models": available_models, "total_count": len(available_models)}
-
-    except Exception as e:
+    except HTTPException:
+        raise
+    except Exception as exc:
         structured_logger.log_error(
-            error=str(e),
-            endpoint="/api/chat/models",
-            user_id=user.get("user_id") or "unknown",
+            error="Unable to list available models",
+            endpoint="/api/models",
+            user_id=str(user.get("user_id") or "unknown"),
             correlation_id=correlation_id,
-            context="unexpected_error",
+            context="model_listing_error",
         )
-        raise HTTPException(status_code=500, detail="Internal server error")
+        raise HTTPException(status_code=500, detail="Unable to list available models") from exc
 
 
-@router.get("/health")
-async def health_check():
-    """Health check endpoint for chat service"""
-    try:
-        await get_chat_orchestrator()
-        await get_stream_processor()
+# Keep the Card Studio transport adjacent to the canonical chat ingress.
+# This is only route registration; runtime policy and repository own execution.
+from ai_karen_engine.api_routes.chat.card_studio import router as card_studio_router
 
-        return {
-            "status": "healthy",
-            "services": {"orchestrator": "healthy", "stream_processor": "healthy"},
-            "timestamp": datetime.utcnow().isoformat(),
-        }
-
-    except Exception as e:
-        logger.error(f"Health check failed: {e}")
-        return {
-            "status": "unhealthy",
-            "error": str(e),
-            "timestamp": datetime.utcnow().isoformat(),
-        }
-
-
-# Import StreamingResponse for streaming endpoints
-from fastapi.responses import StreamingResponse
+router.include_router(card_studio_router)

@@ -1,1139 +1,600 @@
-# AI-Karen: Production AI Platform
-[![CI](https://github.com/OWNER/AI-Karen/actions/workflows/ci.yml/badge.svg)](https://github.com/OWNER/AI-Karen/actions/workflows/ci.yml)
+<p align="center">
+  <img src="src/ui_launchers/Karen-AI-Theme/public/brand/karen-banner.svg" alt="KAREN. Local by default. Governed by design." width="100%" />
+</p>
 
-> **Enterprise-ready AI platform with modular architecture, multi-database support, and comprehensive UI ecosystem.**
-> AI-Karen provides a production-grade FastAPI backend with multiple frontend interfaces, extensive plugin system, and robust data infrastructure for scalable AI applications.
+<p align="center">
+  <img src="src/ui_launchers/Karen-AI-Theme/public/brand/karen-mark.svg" alt="KAREN logo" width="96" />
+</p>
 
-AI-Karen is a comprehensive, production-ready AI platform designed for enterprise deployments. The system features a modular architecture with FastAPI backend, multiple UI interfaces, extensive plugin ecosystem, and robust multi-database infrastructure optimized for AI workloads.
+<h1 align="center">KAREN</h1>
 
-### LLM Runtime: In‑Process by Default
+<p align="center">
+  <strong>Your local-first AI workspace for chat, memory, agents, automations, plugins, and model control.</strong>
+</p>
 
-This project defaults to the in‑process llama‑cpp‑python runtime for local GGUF models. The legacy external Llama.cpp server manager (`serverKent/`) has been removed to simplify operations and reduce latency.
-
-- Place GGUF models under `models/llama-cpp/` (e.g., `Phi-3-mini-4k-instruct-q4.gguf`).
-- Default settings point to this model; adjust `llm_settings.json` if needed.
-- No HTTP llama server is required — the API performs inference directly.
-
-Optional: If you must run an external `llama-server`, do it outside this repo and point a custom provider to it; in-repo support is intentionally not maintained.
-
-### Startup Warmup
-
-On boot, the backend preloads the default llama‑cpp model (best‑effort) to avoid first‑request latency. Control via `WARMUP_LLM` env (`true` by default).
-
-### Performance Profile (OpenBLAS)
-
-For CPU speedups, a “perf” image variant enables OpenBLAS for llama‑cpp:
-
-- Build: `PROFILE=runtime-perf docker compose build api` (or set `PROFILE=runtime-perf` in your environment).
-- Default remains `runtime` (portable, no BLAS). Both variants support in‑process inference.
-
-Tuning env:
-
-- `LLAMA_THREADS`: override CPU threads (default: `os.cpu_count()`).
-- `LLAMA_MLOCK`: set `true` to lock model in RAM (requires sufficient memory).
-- `n_gpu_layers` in `llm_settings.json`: offload layers to GPU when configured.
+<p align="center">
+  Local by default · Governed by design · Durable memory · Real tool use · Observable execution
+</p>
 
 ---
 
-## Overview
+KAREN is an AI application and runtime designed to feel useful to a person first, while keeping the hard engineering boundaries underneath it explicit.
 
-**Core Platform Features:**
-* **KIRE-KRO Intelligence** - Production LLM routing with intent classification, dynamic suggestions, and graceful degradation
-* **NeuroVault Memory** - Tri-partite memory system with biological decay functions and hybrid retrieval (R = S × I × D + A)
-* **FastAPI Backend** - Production-grade REST API with comprehensive endpoint coverage (106+ endpoints)
-* **Multi-Database Architecture** - PostgreSQL, Redis, DuckDB, Milvus, and Elasticsearch integration
-* **Performance Optimization** - Dual startup modes with lazy loading, 99%+ faster startup, and 50%+ memory reduction
-* **Plugin Ecosystem** - 24+ plugins with hot-reload capability and marketplace integration
-* **Extension System** - Modular extensions for analytics, automation, and workflow building
-* **Multiple UI Interfaces** - Web (Next.js) is the default interface alongside the Desktop (Tauri) client
-* **AI/ML Integration** - HuggingFace Transformers, OpenAI API, local LLM support, CUDA acceleration, helper models
-* **Production Monitoring** - Prometheus metrics, OSIRIS logging, health checks, and comprehensive observability
-* **Authentication & Security** - Enhanced JWT-based auth with username/email login, advanced validation, rate limiting, password policies, and comprehensive security logging
-* **Container Orchestration** - Docker Compose setup with service discovery and health monitoring
+Ask KAREN a question, use live capabilities such as search and time, work across durable conversations, manage local and external models, run governed agents and automations, connect extensions, and inspect what actually happened when a request executed.
 
-**Technology Stack:**
-* **Backend**: FastAPI, Python 3.10+, Pydantic, SQLAlchemy, Alembic
-* **Databases**: PostgreSQL 15, Redis 7, Elasticsearch 8.9, Milvus 2.3, DuckDB
-* **Frontend**: Next.js 15.2.3, React 18, Tauri 2.5
-* **AI/ML**: HuggingFace Transformers, llama-cpp-python, scikit-learn 1.5, spaCy 3.7
-* **Infrastructure**: Docker, Prometheus, nginx (optional), Kubernetes support
+The product follows one rule throughout the stack:
 
-**🚀 Quick Note on Performance**: AI-Karen ships a single Python launcher, `start.py`, plus Docker Compose for full-stack startup. Use the Docker path for the full infrastructure stack, and use `start.py` when you want to run the server directly on the host with external services already available.
+> **One responsibility → one owner → one runtime path → executable proof.**
 
----
+That means the UI does not invent provider health, model availability, memory state, plugin state, or successful execution. KAREN projects backend truth and degrades honestly when a capability is unavailable.
 
-## 🎯 Recent Updates
+## See KAREN
 
-### v2.1.0 - Enhanced Authentication & Validation System (Latest)
+The images below are **real browser captures of the real authenticated application** from a sanitized demo installation. They are not generated dashboards or hand-built mockups.
 
-AI-Karen now features a comprehensive enhanced authentication and validation system with username-based login, advanced security features, and configurable validation rules.
+<p align="center">
+  <img src="docs/assets/screenshots/03-plugin-ecosystem.png" alt="KAREN Plugin ecosystem" width="82%" />
+  <br />
+  <strong>Plugin ecosystem</strong>
+</p>
 
-#### **Enhanced Authentication System**
-Production-ready authentication with advanced security and flexibility:
+<p align="center">
+  <img src="docs/assets/screenshots/04-comms-center.png" alt="KAREN Comms Center" width="82%" />
+  <br />
+  <strong>Comms Center</strong>
+</p>
 
-- **Username/Email Login** - Users can authenticate with either username or email address
-- **Advanced Form Validation** - Configurable validation rules with detailed error messages
-- **Enhanced Security Logging** - Comprehensive audit trail with security event tracking
-- **Rate Limiting** - Configurable rate limiting to prevent brute force attacks
-- **Password Policies** - Enforced password strength requirements with history tracking
-- **Database Migration System** - Proper schema versioning and migration tracking
-- **Enhanced Monitoring** - Detailed authentication statistics and security metrics
+> **Screenshot provenance:** these previews come from the governed October 2, 2026 capture at target revision `9980fb0bbcf52d162c53278d759c6632dc416a24` using a sanitized demo account. Images from that historical capture with failed/loading states are deliberately **not promoted here**. The application has also evolved since that capture, so a fresh governed five-screen capture is still required before consumer-release visual signoff. See [screenshot provenance](docs/assets/screenshots/README.md).
 
-**Key Features:**
-- Flexible login identifiers (username or email)
-- Pydantic model validation with detailed error responses
-- Security event logging with risk scoring
-- Configurable password policies per tenant
-- Rate limiting with configurable windows
-- Password history tracking to prevent reuse
-- Enhanced statistics and monitoring views
+## User-journey UX verification
 
-**Migration Applied:**
-```bash
-# The enhanced authentication migration has been applied
-# Schema version: 022_enhanced_auth_validation_system.sql
-# Username column added to auth_users table
-# Enhanced validation and security features enabled
+Product screenshots are not substitutes for completed user actions. The [user-journey UX audit and evidence register](docs/ux/user-journey-audit.md) records the actions, expected and observed results, responsible source files, and screenshot or trace evidence required for first-run, chat, memory, providers, agents, plugins, communications, mobile, accessibility, and failure recovery. Entries remain **NOT RUN** until verified against a live installation. The curated gallery remains governed by the [screenshot provenance policy](docs/assets/screenshots/README.md); the two historical images above are illustrative, not evidence of current release readiness.
+
+For the chat screen's **historical screenshot**, the interaction acceptance matrix, and the requirements for fresh browser captures, see [Chat journey verification and screenshot evidence](docs/ux/chat-journey-verification.md). The archived chat image is for dated comparison only, not proof of the current composer or persistence behavior.
+
+## What you can do with KAREN
+
+### Talk to an assistant that can actually use the system
+
+The Chat surface runs through KAREN's canonical execution runtime. A request can stay simple and direct, use a live capability, invoke reasoning, enter a workflow, use a plugin/tool, or route to an eligible model without turning every message into an oversized agent graph.
+
+KAREN exposes execution truth such as provider/model identity, degradation, memory participation, reasoning evidence, persistence state, and runtime telemetry instead of hiding everything behind a single response bubble.
+
+### Keep useful memory without turning memory into a junk drawer
+
+KAREN separates recent session state, episodic memory, durable long-term facts, recall, and governed memory formation.
+
+Memory is tenant-aware, policy-governed, auditable, and designed to learn durable user context without making every past detail equally important.
+
+### Use local models and external providers
+
+KAREN supports a local-first provider/model control plane with model discovery, validation, installation, inventory, fallback, health, and runtime selection.
+
+The application can work with local runtimes such as Ollama, llama.cpp, vLLM, LM Studio-compatible endpoints, Transformers-backed paths, and configured external providers where policy allows.
+
+Model downloads are backend-governed. License/gating state, runtime compatibility, storage, and installation truth are not delegated to frontend guesses.
+
+### Run agents and real workflows
+
+KAREN includes governed agents, tasks, jobs, cron jobs, automation surfaces, and LangGraph-backed workflow execution where graph semantics are actually useful.
+
+LangGraph is reserved for branching, resumable, stateful, long-running, or human-gated work. Ordinary chat remains ordinary chat.
+
+### Connect plugins and extensions
+
+Extensions follow a governed lifecycle:
+
+```text
+manifest
+ -> validation
+ -> registry
+ -> lifecycle
+ -> RuntimePolicy authorization
+ -> ActionExecutionGate
+ -> execution
+ -> output validation
+ -> audit / telemetry
 ```
 
-**API Usage:**
-```bash
-# Login with username
-curl -X POST "http://localhost:8000/api/auth/login" \
-  -H "Content-Type: application/json" \
-  -d '{"username": "admin", "password": "<your-password>"}'
+A plugin declaring a capability does not automatically receive permission to use it.
 
-# Login with email
-curl -X POST "http://localhost:8000/api/auth/login" \
-  -H "Content-Type: application/json" \
-  -d '{"email": "admin@karen.ai", "password": "<your-password>"}'
+### Know when something failed
 
-# Get enhanced authentication statistics
-curl -X GET "http://localhost:8000/api/auth/status"
-```
+KAREN is intentionally allergic to showroom cardboard.
 
-### v2.0.0 - Production AI Intelligence & Memory Systems
+Unavailable providers, failed memory persistence, missing model metadata, plugin discovery failures, blocked actions, and degraded execution should surface as real state instead of being painted green in the UI.
 
-AI-Karen has been significantly enhanced with production-grade intelligent routing and neuroscience-inspired memory architecture:
+## Product surfaces
 
-#### **KIRE-KRO System** - Intelligent LLM Routing & Orchestration
-The new KIRE-KRO system provides enterprise-grade AI request processing:
+| Surface | Purpose |
+|---|---|
+| **Chat** | Canonical conversation, live capability, memory, reasoning, model, and workflow execution |
+| **Conversation Intelligence** | Provider/model, context, memory, reasoning, persistence, and runtime evidence |
+| **Agents Overview** | Governed agent/workflow visibility |
+| **Tasks / Jobs / Cron Jobs** | Operational and scheduled execution |
+| **Plugin Overview** | Installed and discoverable extension lifecycle |
+| **Comms Center** | Communication-oriented workspace and connected activity |
+| **Application Settings** | Models, providers, downloads, policies, runtime configuration, and user-facing system state |
+| **My Account** | Authenticated identity and account state |
 
-- **KIRE Router** - Intelligent LLM selection based on user profiles, task complexity, and provider health
-- **KRO Orchestrator** - Prompt-first controller with intent classification, planning, and graceful degradation
-- **Helper Models** - TinyLlama scaffolding, DistilBERT classification, spaCy NLP integration
-- **Dynamic Suggestions** - Context-aware prompt suggestions for novice/intermediate/expert users
-- **Graceful Degradation** - Multi-tier fallback with hardcoded responses when all LLMs fail
-- **CUDA Acceleration** - GPU offloading for supported operations (3-5x speedup)
-- **OSIRIS Logging** - Comprehensive observability with structured telemetry
-- **RBAC & Rate Limiting** - Enterprise security and quota enforcement
+## Quick start
 
-**Initialize the KIRE-KRO system:**
-```bash
-python -m ai_karen_engine.initialize_kire_kro
-```
+### Requirements
 
-**API Usage:**
-```python
-from ai_karen_engine.core import process_request
+For the normal containerized setup:
 
-response = await process_request(
-    user_input="Explain quantum computing",
-    user_id="user123",
-)
-print(response["message"])
-print(response["suggestions"])
-```
+- Git
+- Docker with Docker Compose v2
+- Supabase CLI for the canonical local PostgreSQL stack
+- A modern browser
 
-#### **NeuroVault** - Tri-Partite Memory System
-Neuroscience-inspired memory architecture with biological decay functions:
+Useful for development:
 
-- **Episodic Memory** - Recent experiences (λ=0.12/hour, half-life 5.8h)
-- **Semantic Memory** - Long-term facts (λ=0.04/hour, half-life 17.3h)
-- **Procedural Memory** - Tool usage patterns (λ=0.02/hour, half-life 34.7h)
-- **Hybrid Retrieval** - R = (S × I × D) + A formula with semantic similarity, importance, decay, and access frequency
-- **Memory Consolidation** - Automatic episodic → semantic reflection after 24h
-- **RBAC & Tenant Isolation** - Multi-tenant memory segregation
-- **PII Protection** - Automatic scrubbing of email, phone, SSN, credit cards
-- **Background Tasks** - Automated consolidation (6h) and decay (12h) cycles
+- Python 3.10+
+- Node.js 20+
+- NVIDIA Container Toolkit when using CUDA/vLLM paths
 
-**API Usage:**
-```python
-from ai_karen_engine.core.neuro_vault import NeuroVault, MemoryType
-
-vault = NeuroVault()
-await vault.store_memory(
-    memory_type=MemoryType.EPISODIC,
-    content="User asked about quantum computing",
-    importance_score=7,
-)
-
-memories = await vault.retrieve_memories(query="quantum", k=5)
-```
-
-#### **Critical Fixes** - Memory & LLM Integration Stability
-Enhanced error handling and diagnostics throughout the AI stack:
-
-- **Enhanced Error Logging** - Registry status, model availability, and detailed failure context
-- **Graceful Degradation** - Chat continues even when LLM providers or memory systems fail
-- **Contextual Troubleshooting** - Actionable guidance in fallback responses
-- **Memory System Robustness** - Proper error handling in extraction, storage, and retrieval
-- **Model Registry Validation** - Initialization checks ensure at least one working LLM
-
-**Documentation:**
-- [KIRE-KRO System Guide](docs/KIRE_KRO_SYSTEM.md)
-- [NeuroVault Memory Architecture](docs/NEUROVAULT_MEMORY_SYSTEM.md)
-
----
-
-## Quick Start
-
-### Prerequisites
-
-* Python 3.10+
-* Docker and Docker Compose
-
-### Installation
+### 1. Clone
 
 ```bash
-git clone https://github.com/OWNER/AI-Karen.git
+git clone https://github.com/agustealo/AI-Karen.git
 cd AI-Karen
-pip install -r requirements.txt
 ```
 
-### Launch Services
+### 2. Create your environment
 
 ```bash
-# start the full default stack, including the built-in vLLM service
-docker compose up
-
-# initialize core tables and default admin user
-python create_tables.py
-python create_admin_user.py  # follow prompts
-```
-
-`docker compose up` starts the core platform without waiting on the optional vLLM image. If you also want the built-in vLLM service, start it separately with `docker compose --profile vllm up -d vllm`.
-
-The default compose stack includes:
-
-- PostgreSQL
-- Redis
-- Elasticsearch
-- Milvus
-- Prometheus
-- Grafana
-- the FastAPI API
-- the Next.js UI
-- the built-in `vllm` service when launched with `--profile vllm`
-
-Optional services remain optional and are still launched by profile when you need them:
-
-```bash
-docker compose --profile ollama up
-docker compose --profile local-gguf up
-```
-
-For CUDA-specific local model support, use the CUDA compose overlay instead:
-
-```bash
-docker compose -f docker-compose.yml -f docker-compose.cuda.yml up
-```
-
-That path keeps the same built-in `vllm` provider identity and also enables the CUDA-local GGUF service defined in `docker-compose.cuda.yml`.
-
-To start the built-in vLLM service itself, add the profile explicitly:
-
-```bash
-docker compose --profile vllm up -d vllm
-```
-
-That `vllm` profile is the CUDA path. It requires the host NVIDIA driver and
-Docker GPU runtime to be working. The host must pass both checks before vLLM can
-initialize CUDA:
-
-```bash
-nvidia-smi
-docker run --rm --gpus all nvidia/cuda:12.1.1-base-ubuntu22.04 nvidia-smi
-```
-
-If `nvidia-smi` fails with a driver communication error and `/dev/nvidia*` is
-missing, repair the host device nodes and Docker GPU runtime first:
-
-```bash
-sudo chown root:root /usr/bin/nvidia-modprobe
-sudo chmod 4755 /usr/bin/nvidia-modprobe
-sudo nvidia-modprobe -u -c=0
-sudo nvidia-ctk runtime configure --runtime=docker
-sudo systemctl restart docker
-nvidia-smi
-docker run --rm --gpus all nvidia/cuda:12.1.1-base-ubuntu22.04 nvidia-smi
-```
-
-If `sudo` itself reports that `/etc/sudo.conf` is not owned by root, repair that
-from a real root shell or recovery/admin session before running the CUDA repair:
-
-```bash
-chown root:root /etc/sudo.conf
-```
-
-The repo also provides a CPU-only vLLM fallback profile. It uses the same
-`http://vllm:8000/v1` network alias as the CUDA service, so the API wiring does
-not change. Do not run `vllm` and `vllm-cpu` at the same time because they share
-the same host port and network alias.
-
-```bash
-docker compose --profile vllm-cpu up -d vllm-cpu
-```
-
-The default `VLLM_IMAGE` is pinned to `vllm/vllm-openai:v0.6.6` because that image uses an older CUDA runtime that is a better fit for consumer Turing cards such as the RTX 2080 Super. You can still override it when the host driver is new enough:
-
-```bash
-VLLM_IMAGE=vllm/vllm-openai:latest docker compose --profile vllm up -d vllm
-```
-
-If the host driver is older than the vLLM image expects, you can try:
-
-```bash
-VLLM_ENABLE_CUDA_COMPATIBILITY=1 docker compose --profile vllm up -d vllm
-```
-
-vLLM documents this compatibility mode for some older-driver systems, but it is not a substitute for a working NVIDIA driver and is only supported on select professional/datacenter GPUs. For GeForce cards, use a compatible driver/image pair instead.
-
-For cards like the RTX 2080 Super, keep `KAREN_BUILTIN_VLLM_DTYPE=float16` so vLLM does not try to use `bfloat16` and then fall back at startup.
-
-If Docker cannot reach Docker Hub during the pull, the app itself can still start. The backend will route to Ollama first when available, then Transformers, then the deterministic fallback response. vLLM becomes an additional runtime once its image finishes downloading and the container becomes healthy.
-
-#### Ollama Options
-
-For Docker installs, the default and more robust path is to let the `api` container reach an Ollama instance already running on the host machine:
-
-```bash
-OLLAMA_BASE_URL=http://host.docker.internal:11434
-```
-
-That keeps one local Ollama runtime on the user machine and avoids making the optional compose-side Ollama service a hidden requirement.
-
-If you want Ollama fully inside the compose stack instead, start the optional `ollama` service:
-
-```bash
-docker compose --profile ollama up -d
-```
-
-Then point the API at the in-network service:
-
-```bash
-OLLAMA_BASE_URL=http://ollama:11434
-```
-
-Summary:
-- Host Ollama: recommended default when the user already has Ollama running locally.
-- In-stack Ollama: optional compose profile named `ollama`, on the same Docker network as `api`.
-
-If host Ollama is installed but Karen still reports that the API container cannot reach it, the usual cause on Linux is that Ollama is bound only to `127.0.0.1:11434`. The Docker container cannot reach the host through loopback-only binding.
-
-Use this systemd override on the host to expose Ollama on the host gateway interface:
-
-```bash
-sudo mkdir -p /etc/systemd/system/ollama.service.d
-printf '[Service]\nEnvironment="OLLAMA_HOST=0.0.0.0:11434"\n' | sudo tee /etc/systemd/system/ollama.service.d/10-host-access.conf
-sudo systemctl daemon-reload
-sudo systemctl restart ollama
-```
-
-Verify both host and container reachability after the restart:
-
-```bash
-ss -ltnp | grep 11434
-curl http://127.0.0.1:11434/api/tags
-docker compose exec -T api curl http://host.docker.internal:11434/api/tags
-```
-
-Expected result:
-- The Ollama listener must not be loopback-only.
-- The API container must be able to reach `http://host.docker.internal:11434/api/tags`.
-
-Windows note:
-- Docker Desktop already supports `host.docker.internal`.
-- No extra systemd step is required, but Ollama still needs to be reachable from the host gateway path.
-
-### Non-Docker Launch
-
-Use `start.py` when you want to run the FastAPI server directly on the host.
-
-```bash
-python start.py
-```
-
-That launcher starts the server process only. Any external systems you want AI-Karen to use still need to be running somewhere reachable:
-
-- PostgreSQL
-- Redis
-- Elasticsearch
-- Milvus
-- Ollama, if you want host Ollama fallback
-- vLLM, if you want the `builtin_vllm` runtime path outside Docker
-
-For CUDA-capable local runs, keep the same launcher and point the server at CUDA-ready services and models through environment variables:
-
-```bash
-CUDA_VISIBLE_DEVICES=0 \
-KAREN_BUILTIN_VLLM_ENABLED=true \
-KAREN_BUILTIN_VLLM_BASE_URL=http://localhost:8001/v1 \
-KAREN_BUILTIN_VLLM_HEALTH_URL=http://localhost:8001/health \
-python start.py
-```
-
-If you are using local GGUF or Transformers-backed paths on a CUDA box, set the corresponding runtime variables in `.env` before starting `start.py`.
-
-The repo also includes `.env.cuda` for shell-based CUDA runs. Source it before `python start.py` if you want the built-in vLLM runtime to target CUDA endpoints outside Docker.
-
-## Access URLs
-
-- **Frontend**: http://localhost:8010 (Web UI)
-- **API Documentation**: http://localhost:8000/docs
-- **Authentication Status**: http://localhost:8000/api/auth/status
-- **Health Check**: http://localhost:8000/health
-- **API Base**: http://localhost:8000/api
-- **Monitoring**: http://localhost:9090 (Prometheus)
-- **Database**: localhost:5434 (PostgreSQL)
-
-**Default Login Credentials:**
-- Username: `admin` or Email: `admin@kari.ai`
-- Password: `Admin@123!`
-- Password: set via first-run setup or `KARI_ADMIN_PASSWORD`
-- **⚠️ Important**: Do not ship a default password in production; rotate immediately if you used a bootstrap value.
-
-**Login Identifier Notes**
-- The backend accepts `username` or `email`. For environments that have historical accounts under both `@karen.ai` and `@kari.ai`, login resolution is deterministic:
-  - If you log in with `username: "admin"`, the service prefers `admin@karen.ai` when both exist.
-  - If you log in with `email: "admin@karen.ai"`, it will also accept the `admin@kari.ai` alias when only that account exists (and vice versa).
-
-## Performance & Optimization
-
-### Resource Management Features
-
-AI-Karen includes a comprehensive optimization system designed for efficient resource usage:
-
-**🔧 Lazy Loading System**
-- Services initialize only when first accessed
-- Automatic service lifecycle management
-- Background resource cleanup
-- Memory usage monitoring
-
-**📊 Optimization Profiles**
-- **Development**: Full features, immediate availability
-- **Production**: Balanced performance and efficiency
-- **Minimal**: Essential services only
-- **Ultra-Minimal**: Extremely lightweight for containers
-
-**⚡ Performance Improvements**
-- **Startup time**: Up to 99%+ faster (0.01s vs 3-5s)
-- **Memory usage**: 50%+ reduction in initial footprint  
-- **CPU efficiency**: Lower baseline resource consumption
-- **Auto-cleanup**: Automatic service shutdown when idle
-
-### Configuration Options
-
-Environment variables for fine-tuning performance:
-
-```bash
-# Lazy loading configuration
-KARI_LAZY_LOADING=true          # Enable lazy service loading
-KARI_MINIMAL_STARTUP=true       # Start only essential services
-KARI_ULTRA_MINIMAL=true         # Extreme resource conservation
-KARI_RESOURCE_MONITORING=true   # Enable resource monitoring
-
-# Service-specific settings
-KARI_DEFER_AI_SERVICES=true     # Defer AI model loading
-KARI_DEFER_DATABASE_POOLS=true  # Lazy database connections
-KARI_AUTO_CLEANUP=true          # Automatic service cleanup
-```
-
-See `config/performance.yml` for detailed optimization settings.
-
-### Run Tests
-
-```bash
-pytest
-```
-
-## Database Setup
-
-AI-Karen ships with multiple data stores. The default `docker-compose.yml`
-spins up the full stack with sensible development defaults:
-
-| Service | Purpose | Port |
-|---------|---------|------|
-| PostgreSQL | metadata storage | 5433 |
-| Redis | caching and sessions | 6379 |
-| Milvus | vector similarity search | 19530 |
-| Elasticsearch | full-text search | 9200 |
-| DuckDB | local analytics | n/a |
-
-Custom connection strings can be supplied via environment variables defined in `config/`.
-
-## Example Usage
-
-Query the health endpoint:
-
-```bash
-curl http://localhost:8000/api/health/summary
-```
-
-Create a chat completion using the Python client:
-
-```python
-import requests
-
-resp = requests.post(
-    "http://localhost:8000/api/chat/completions",
-    json={"input": "Hello, AI-Karen"},
-)
-print(resp.json())
-```
-
----
-
-## Authentication Configuration
-
-The authentication service relies on the `AuthConfig` class for all
-runtime settings. Configuration can be provided in environment-specific
-YAML or JSON files:
-
-```python
-from ai_karen_engine.auth.config import AuthConfig
-
-# Load from a specific file and environment
-config = AuthConfig.from_file("config/auth_config.yaml", "development")
-
-# Or discover the file in the default ``config/`` directory
-config = AuthConfig.from_environment("production")
-```
-
-Example configuration files are provided in `config/auth_config.yaml`
-and `config/auth_config.json`.
-
-### Enhanced Authentication System
-
-AI-Karen features a comprehensive enhanced authentication system with username/email login, advanced validation, and security features:
-
-**Key Features:**
-- **Flexible Login**: Users can authenticate with either username or email
-- **Advanced Validation**: Configurable form validation with detailed error messages
-- **Security Logging**: Comprehensive audit trail with security event tracking
-- **Rate Limiting**: Configurable rate limiting to prevent brute force attacks
-- **Password Policies**: Enforced password strength requirements with history tracking
-- **Enhanced Monitoring**: Detailed authentication statistics and security metrics
-
-**Migration Status:**
-The enhanced authentication migration (v022) has been applied, adding:
-- Username column to auth_users table
-- Enhanced validation and security features
-- Comprehensive monitoring and statistics
-
-**Authentication Examples:**
-
-```bash
-# Login with username
-curl -X POST "http://localhost:8000/api/auth/login" \
-  -H "Content-Type: application/json" \
-  -d '{"username": "admin", "password": "<your-password>"}'
-
-# Login with email  
-curl -X POST "http://localhost:8000/api/auth/login" \
-  -H "Content-Type: application/json" \
-  -d '{"email": "admin@karen.ai", "password": "<your-password>"}'
-
-# Get authentication status and statistics
-curl -X GET "http://localhost:8000/api/auth/status"
-```
-
-**Default Credentials:**
-- Username: `admin` or Email: `admin@karen.ai`
-- Password: set via first-run setup or `KARI_ADMIN_PASSWORD`
-- **Important**: Rotate/replace any bootstrap password after first login
-
-**Migration Documentation:**
-See [Enhanced Authentication Migration Guide](ENHANCED_AUTH_MIGRATION_README.md) for detailed migration information and new features.
-
----
-
-## Architecture
-
-### System Components
-
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                        Frontend Layer                           │
-├─────────────────┬─────────────────┤
-│   Web UI        │  Desktop UI     │
-│  (Next.js)      │   (Tauri)       │
-│  Port: 9002     │  Native App     │
-└─────────────────┴─────────────────┘
-                              │
-┌─────────────────────────────────────────────────────────────────┐
-│                     FastAPI Backend                             │
-│                      Port: 8000                                 │
-├─────────────────────────────────────────────────────────────────┤
-│  • REST API (106+ endpoints)    • Plugin System (24+ plugins)  │
-│  • Authentication & RBAC        • Extension System             │
-│  • Multi-tenant Support         • Health Monitoring            │
-│  • Prometheus Metrics           • Event Bus                    │
-└─────────────────────────────────────────────────────────────────┘
-                              │
-┌─────────────────────────────────────────────────────────────────┐
-│                    Database Layer                               │
-├─────────────┬─────────────┬─────────────┬─────────────┬─────────┤
-│ PostgreSQL  │   Redis     │   Milvus    │ Elasticsearch│ DuckDB  │
-│ Port: 5433  │ Port: 6379  │Port: 19530  │ Port: 9200   │ Local   │
-│ (Metadata)  │ (Cache)     │ (Vectors)   │ (Search)     │(Analytics)│
-└─────────────┴─────────────┴─────────────┴─────────────┴─────────┘
-```
-
-### Key Architectural Principles
-
-1. **Modular Design** - Loosely coupled components with clear interfaces
-2. **Horizontal Scalability** - Database services can be scaled independently
-3. **Plugin Architecture** - Hot-reloadable plugins with manifest-based configuration
-4. **Multi-UI Support** - Different interfaces for different use cases
-5. **Production Ready** - Comprehensive monitoring, logging, and health checks
-
----
-
-
-## Development Setup
-
-### Local Development Environment
-
-```bash
-# Install development dependencies
-pip install -e .
-pip install -r requirements.txt
-
-# Install pre-commit hooks
-pre-commit install
-
-# Set environment variables
-export POSTGRES_USER=karen_user
-export POSTGRES_PASSWORD=karen_secure_pass_change_me
-export POSTGRES_DB=ai_karen
-export POSTGRES_HOST=postgres  # use 'postgres' when running via Docker
-export POSTGRES_PORT=5433  # change if port 5432 is busy
-export REDIS_URL=redis://localhost:6379/0
-export ELASTICSEARCH_URL=http://localhost:9200
-export MILVUS_HOST=localhost
-export MILVUS_PORT=19530
-```
-
-### Development Commands
-
-| Task | Command |
-|------|---------|
-| Format code | `black .` |
-| Type checking | `mypy .` |
-| Linting | `ruff check .` |
-| Run tests | `pytest` |
-| Start API | `uvicorn main:create_app --factory --reload` |
-| Build web UI | `cd ui_launchers/web_ui && npm run build` |
-| Build desktop | `cd ui_launchers/desktop_ui && npm run tauri build` |
-
-### Test Environment Setup
-
-The test suite depends on several third-party libraries, including
-`httpx`, `sqlalchemy`, `asyncpg`, `aiohttp`, `psutil`,
-`prometheus_client`, and `bcrypt`. Install all test dependencies
-before running `pytest`:
-
-```bash
-pip install -r requirements.txt
-```
-
-### Demo Scripts
-
-When running the example demo scripts directly from the repository, set
-`PYTHONPATH=src` so the `ai_karen_engine` package can be imported without
-modifying `sys.path` inside the scripts:
-
-```bash
-PYTHONPATH=src python demo_plugin_system.py
-```
-
-### Plugin Development
-
-Create a new plugin in `src/ai_karen_engine/plugins/`:
-
-```bash
-mkdir src/ai_karen_engine/plugins/my_plugin
-```
-
-**plugin_manifest.json:**
-```json
-{
-  "name": "my_plugin",
-  "description": "My custom plugin",
-  "plugin_api_version": "0.1.0",
-  "required_roles": ["user"],
-  "intent": ["my_intent"]
-}
-```
-
-**handler.py:**
-```python
-def run(message, context):
-    return {
-        "intent": "my_intent",
-        "confidence": 1.0,
-        "response": f"Hello from my_plugin! Message: {message}"
-    }
-```
-
-Plugins are automatically discovered and hot-reloaded.
-
----
-
-## Production Deployment
-
-### Docker Compose (Recommended)
-
-```bash
-# Production deployment
-docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
-
-# With custom environment
 cp .env.example .env
-# Edit .env with production values
-docker compose --env-file .env up -d
 ```
 
-### Kubernetes Deployment
+PowerShell:
 
-```bash
-# Using Helm chart
-helm install ai-karen ./charts/kari/ \
-  --set image.tag=latest \
-  --set postgresql.enabled=true \
-  --set redis.enabled=true
+```powershell
+Copy-Item .env.example .env
 ```
 
-### Environment Variables
+Review the resulting `.env` before startup. Replace secrets and configure only the providers/services you actually intend to use.
 
-| Variable | Description | Default |
-|----------|-------------|---------|
-| `POSTGRES_USER` | PostgreSQL user | `karen_user` |
-| `POSTGRES_PASSWORD` | PostgreSQL password | `karen_secure_pass_change_me` |
-| `POSTGRES_DB` | PostgreSQL database | `ai_karen` |
-| `POSTGRES_HOST` | PostgreSQL host | `postgres` |
-| `POSTGRES_PORT` | PostgreSQL port | `5433` |
-| `REDIS_URL` | Redis connection string | `redis://localhost:6379/0` |
-| `ELASTICSEARCH_URL` | Elasticsearch URL | `http://localhost:9200` |
-| `MILVUS_HOST` | Milvus host | `localhost` |
-| `MILVUS_PORT` | Milvus port | `19530` |
-| `JWT_SECRET_KEY` | JWT signing key | `your-secret-key` |
-| `ENABLE_SELF_REFACTOR` | Enable self-refactoring | `false` |
-| `LOG_LEVEL` | Logging level | `INFO` |
-| `KARI_CORS_ORIGINS` | Comma-separated list of allowed CORS origins | `*` |
-| `KARI_CORS_METHODS` | Allowed CORS HTTP methods (comma-separated or `*`) | `*` |
-| `KARI_CORS_HEADERS` | Allowed CORS request headers (comma-separated or `*`) | `*` |
-| `KARI_CORS_CREDENTIALS` | Whether to allow credentials in CORS requests | `true` |
-| `KARI_ECO_MODE` | Skip heavy NLP model loading | `false` |
-| `KARI_MEMORY_SURPRISE_THRESHOLD` | Novelty threshold for storing memory | `0.85` |
-| `KARI_DISABLE_MEMORY_SURPRISE_FILTER` | Disable surprise filtering to store all memories | `false` |
+### 3. Start the canonical local database and apply migrations
 
----
+KAREN's base Compose stack does **not** create PostgreSQL. For local development, the checked-in Supabase project owns the canonical PostgreSQL/pgvector database on port `54342` (configured in `supabase/config.toml`).
 
-## API Reference
-
-### Core Endpoints
-
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| `GET` | `/health` | System health check |
-| `GET` | `/ready` | Readiness probe |
-| `GET` | `/metrics` | Application metrics |
-| `GET` | `/metrics/prometheus` | Prometheus metrics |
-| `POST` | `/chat` | Chat completion |
-| `POST` | `/store` | Store memory |
-| `POST` | `/search` | Search memories |
-| `GET` | `/plugins` | List plugins |
-| `GET` | `/models` | List AI models |
-
-The memory query endpoint (`/api/memory/query`) returns at most **100 results** by default.
-You can override this cap by providing the `result_limit` parameter in your request.
-
-### Tenant Header
-
-Most API endpoints are tenant-aware. Include an `X-Tenant-ID` header with your
-tenant name in requests that are not listed under the public paths. For local
-testing you can use `default`:
+Start it first:
 
 ```bash
-curl -H "X-Tenant-ID: default" \
-     -H "Authorization: Bearer <token>" \
-     -H "Content-Type: application/json" \
-     -d '{"text": "hello"}' http://localhost:8000/chat
+supabase start
 ```
 
-### Authentication
+For a **fresh local installation**, apply the complete migration chain:
 
 ```bash
-# Login with username (new feature)
-curl -X POST http://localhost:8000/api/auth/login \
+supabase db reset
+```
+
+`supabase db reset` is destructive to the local Supabase database. Use it for a new local installation or an intentional local reset, not against a database containing data you need to preserve.
+
+The schema authority is `supabase/migrations/`. KAREN runtime startup intentionally does not invent missing production auth/application tables.
+
+### 4. Start KAREN
+
+```bash
+docker compose up -d
+```
+
+Then check the stack:
+
+```bash
+docker compose ps
+```
+
+The default web application is available at:
+
+```text
+http://localhost:8010
+```
+
+The API is available at:
+
+```text
+http://localhost:8000
+```
+
+### 5. Confirm the backend is ready
+
+```bash
+curl http://localhost:8000/health/live
+curl http://localhost:8000/api/auth/health
+curl http://localhost:8000/api/auth/first-run
+```
+
+On a fresh installation, first-run should report that setup is required.
+
+### 6. Create the first owner
+
+Open:
+
+```text
+http://localhost:8010
+```
+
+and complete the first-run owner flow.
+
+The UI delegates to the canonical backend bootstrap authority. First-run state is durable backend truth, not browser-local state.
+
+For API-driven bootstrap:
+
+```bash
+curl -X POST http://localhost:8000/api/auth/first-run/setup \
   -H "Content-Type: application/json" \
-  -d '{"username": "admin", "password": "<your-password>"}'
-
-# Login with email (traditional method)
-curl -X POST http://localhost:8000/api/auth/login \
-  -H "Content-Type: application/json" \
-  -d '{"email": "admin@karen.ai", "password": "<your-password>"}'
-
-# Use token for authenticated requests
-curl -H "Authorization: Bearer <token>" \
-  http://localhost:8000/chat
-
-# Get current user information
-curl -X GET http://localhost:8000/api/auth/me \
-  -H "Authorization: Bearer <token>"
-
-# Get authentication statistics (admin only)
-curl -X GET http://localhost:8000/api/auth/stats \
-  -H "Authorization: Bearer <token>"
+  -d '{
+    "email": "admin@karen.ai",
+    "full_name": "Admin User",
+    "password": "!Password123",
+    "confirm_password": "!Password123"
+  }'
 ```
 
-### Enhanced Validation System
+Replace those example credentials for any real installation.
 
-The new validation system provides comprehensive form validation with detailed error messages:
+### 7. Configure your model/provider
+
+After signing in:
+
+1. Open **Application Settings**.
+2. Choose the intended local or external provider.
+3. Confirm the backend reports the provider as healthy.
+4. Discover or install an eligible model.
+5. Review model license/access terms when the backend reports that acceptance is required.
+6. Run a real chat.
+
+A model appearing in the UI is not sufficient by itself. The backend model runtime remains the authority for whether that model can actually execute.
+
+## Local runtime profiles
+
+Normal local stack:
 
 ```bash
-# Test login validation - missing identifier (should fail)
-curl -X POST http://localhost:8000/api/auth/login \
-  -H "Content-Type: application/json" \
-  -d '{"password": "<your-password>"}'
-# Returns: "Either email or username must be provided"
-
-# Test with invalid email format (should fail)
-curl -X POST http://localhost:8000/api/auth/login \
-  -H "Content-Type: application/json" \
-  -d '{"email": "invalid-email", "password": "<your-password>"}'
-
-# Test with valid username (should succeed)
-curl -X POST http://localhost:8000/api/auth/login \
-  -H "Content-Type: application/json" \
-  -d '{"username": "admin", "password": "<your-password>"}'
+docker compose up -d
 ```
 
-**Validation Features:**
-- **Form Validation**: Login, registration, and password reset forms
-- **Field Validation**: Email format, username patterns, password strength
-- **Security Validation**: SQL injection prevention, XSS protection
-- **Detailed Errors**: Specific error messages for each validation failure
-- **Configurable Rules**: Database-stored validation rules for flexibility
-
-### Plugin Management
+CPU-oriented overlay:
 
 ```bash
-# List plugins
-curl http://localhost:8000/plugins
-
-# Enable plugin
-curl -X POST http://localhost:8000/plugins/my_plugin/enable
-
-# Reload plugins
-curl -X POST http://localhost:8000/plugins/reload
+docker compose \
+  -f docker-compose.yml \
+  -f deploy/compose/docker-compose.cpu.yml \
+  up -d
 ```
 
----
-
-## Monitoring & Observability
-
-### Health Checks
+CUDA-oriented overlay:
 
 ```bash
-# Verify backend is listening on port 8000
-ss -ltnp | grep :8000 || lsof -iTCP:8000 -sTCP:LISTEN
-
-# System health
-curl http://localhost:8000/health
-
-# API health
-curl http://localhost:8000/api/health
-
-# Detailed health summary
-curl http://localhost:8000/api/health/summary
-
-# Metrics
-curl http://localhost:8000/metrics
-
-# Service-specific health
-curl http://localhost:8000/api/services/postgres/health
+docker compose \
+  -f docker-compose.yml \
+  -f deploy/compose/docker-compose.cuda.yml \
+  up -d
 ```
 
-### Metrics
+Optional services remain configuration/profile driven. KAREN should never enable a service merely to make a screen look healthy.
 
-The system exposes Prometheus metrics at `/metrics/prometheus`:
-
-* HTTP request metrics
-* Database connection metrics
-* Plugin execution metrics
-* Memory usage metrics
-* AI model performance metrics
-
-### Logging
-
-Structured logging with configurable levels. The server runs at `INFO` level by
-default and prints `Greetings, the logs are ready for review` once startup
-completes.
+## Everyday operator commands
 
 ```bash
-# Increase verbosity if needed
-export LOG_LEVEL=DEBUG
+# Start
+docker compose up -d
 
-# View logs
-docker compose logs -f api
-```
-
----
-
-## Troubleshooting
-
-### Quick Fixes
-
-For immediate solutions to common issues:
-- **[Environment Setup Fix](docs/quick-fixes/ENVIRONMENT_SETUP_FIX.md)** - Resolve Docker Compose warnings
-- **[Connection Issues Checklist](docs/quick-fixes/CONNECTION_ISSUES_CHECKLIST.md)** - Fix port 8001 connection errors
-- **[CORS Issues Fix](docs/troubleshooting/CORS_ISSUES_FIX.md)** - Resolve cross-origin request blocked errors
-- **[Port 8001 Connection Issue](docs/troubleshooting/PORT_8001_CONNECTION_ISSUE.md)** - Specific fix for frontend connection problems
-
-### Automated Fix Scripts
-
-Run these scripts to automatically diagnose and fix common issues:
-```bash
-# Fix environment variables and Docker Compose warnings
-./fix-connection-issue.sh
-
-# Fix CORS issues specifically
-./fix-cors-issue.sh
-
-# Comprehensive frontend-backend connection fix
-./fix-frontend-backend-connection.sh
-```
-
-### Common Issues
-
-#### Database Connection Issues
-
-**Problem**: `Connection refused` errors for databases
-
-**Solution**:
-```bash
-# Check service status
+# Status
 docker compose ps
 
-# Restart services
-docker compose restart postgres redis
+# Logs
+docker compose logs -f
 
-# Check logs
-docker compose logs postgres
+# Restart
+docker compose restart
+
+# Stop while preserving durable volumes
+docker compose down
+
+# Rebuild after code/dependency changes
+docker compose build
+docker compose up -d
 ```
 
-#### Authentication Issues
+Do not delete database, model, or application volumes as a routine troubleshooting step. Persistent state is part of the product.
 
-**Problem**: Login failures or "Invalid credentials" errors
+## First-run readiness checklist
 
-**Solution**:
+Before treating an installation as ready:
+
+- [ ] API liveness is healthy.
+- [ ] Authentication health is ready.
+- [ ] First owner was created through the canonical first-run flow.
+- [ ] First-run cannot be entered again after setup.
+- [ ] Owner identity survives restart.
+- [ ] Intended provider is healthy.
+- [ ] Intended model is discoverable and eligible.
+- [ ] PostgreSQL/pgvector-backed durable state is healthy.
+- [ ] Redis-backed coordination/hot state is healthy when enabled.
+- [ ] Required memory, plugin, and observability subsystems are healthy.
+- [ ] A real chat succeeds through the canonical runtime.
+- [ ] A second turn preserves conversation continuity.
+- [ ] Logs and telemetry do not expose secrets.
+
+## Common setup problems
+
+### The UI loads but chat cannot answer
+
+Check provider/model eligibility from the backend. UI reachability does not prove inference readiness.
+
+### A local model exists but KAREN cannot reach it
+
+Verify the provider base URL from the environment where the API is running. Inside a container, `localhost` refers to that container, not automatically to the host.
+
+### Authentication health is not ready
+
+Check database connectivity, migrations, required auth configuration, and secrets. Do not bypass the health contract by manually inserting users.
+
+### First-run says setup is already complete
+
+The connected durable database already contains a user. Confirm that KAREN is pointed at the intended database before changing data.
+
+### A restart loses identity or conversation state
+
+Treat that as a persistence defect. Verify PostgreSQL/Redis volumes and connection configuration instead of accepting a fresh bootstrap as normal behavior.
+
+### A model asks for license/access acceptance
+
+Use the model card in **Application Settings → Model Downloads** to review the source terms and explicitly accept them for the exact model/revision when required.
+
+## How KAREN is built
+
+KAREN separates cognitive decisions from authorization and execution:
+
+```text
+Intelligence
+     |
+Personalization ----+
+Adaptive -----------+--> CORTEX --> RuntimePolicy --> ChatRuntime
+                                              |
+                                              +--> Direct model execution
+                                              +--> Live capabilities
+                                              +--> Reasoning
+                                              +--> LangGraph workflows
+                                              +--> Agent Medusa
+                                              +--> Tools / Extensions
+```
+
+The six broad layers are:
+
+```text
+1. Intelligence         senses   -> What is this request?
+2. Decision             decides  -> What should KAREN do?
+3. Execution            acts     -> Execute the authorized decision
+4. Specialist Engines   serve    -> Models, reasoning, agents, tools, workflows
+5. State                retains  -> Memory, recall, persistence, governance
+6. Platform Kernel      governs  -> Security, observability, config, infrastructure
+```
+
+### CORTEX decides
+
+`src/ai_karen_engine/core/cortex/` owns cognitive classification, capability requirements, topology, reasoning recommendations, memory-routing signals, and ambiguity handling.
+
+CORTEX does not execute providers, tools, plugins, agents, or memory writes.
+
+### Runtime executes
+
+`src/ai_karen_engine/core/runtime/` owns the live request lifecycle: normalized execution context, policy consumption, memory coordination, prompt/context handoff, provider/model execution, live capability execution, streaming, persistence, telemetry, and degradation.
+
+### RuntimePolicy authorizes
+
+Decision code does not grant itself permission. Sensitive actions remain backend-authorized through policy and execution gates.
+
+### Memory stays layered
+
+- **STM:** recent conversation/session state
+- **Episodic:** meaningful interactions, decisions, and outcomes
+- **LTM:** durable facts, preferences, and knowledge
+- **NeuroRecall:** retrieval/ranking and recall signals
+- **MemoryFormation + NeuroVault:** governed durable mutation, lifecycle, recovery, and deletion
+
+### Models stay runtime-owned
+
+Provider/model inventory, health, fallback, selection, downloads, license gating, and execution remain owned by the model runtime and its registries.
+
+The UI renders that truth. It does not become a second model router.
+
+## Repository layout
+
+```text
+AI-Karen/
+├── src/
+│   ├── ai_karen_engine/
+│   │   ├── core/
+│   │   │   ├── cortex/
+│   │   │   ├── intelligence/
+│   │   │   ├── runtime/
+│   │   │   ├── model_runtime/
+│   │   │   ├── reasoning/
+│   │   │   ├── memory/
+│   │   │   └── personalization/
+│   │   ├── agent_medusa/
+│   │   ├── api_routes/
+│   │   ├── config/
+│   │   └── platform/
+│   └── ui_launchers/
+│       └── Karen-AI-Theme/
+├── tests/
+├── docs/
+├── scripts/
+├── deploy/
+├── config_assets/
+├── PROJECT_DEV_MANIFEST.md
+└── README.md
+```
+
+## Default endpoints
+
+| Service | Address |
+|---|---|
+| Web UI | http://localhost:8010 |
+| API | http://localhost:8000 |
+| OpenAPI | http://localhost:8000/docs |
+| Metrics | http://localhost:8000/metrics |
+| Prometheus | http://localhost:9090 |
+| Grafana | http://localhost:3001 |
+
+Optional services are available only when their corresponding profiles are enabled.
+
+## Verification
+
+KAREN's merge contract lives in the repository workflows. Workflow definitions, not README prose, are the source of truth for the exact current gate set.
+
+Useful local checks:
+
 ```bash
-# Check authentication service status
-curl http://localhost:8000/api/auth/status
-
-# Verify default credentials work
-curl -X POST "http://localhost:8000/api/auth/login" \
-  -H "Content-Type: application/json" \
-  -d '{"username": "admin", "password": "<your-password>"}'
-
-# Check authentication statistics
-curl http://localhost:8000/api/auth/status | jq .stats
-
-# If migration issues, check schema version
-docker compose exec postgres psql -U karen_user -d ai_karen -c \
-  "SELECT migration_name, status FROM migration_history ORDER BY applied_at DESC LIMIT 5;"
+python -m compileall src
+pytest tests/ -q
+ruff check src tests
+mypy src
+docker compose config
 ```
 
-#### Schema Migration Issues
-
-**Problem**: Schema version mismatch or migration errors
-
-**Solution**:
-```bash
-# Check current migration status
-docker compose exec postgres psql -U karen_user -d ai_karen -c \
-  "SELECT migration_name, applied_at, status FROM migration_history WHERE service = 'postgres' ORDER BY applied_at DESC LIMIT 1;"
-
-# If migration_history table doesn't exist, initialize it
-docker compose exec postgres psql -U karen_user -d ai_karen -c \
-  "CREATE TABLE IF NOT EXISTS migration_history (
-    id SERIAL PRIMARY KEY,
-    migration_name VARCHAR(255) NOT NULL,
-    service VARCHAR(50) NOT NULL DEFAULT 'postgres',
-    applied_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
-    status VARCHAR(20) NOT NULL DEFAULT 'applied'
-  );"
-
-# Record current migration as applied
-docker compose exec postgres psql -U karen_user -d ai_karen -c \
-  "INSERT INTO migration_history (migration_name, service, status) 
-   VALUES ('022_enhanced_auth_validation_system.sql', 'postgres', 'applied')
-   ON CONFLICT DO NOTHING;"
-```
-
-#### Plugin Loading Failures
-
-**Problem**: Plugins not loading or executing
-
-**Solution**:
-```bash
-# Validate plugin manifest
-python -c "import json; print(json.load(open('src/ai_karen_engine/plugins/my_plugin/plugin_manifest.json')))"
-
-# Reload plugins
-curl -X POST http://localhost:8000/plugins/reload
-
-# Check plugin logs
-docker compose logs api | grep plugin
-```
-
-#### Memory Issues
-
-**Problem**: High memory usage or OOM errors
-
-**Solution**:
-```bash
-# Check memory usage
-docker stats
-
-# Adjust memory limits in docker-compose.yml
-# Restart with memory limits
-docker compose up -d --force-recreate
-```
-
-#### Frontend Build Issues
-
-**Problem**: UI build failures
-
-**Solution**:
-```bash
-# Clear node modules
-cd ui_launchers/web_ui
-rm -rf node_modules package-lock.json
-npm install
-
-# Check Node.js version
-node --version  # Should be 18+
-```
-
-### Performance Optimization
-
-1. **Database Tuning**:
-   - Adjust PostgreSQL `shared_buffers` and `work_mem`
-   - Configure Redis `maxmemory` policy
-   - Optimize Elasticsearch heap size
-
-2. **API Performance**:
-   - Enable FastAPI response caching
-   - Configure connection pooling
-   - Use async endpoints where possible
-
-3. **Frontend Optimization**:
-   - Enable Next.js production build optimizations
-   - Configure CDN for static assets
-   - Implement proper caching headers
-
-### Getting Help
-
-1. **Check Documentation**: Review component-specific README files
-2. **System Analysis**: Run `python scripts/doc_analysis.py` for system overview
-3. **Health Checks**: Use `/api/health/summary` endpoint
-4. **Logs**: Check application and service logs
-5. **Community**: Submit issues with system analysis output
-
----
-
-## Contributing
-
-### Development Workflow
-
-1. Fork the repository
-2. Create a feature branch
-3. Make changes with tests
-4. Run the full test suite
-5. Submit a pull request
-
-### Code Standards
-
-* **Python**: Black formatting, type hints, docstrings
-* **JavaScript/TypeScript**: ESLint, Prettier formatting
-* **Rust**: Standard rustfmt formatting
-* **Documentation**: Update README files for any architectural changes
-
-### Testing
-
-Install project dependencies before running tests:
+Frontend checks from `src/ui_launchers/Karen-AI-Theme`:
 
 ```bash
-pip install -r requirements.txt
+npm ci --no-audit --no-fund
+npm run ci:forbid-mocks
+npm run typecheck
+npx vitest run --passWithNoTests
+npm run build
 ```
+
+First-run architecture proof:
 
 ```bash
-# Run all tests
-pytest
-
-# Run specific test categories
-pytest tests/services/
-pytest tests/ui/
-
-# Run with coverage
-pytest --cov=src/ai_karen_engine
+pytest tests/architecture/test_first_run_system_contract.py -q
+bash -n scripts/ci/production-first-boot-smoke.sh
 ```
 
----
+Real production first-run burn:
 
-## License
+```bash
+docker build --target app --build-arg PROFILE=runtime -t ai-karen-api:beta .
+KAREN_SMOKE_API_IMAGE=ai-karen-api:beta bash scripts/ci/production-first-boot-smoke.sh
+```
 
-This project is dual-licensed:
-- **Mozilla Public License 2.0** for open source use
-- **Commercial License** for enterprise deployments
+Do not call a release path green unless the exact-head proof actually passed.
 
-See [LICENSE.md](LICENSE.md) and [LICENSE-commercial.txt](LICENSE-commercial.txt) for details.
+## Screenshot capture and presentation proof
 
----
+The public screenshot gallery is governed product evidence.
+
+Local approved demo capture:
+
+```bash
+cd src/ui_launchers/Karen-AI-Theme
+
+KAREN_SHOWCASE_ALLOW_CAPTURE=true \
+KAREN_SHOWCASE_ACCOUNT_KIND=sanitized-demo \
+KAREN_SHOWCASE_EMAIL='<sanitized-demo-email>' \
+KAREN_SHOWCASE_PASSWORD='<sanitized-demo-password>' \
+KAREN_SHOWCASE_TARGET_REVISION='<full-40-character-deployed-sha>' \
+KAREN_SHOWCASE_BASE_URL='http://localhost:8010' \
+npm run showcase:capture
+```
+
+Then validate:
+
+```bash
+cd ../../..
+python scripts/ci/verify_presentation_assets.py --require-assets
+```
+
+The capture contract rejects fake media, fixture-only state, invalid provenance, personal/production data, partial galleries, and unapproved capture environments.
+
+See:
+
+- [Screenshot provenance](docs/assets/screenshots/README.md)
+- [Brand system](docs/presentation/BRAND_SYSTEM.md)
+- [Product presentation manifest](docs/presentation/PRODUCT_PRESENTATION_MANIFEST.md)
+
+## Production deployment
+
+Create the production environment:
+
+```bash
+cp .env.production.example .env.production
+```
+
+Replace every required `CHANGE_ME`, example secret, placeholder URL, database/Redis credential, provider credential, and public scheme value.
+
+Validate the rendered Compose contract:
+
+```bash
+docker compose \
+  --env-file .env.production \
+  -f docker-compose.yml \
+  -f deploy/compose/docker-compose.prod.yml \
+  config
+```
+
+Start:
+
+```bash
+docker compose \
+  --env-file .env.production \
+  -f docker-compose.yml \
+  -f deploy/compose/docker-compose.prod.yml \
+  up -d
+```
+
+Then verify:
+
+```text
+/health/live
+-> /api/auth/health
+-> /api/auth/first-run
+-> owner bootstrap if required
+-> authenticated login
+-> provider/model readiness
+-> real chat
+-> restart/persistence confirmation
+```
+
+Production authentication and bootstrap intentionally fail closed. Runtime convenience logic must not invent missing schemas, users, tenants, providers, model state, or successful persistence.
+
+## Development rules
+
+Before adding or changing a service, registry, orchestrator, route, provider, setup flow, configuration path, or fallback:
+
+1. Identify the existing owner.
+2. Search for a stronger implementation before creating another one.
+3. Extend the canonical owner instead of creating a parallel authority.
+4. Preserve RBAC, tenant scope, audit, credentials, correlation identity, and telemetry.
+5. Keep routes thin.
+6. Keep provider/model decisions out of the UI.
+7. Keep CORTEX decision-only.
+8. Keep Runtime execution-authoritative.
+9. Keep schema creation/evolution migration-owned in production.
+10. Prove the boundary with executable tests and exact-head CI.
+11. Remove obsolete compatibility code only after reference audit and replacement proof.
 
 ## Documentation
 
-### Component Documentation
-- [Web UI Documentation](ui_launchers/web_ui/README.md) - Next.js web interface
-- [Desktop UI Documentation](ui_launchers/desktop_ui/README.md) - Tauri desktop application
-- [Database Documentation](docker/database/README.md) - Multi-database setup
-- [Plugin Documentation](plugin_marketplace/README.md) - Plugin development guide
-- [Extension Documentation](extensions/README.md) - Extension system overview
+Start here:
 
-### Authentication Documentation
-- [Enhanced Authentication Migration Guide](ENHANCED_AUTH_MIGRATION_README.md) - Complete migration guide with new features
-- [Auth Service](docs/auth/auth_service.md) - Core authentication service overview
-- [Auth Service Deployment Guide](docs/auth/auth_service_deployment.md) - Environment setup and configuration loading
-- [Auth Service Migration Guide](docs/auth/auth_service_migration.md) - Removal of legacy security modules
+- [Project developer manifest](PROJECT_DEV_MANIFEST.md)
+- [First-run system](docs/architecture/FIRST_RUN_SYSTEM.md)
+- [Architecture authority](docs/development/ARCHITECTURE_AUTHORITY.md)
+- [Core architecture](src/ai_karen_engine/core/ARCHITECTURE.md)
+- [Core domains](src/ai_karen_engine/core/README.md)
+- [Configuration ownership](src/ai_karen_engine/config/README.md)
+- [Brand system](docs/presentation/BRAND_SYSTEM.md)
+- [Product presentation manifest](docs/presentation/PRODUCT_PRESENTATION_MANIFEST.md)
+- [Screenshot provenance](docs/assets/screenshots/README.md)
 
-### Architecture Guides
-- [API Reference](docs/api/api_reference.md) - Complete API documentation
-- [Architecture Overview](docs/architecture.md) - System architecture details
-- [Development Guide](docs/guides/development_guide.md) - Development best practices
-- [Security Framework](docs/security.md) - Security implementation
-- [Memory Architecture](docs/memory_arch.md) - Memory system design
-- [Plugin Specification](docs/plugins/plugin_spec.md) - Plugin development specification
-- [Agent Roadmap](docs/agent_roadmap.md) - Production readiness and feature roadmap for the web UI
+Historical sprint sheets describe implementation history. They are not architecture authority.
 
-### Operational Guides
-- [Deployment Guide](docs/guides/deployment.md) - Production deployment
-- [Monitoring Guide](docs/guides/observability.md) - Monitoring and observability
-- [Troubleshooting Guide](docs/guides/troubleshooting.md) - Common issues and solutions
+## License
 
----
-
-*AI-Karen: Production-ready AI platform for enterprise deployments*
+See the repository license files for licensing terms.

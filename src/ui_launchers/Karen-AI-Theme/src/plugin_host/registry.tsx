@@ -16,10 +16,13 @@ import React, {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
+  useSyncExternalStore,
   type ReactNode,
 } from 'react';
-import { apiClient } from '@/lib/api';
+import { apiClient, ApiError } from '@/lib/api';
 import { useAuth } from '@/lib/useAuth';
+import { normalizePluginId } from './loader';
 
 // ─── Interfaces ──────────────────────────────────────────────────────────────
 
@@ -36,18 +39,50 @@ export type FrontendMountState = 'idle' | 'loading' | 'mounted' | 'error' | 'uni
  */
 export const mountStateRegistry = new Map<string, { state: FrontendMountState; errorMessage?: string }>();
 
+type MountObservation = { state: FrontendMountState; errorMessage?: string };
+const instanceStates = new Map<string, Map<symbol, MountObservation>>();
+const mountListeners = new Set<() => void>();
+const subscribeMountState = (listener: () => void) => {
+  mountListeners.add(listener);
+  return () => { mountListeners.delete(listener); };
+};
+const publishMountState = (pluginId: string, observation: MountObservation) => {
+  const previous = mountStateRegistry.get(pluginId);
+  if (previous?.state === observation.state && previous.errorMessage === observation.errorMessage) return;
+  mountStateRegistry.set(pluginId, observation);
+  mountListeners.forEach((listener) => listener());
+};
+
+/** Each host owns its own observation; releasing one cannot erase another. */
+export function setPluginInstanceState(pluginId: string, instance: symbol, state: FrontendMountState, errorMessage?: string): void {
+  const id = normalizePluginId(pluginId);
+  const instances = instanceStates.get(id) ?? new Map<symbol, MountObservation>();
+  if (state === 'idle') instances.delete(instance);
+  else instances.set(instance, { state, errorMessage });
+  if (instances.size) instanceStates.set(id, instances);
+  else instanceStates.delete(id);
+  // Report a failure even when another instance is mounted; do not hide it.
+  const observations = [...instances.values()];
+  const aggregate = (['error', 'mounted', 'loading', 'uninstalled'] as const)
+    .map((candidate) => observations.find((entry) => entry.state === candidate))
+    .find((entry) => entry !== undefined) ?? { state: 'idle' as const };
+  publishMountState(id, aggregate);
+}
+
 /**
  * Updates the frontend mount state for a plugin.
  * Call this from PluginHost and PluginErrorBoundary.
  *
  * Requirements: 9.3, 9.4
  */
+const legacyMountInstance = Symbol('legacy-mount-observation');
+
 export function setPluginMountState(
   pluginId: string,
   state: FrontendMountState,
   errorMessage?: string
 ): void {
-  mountStateRegistry.set(pluginId, { state, errorMessage });
+  setPluginInstanceState(pluginId, legacyMountInstance, state, errorMessage);
 }
 
 // ─── Backend catalog shape (raw API response) ─────────────────────────────────
@@ -67,6 +102,8 @@ interface BackendPluginEntry {
     provides_api?: boolean;
     provides_background_tasks?: boolean;
     provides_webhooks?: boolean;
+    communication_channel?: boolean;
+    voice_modality?: { version?: string; modalities?: string[] };
   };
   /** Whether the plugin has a UI component */
   has_component?: boolean;
@@ -141,6 +178,10 @@ export interface PluginCatalogEntry {
   enabled: boolean;
   /** Whether the plugin declares a GUI component */
   has_gui: boolean;
+  /** Backend-declared communication transport. Older catalog fixtures omit it. */
+  isCommunicationChannel?: boolean;
+  /** Backend-declared synthesis modality, not proof the model is installed. */
+  supportsVoiceOutput?: boolean;
   /** Whether the plugin passes prompt-first validation */
   promptFirstValid: boolean;
   /** Normalised UI manifest (present when has_gui is true) */
@@ -209,8 +250,9 @@ function isPromptFirstValid(entry: BackendPluginEntry): boolean {
 /** Normalises a raw backend entry into a PluginCatalogEntry. */
 function normaliseEntry(raw: BackendPluginEntry): PluginCatalogEntry {
   const id = raw.name;
-  // A plugin is considered enabled if it's 'active' or 'registered'
-  const enabled = raw.status === 'active' || raw.status === 'registered';
+  // The canonical runtime projects enabled plugins using the "enabled"
+  // lifecycle state; "active" and "registered" are compatible states.
+  const enabled = ['active', 'registered', 'enabled', 'loaded'].includes(raw.status);
   const has_gui =
     raw.capabilities?.provides_ui === true ||
     raw.ui?.has_component === true ||
@@ -256,6 +298,10 @@ function normaliseEntry(raw: BackendPluginEntry): PluginCatalogEntry {
     version: raw.version,
     enabled,
     has_gui,
+    isCommunicationChannel: raw.capabilities?.communication_channel === true,
+    supportsVoiceOutput: raw.capabilities?.voice_modality?.version === '1.0.0' &&
+      Array.isArray(raw.capabilities.voice_modality.modalities) &&
+      raw.capabilities.voice_modality.modalities.includes('tts'),
     promptFirstValid: isPromptFirstValid(raw),
     rawStatus: raw.status,
     allowedRoles: raw.rbac?.allowed_roles || [],
@@ -274,7 +320,10 @@ function normaliseEntry(raw: BackendPluginEntry): PluginCatalogEntry {
 // ─── Provider Component ───────────────────────────────────────────────────────
 
 export function PluginRegistryProvider({ children }: { children: ReactNode }) {
-  const { user } = useAuth();
+  const { user, isLoading: authLoading } = useAuth();
+  const generation = useRef(0);
+  const identity = user?.tenant_id && user?.user_id ? JSON.stringify([user.tenant_id, user.user_id, [...(user.roles || [])].sort(), [...(user.permissions || [])].sort()]) : null;
+  const [verifiedIdentity, setVerifiedIdentity] = useState<string | null>(null);
   const [state, setState] = useState<PluginRegistryState>({
     plugins: [],
     loading: true,
@@ -282,50 +331,85 @@ export function PluginRegistryProvider({ children }: { children: ReactNode }) {
   });
 
   const fetchCatalog = useCallback(async () => {
+    const requestGeneration = ++generation.current;
+    setVerifiedIdentity(null);
+    if (!identity || authLoading) {
+      setState({ plugins: [], loading: false, error: null });
+      return;
+    }
     setState((prev) => ({ ...prev, loading: true, error: null }));
     try {
-      const raw = await apiClient.getUnauthenticated<BackendPluginEntry[]>('/api/extensions/list');
-      
-      if (!Array.isArray(raw)) {
-        console.error('[PluginRegistry] Expected array from /api/extensions/list, got:', raw);
-        setState({ plugins: [], loading: false, error: 'Invalid backend response' });
-        return;
+      // The plugin catalog is tenant- and RBAC-scoped. Send the same
+      // authenticated context as the other governed runtime endpoints.
+      const response = await apiClient.get<unknown>('/api/extensions/list');
+      const raw =
+        Array.isArray(response)
+          ? response
+          : response && typeof response === 'object'
+            ? (response as Record<string, unknown>).plugins ??
+              (response as Record<string, unknown>).extensions
+            : undefined;
+
+      // Missing content is not an empty catalog. Preserve the last known
+      // catalog while reporting a real backend contract failure.
+      if (
+        !Array.isArray(raw) ||
+        !raw.every(
+          (entry): entry is BackendPluginEntry =>
+            entry !== null &&
+            typeof entry === 'object' &&
+            typeof entry.name === 'string' &&
+            entry.name.length > 0 &&
+            typeof entry.status === 'string' &&
+            typeof entry.version === 'string',
+        )
+      ) {
+        throw new Error('Plugin catalog unavailable: backend returned an invalid response.');
       }
 
+      if (requestGeneration !== generation.current) return;
       const normalised = raw.map(normaliseEntry);
       setState({ plugins: normalised, loading: false, error: null });
+      setVerifiedIdentity(identity);
       console.log(`[PluginRegistry] Loaded ${normalised.length} plugins from backend.`);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Failed to load plugin catalog';
-      console.error('[PluginRegistry] Error fetching catalog:', err);
-      setState({ plugins: [], loading: false, error: message });
+      if (requestGeneration !== generation.current) return;
+      const authorizationFailed = err instanceof ApiError && (err.status === 401 || err.status === 403);
+      setState((prev) => ({ ...prev, plugins: authorizationFailed ? [] : prev.plugins, loading: false, error: message }));
     }
-  }, []);
+  }, [identity, authLoading]);
 
   useEffect(() => {
     fetchCatalog();
   }, [fetchCatalog]);
 
   const getPluginsWithUI = useCallback(() => {
-    const userRoles = user?.permissions || [];
+    const userRoles = user?.roles || [];
+    if (authLoading || !identity || verifiedIdentity !== identity || state.loading || state.error) return [];
     return state.plugins.filter((p) => {
       // Must be enabled, have UI, and pass prompt-first validation
       if (!p.enabled || !p.has_gui || !p.promptFirstValid) return false;
 
       // Must pass RBAC check
-      if (p.allowedRoles.length === 0) return true;
+      if (p.allowedRoles.length === 0) return false;
       return p.allowedRoles.some((role) => userRoles.includes(role));
     });
-  }, [state.plugins, user?.permissions]);
+  }, [state, user?.roles, authLoading, identity, verifiedIdentity]);
 
   const getPlugin = useCallback(
-    (pluginId: string) => state.plugins.find((p) => p.id === pluginId),
+    (pluginId: string) =>
+      state.plugins.find(
+        (p) =>
+          p.id === pluginId ||
+          normalizePluginId(p.id) === normalizePluginId(pluginId),
+      ),
     [state.plugins]
   );
 
   const getContributionsByZone = useCallback(
     (zone: string) => {
-      const userRoles = user?.permissions || [];
+      const userRoles = user?.roles || [];
       const contributions: MenuContribution[] = [];
 
       state.plugins.forEach((p) => {
@@ -392,13 +476,17 @@ export function usePluginHealth(pluginId: string) {
   const { user } = useAuth();
   
   const entry = getPlugin(pluginId);
-  const mount = mountStateRegistry.get(pluginId);
+  const mount = useSyncExternalStore(
+    subscribeMountState,
+    () => mountStateRegistry.get(normalizePluginId(pluginId)),
+    () => undefined,
+  );
   
   const backendState = entry?.rawStatus || 'uninstalled';
   const frontendMountState = mount?.state || 'idle';
   const errorMessage = mount?.errorMessage;
   
-  const userRoles = user?.permissions || [];
+  const userRoles = user?.roles || [];
   const allowedRoles = entry?.allowedRoles || [];
   const permissionVisible = allowedRoles.length === 0 || userRoles.some((r) => allowedRoles.includes(r));
 

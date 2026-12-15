@@ -1,87 +1,45 @@
-# Karen AI Plugin Development Guide
+# AI KAREN Plugin Development Guide
 
-This guide provides everything you need to know to build, register, and deploy plugins for the Karen AI Extension System.
+**Canonical plugin developer wiki:** [docs/plugins/README.md](plugins/README.md)
 
-## 1. Plugin Architecture
+This page is an entry point for existing bookmarks. Detailed authoring and
+operational guidance now lives in the **versioned in-repository wiki** under
+"docs/plugins/" to avoid maintaining competing plugin authority documents.
 
-Plugins in Karen AI consist of three main components:
-1.  **Backend Handler**: Python code that implements the logic (located in `src/ai_karen_engine/extensions/plugins/{plugin-id}/handler.py`).
-2.  **Frontend UI**: React components for the admin interface (located in `src/ai_karen_engine/extensions/plugins/{plugin-id}/ui/`).
-3.  **Manifests**: Metadata files defining the plugin's identity, requirements, and UI entry points.
+## Start reading
 
-## 2. Manifest Requirements
+1. [Architecture and canonical ownership](plugins/01-architecture.md)
+2. [Quickstart with complete first-party plugin files](plugins/02-quickstart.md)
+3. [Manifest, prompt contracts and capability declarations](plugins/03-manifests-and-prompts.md)
+4. [Installation, lifecycle, quarantine and trust](plugins/04-lifecycle-and-trust.md)
+5. [Runtime execution, gates and APIs](plugins/05-execution-and-apis.md)
+6. [Admin settings, tenant configuration and Identity Vault](plugins/06-settings-and-credentials.md)
+7. [Frontend extension and plugin settings UI](plugins/07-frontend-integration.md)
+8. [Voice, TTS, STT and proposed Pocket TTS integration](plugins/08-voice-and-modalities.md)
+9. [Security, tests, observability and release proof](plugins/09-testing-and-observability.md)
+10. [Packaging, upgrades, rollback and operations](plugins/10-release-and-operations.md)
+11. [Troubleshooting and authoritative source map](plugins/11-troubleshooting-and-source-map.md)
 
-Every plugin **must** have two manifest files at its root:
+## Essential current constraints
 
-### `plugin_manifest.json` (Backend/System Manifest)
-Used by the discovery service to register the plugin in the database.
+- New plugins use the canonical manifest in
+  "src/ai_karen_engine/extensions/platform/core/manifest.py" and the
+  PluginKernel/ExtensionExecutionService runtime.
+- Manually uploaded ZIPs are quarantined, **not executable** until a verified
+  isolated worker is implemented. A "SANDBOX" enum does not supply OS
+  sandboxing.
+- Admin nonsecret settings use the PostgreSQL tenant-scoped
+  PluginSettingsRepository and revision-fenced routes; secrets use
+  Identity Vault. Neither is arbitrary handler-accessible data.
+- Plugin action parameters use "execution_input_schema", not "config_schema".
+  Their separation is enforced by the manifest/kernel.
+- GUI manifests and React assets are materialized by the governed UI pipeline.
+- PromptRegistry owns AI prompt contracts. A standalone "prompt.txt" is not
+  automatically injected merely because a plugin folder contains one.
+- VoiceRuntime provides existing engine-neutral STT/TTS contracts; a
+  dynamic modality/plugin capability catalog and Pocket TTS plugin are
+  **proposed**, not available to consumers yet.
 
-```json
-{
-  "id": "my-plugin",
-  "name": "my-plugin",
-  "display_name": "My Great Plugin",
-  "version": "1.0.0",
-  "entrypoint": "handler:MainExtension",
-  "category": "productivity",
-  "author": "Your Name",
-  "license": "MIT",
-  "capabilities": {
-    "provides_ui": true,
-    "provides_api": true,
-    "prompt_first": true
-  },
-  "rbac": {
-    "allowed_roles": ["admin", "developer"],
-    "default_enabled": true
-  }
-}
-```
-
-### `manifest.json` (Frontend/GUI Manifest)
-Used by the UI Materialization Pipeline to generate the frontend import map.
-
-```json
-{
-  "id": "my-plugin",
-  "plugin_id": "my-plugin",
-  "gui_manifest_version": "1.0",
-  "entry": {
-    "id": "my-plugin-main",
-    "default": true,
-    "entry_file": "MyPluginPage.tsx"
-  }
-}
-```
-
-## 3. Frontend Development
-
-- Store your UI code in the `ui/` subdirectory of your plugin.
-- The `entry_file` specified in `manifest.json` must export a default React component.
-- The UI Materialization Pipeline will automatically sync these files to `src/ui_launchers/Karen-AI-Theme/src/plugin_repo/` during installation.
-
-## 4. Database & Persistence
-
-### Storing Plugin Data
-Plugins can store specific data using several mechanisms:
-1.  **Extension Config**: Use the `/api/extensions/{id}/config` endpoint to store key-value settings.
-2.  **JSONB Columns**: The `extension_registry` table includes `capabilities`, `resources`, and `ui_config` JSONB columns for plugin-specific metadata.
-
-### Automatic Table Creation
-The system automatically manages the `extension_registry` and related tables. If you need custom tables for your plugin, implement a migration script in your plugin directory.
-
-## 5. Installation & Registration Process
-
-1.  **Discovery**: The system scans `src/ai_karen_engine/extensions/plugins/` for folders containing `plugin_manifest.json`.
-2.  **Validation**: `ManifestStandardsEnforcer` ensures all required fields (`id`, `entrypoint`, etc.) are present.
-3.  **Database Sync**: Discovered plugins are added to the `extension_registry` table with an `inactive` status.
-4.  **UI Materialization**:
-    - Files are copied to the `plugin_repo`.
-    - `src/ui_launchers/Karen-AI-Theme/src/plugin-import-map.generated.ts` is updated.
-5.  **Enabling**: Once registered and materialized, a plugin can be enabled via the Admin UI, which triggers the backend `handler`.
-
-## 6. Best Practices
-
-- **Naming**: Use kebab-case for `id` (e.g., `web-search`) and CamelCase for UI components (e.g., `WebSearchPage.tsx`).
-- **Entrypoints**: Ensure your `handler.py` contains a `MainExtension` class.
-- **Cleanup**: Always provide a mechanism to clean up plugin-specific data if the plugin is uninstalled.
+This page replaces older instructions suggesting automatic runtime DDL,
+legacy plugin roots, implicit prompt injection, or ungoverned plugin API
+execution. Read the linked chapters and the live source before shipping.

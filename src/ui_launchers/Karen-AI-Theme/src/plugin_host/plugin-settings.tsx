@@ -14,7 +14,7 @@
  * Requirements: 4.3
  */
 
-import React, { createContext, useContext, useState, useCallback } from 'react';
+import React, { createContext, useContext, useState, useCallback, useEffect, useRef } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -82,6 +82,9 @@ export interface PluginSettingsConfig {
   modified: boolean;
   /** Error state */
   error: string | null;
+  /** Revision returned by the tenant-scoped database. */
+  revision: number;
+  stored: boolean;
 }
 
 /** Settings context value */
@@ -106,8 +109,66 @@ const PluginSettingsContext = createContext<PluginSettingsContextValue | null>(n
 
 // ─── Provider ──────────────────────────────────────────────────────────────────
 
+type PluginSettingsApiResponse = {
+  plugin_id: string;
+  settings: Record<string, unknown>;
+  schema: SettingSchema[];
+  revision: number;
+  stored: boolean;
+  success?: boolean;
+  saved?: boolean;
+  reset?: boolean;
+};
+
+function checkedSettingsResponse(
+  value: unknown,
+  pluginId: string,
+): PluginSettingsApiResponse {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('Plugin settings API returned an invalid response.');
+  }
+  const response = value as Partial<PluginSettingsApiResponse>;
+  if (
+    response.plugin_id !== pluginId ||
+    !response.settings ||
+    typeof response.settings !== 'object' ||
+    Array.isArray(response.settings) ||
+    !Array.isArray(response.schema) ||
+    !response.schema.every(
+      (field) => field && typeof field.key === 'string' && typeof field.type === 'string',
+    ) ||
+    typeof response.revision !== 'number' ||
+    !Number.isSafeInteger(response.revision) ||
+    (response.revision ?? -1) < 0 ||
+    typeof response.stored !== 'boolean'
+  ) {
+    throw new Error('Plugin settings API returned an invalid response.');
+  }
+  return response as PluginSettingsApiResponse;
+}
+
+function configFromBackend(response: PluginSettingsApiResponse): PluginSettingsConfig {
+  return {
+    pluginId: response.plugin_id,
+    values: Object.fromEntries(
+      Object.entries(response.settings).filter(([key]) =>
+        response.schema.some((field) =>
+          field.key === key && !field.readOnly && field.type !== 'password' && field.type !== 'json',
+        ),
+      ),
+    ),
+    schema: response.schema,
+    revision: response.revision,
+    stored: response.stored,
+    loaded: true,
+    modified: false,
+    error: null,
+  };
+}
+
 export function PluginSettingsProvider({ children }: { children: React.ReactNode }) {
   const [pluginSettings, setPluginSettings] = useState<Map<string, PluginSettingsConfig>>(new Map());
+  const latestLoads = useRef(new Map<string, number>());
 
   const getPluginSettings = useCallback((pluginId: string): PluginSettingsConfig | undefined => {
     return pluginSettings.get(pluginId);
@@ -116,151 +177,152 @@ export function PluginSettingsProvider({ children }: { children: React.ReactNode
   const updateSetting = useCallback((pluginId: string, key: string, value: unknown) => {
     setPluginSettings((prev) => {
       const config = prev.get(pluginId);
-      if (!config) return prev;
+      if (!config || !config.loaded || config.schema.length === 0) return prev;
+      const field = config.schema.find((item) => item.key === key);
+      // The UI is never an authority for credential storage.
+      if (!field || field.readOnly || field.type === 'password' || field.type === 'json') return prev;
 
       return new Map(prev).set(pluginId, {
         ...config,
         values: { ...config.values, [key]: value },
         modified: true,
+        error: null,
       });
     });
   }, []);
 
   const refreshSettings = useCallback(async (pluginId: string) => {
+    const sequence = (latestLoads.current.get(pluginId) ?? 0) + 1;
+    latestLoads.current.set(pluginId, sequence);
+    setPluginSettings((prev) => {
+      const current = prev.get(pluginId);
+      return new Map(prev).set(pluginId, {
+        pluginId,
+        schema: current?.schema ?? [],
+        values: current?.values ?? {},
+        revision: current?.revision ?? 0,
+        stored: current?.stored ?? false,
+        loaded: false,
+        modified: current?.modified ?? false,
+        error: null,
+      });
+    });
     try {
-      setPluginSettings((prev) => {
-        const config = prev.get(pluginId);
-        if (config) {
-          return new Map(prev).set(pluginId, { ...config, loaded: false, error: null });
-        }
-        return prev;
-      });
-
-      const response = await apiClient.get<{
-        plugin_id: string;
-        settings: Record<string, unknown>;
-        schema: SettingSchema[];
-      }>(`/api/extensions/${pluginId}/settings`);
-
-      const settings = response || { plugin_id: pluginId, settings: {}, schema: [] };
-
-      setPluginSettings((prev) => {
-        const newConfig: PluginSettingsConfig = {
-          pluginId: settings.plugin_id || pluginId,
-          schema: settings.schema || [],
-          values: settings.settings || {},
-          loaded: true,
-          modified: false,
-          error: null,
-        };
-        return new Map(prev).set(pluginId, newConfig);
-      });
+      const response: unknown = await apiClient.get(
+        "/api/extensions/" + encodeURIComponent(pluginId) + "/settings",
+      );
+      const checked = checkedSettingsResponse(response, pluginId);
+      if (latestLoads.current.get(pluginId) !== sequence) return;
+      setPluginSettings((prev) => new Map(prev).set(pluginId, configFromBackend(checked)));
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Failed to load settings';
-      setPluginSettings((prev) => {
-        const config = prev.get(pluginId);
-        if (config) {
-          return new Map(prev).set(pluginId, { ...config, loaded: true, error: message });
-        }
-        return prev;
-      });
+      if (latestLoads.current.get(pluginId) !== sequence) return;
+      const message = err instanceof Error ? err.message : 'Failed to load plugin settings';
+      setPluginSettings((prev) => new Map(prev).set(pluginId, {
+        pluginId,
+        schema: [],
+        values: {},
+        revision: 0,
+        stored: false,
+        loaded: true,
+        modified: false,
+        error: message,
+      }));
     }
   }, []);
 
   const savePluginSettings = useCallback(async (pluginId: string): Promise<boolean> => {
     const config = pluginSettings.get(pluginId);
-    if (!config || !config.modified) return true;
+    if (!config || !config.loaded || config.schema.length === 0) return false;
+    if (!config.modified) return true;
 
+    const values = { ...config.values };
+    const revision = config.revision;
     try {
-      await apiClient.post(`/api/extensions/${pluginId}/settings`, {
-        settings: config.values,
-      });
-
+      const result: unknown = await apiClient.post(
+        "/api/extensions/" + encodeURIComponent(pluginId) + "/settings",
+        { settings: values, revision },
+      );
+      const checked = checkedSettingsResponse(result, pluginId);
+      if (
+        checked.success !== true ||
+        checked.saved !== true ||
+        checked.revision <= revision ||
+        checked.stored !== true
+      ) {
+        throw new Error('The backend did not confirm durable settings persistence.');
+      }
       setPluginSettings((prev) => {
-        const updated = prev.get(pluginId);
-        if (updated) {
-          return new Map(prev).set(pluginId, { ...updated, modified: false });
-        }
-        return prev;
+        const current = prev.get(pluginId);
+        if (!current || current.revision !== revision) return prev;
+        // New keystrokes during the request remain unsaved, not silently lost.
+        const sameValues = JSON.stringify(current.values) === JSON.stringify(values);
+        return new Map(prev).set(pluginId, {
+          ...current,
+          ...(sameValues ? configFromBackend(checked) : {
+            revision: checked.revision,
+            stored: checked.stored,
+            error: null,
+          }),
+        });
       });
-
       return true;
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to save settings';
       setPluginSettings((prev) => {
-        const updated = prev.get(pluginId);
-        if (updated) {
-          return new Map(prev).set(pluginId, { ...updated, error: message });
-        }
-        return prev;
+        const current = prev.get(pluginId);
+        return current ? new Map(prev).set(pluginId, { ...current, error: message }) : prev;
       });
       return false;
     }
   }, [pluginSettings]);
 
   const resetPluginSettings = useCallback(async (pluginId: string): Promise<boolean> => {
+    const config = pluginSettings.get(pluginId);
+    if (!config || !config.loaded) return false;
+    const revision = config.revision;
     try {
-      await apiClient.delete(`/api/extensions/${pluginId}/settings`);
-
+      const result: unknown = await apiClient.delete(
+        "/api/extensions/" + encodeURIComponent(pluginId) + "/settings?revision=" + revision,
+      );
+      const checked = checkedSettingsResponse(result, pluginId);
+      if (
+        checked.success !== true ||
+        checked.reset !== true ||
+        checked.revision <= revision
+      ) {
+        throw new Error('The backend did not confirm a durable settings reset.');
+      }
       setPluginSettings((prev) => {
-        const config = prev.get(pluginId);
-        if (config) {
-          const defaultValues: Record<string, unknown> = {};
-          config.schema.forEach((s) => {
-            if (s.defaultValue !== undefined) {
-              defaultValues[s.key] = s.defaultValue;
-            }
-          });
-          return new Map(prev).set(pluginId, {
-            ...config,
-            values: defaultValues,
-            modified: false,
-            error: null,
-          });
-        }
-        return prev;
+        const current = prev.get(pluginId);
+        return current && current.revision === revision
+          ? new Map(prev).set(pluginId, configFromBackend(checked))
+          : prev;
       });
-
       return true;
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to reset settings';
       setPluginSettings((prev) => {
-        const config = prev.get(pluginId);
-        if (config) {
-          return new Map(prev).set(pluginId, { ...config, error: message });
-        }
-        return prev;
+        const current = prev.get(pluginId);
+        return current ? new Map(prev).set(pluginId, { ...current, error: message }) : prev;
       });
       return false;
     }
-  }, []);
+  }, [pluginSettings]);
 
   const loadAllSettings = useCallback(async () => {
-    try {
-      const response = await apiClient.get<Array<{
-        plugin_id: string;
-        settings: Record<string, unknown>;
-        schema: SettingSchema[];
-      }>>('/api/extensions/settings');
-
-      const settingsList = response || [];
-      const newMap = new Map<string, PluginSettingsConfig>();
-
-      for (const item of settingsList) {
-        newMap.set(item.plugin_id, {
-          pluginId: item.plugin_id,
-          schema: item.schema || [],
-          values: item.settings || {},
-          loaded: true,
-          modified: false,
-          error: null,
-        });
-      }
-
-      setPluginSettings(newMap);
-    } catch (err) {
-      console.error('Failed to load all settings:', err);
+    const response: unknown = await apiClient.get('/api/extensions/settings');
+    if (!Array.isArray(response)) {
+      throw new Error('Plugin settings list API returned an invalid response.');
     }
+    const next = new Map<string, PluginSettingsConfig>();
+    for (const record of response) {
+      if (!record || typeof record !== 'object' || typeof record.plugin_id !== 'string') {
+        throw new Error('Plugin settings list API returned an invalid response.');
+      }
+      const checked = checkedSettingsResponse(record, record.plugin_id);
+      next.set(checked.plugin_id, configFromBackend(checked));
+    }
+    setPluginSettings(next);
   }, []);
 
   const value: PluginSettingsContextValue = {
@@ -292,6 +354,8 @@ export function usePluginSettings(pluginId: string): PluginSettingsConfig {
       loaded: false,
       modified: false,
       error: 'Settings not loaded',
+      revision: 0,
+      stored: false,
     };
   }
 
@@ -462,6 +526,253 @@ function SettingField({
   }
 }
 
+type CredentialStatus = {
+  configured: boolean;
+  status: string;
+  revision: number;
+};
+
+function checkedCredentialStatus(value: unknown, receipt = false): CredentialStatus {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('Identity Vault returned an invalid credential receipt.');
+  }
+  const record = value as Partial<CredentialStatus>;
+  if (
+    typeof record.configured !== 'boolean' ||
+    typeof record.status !== 'string' ||
+    !['missing', 'active', 'revoked', 'unavailable'].includes(record.status) ||
+    typeof record.revision !== 'number' ||
+    !Number.isSafeInteger(record.revision) ||
+    record.revision < 0 ||
+    record.configured !== (record.status === 'active')
+  ) {
+    throw new Error('Identity Vault returned an invalid credential receipt.');
+  }
+  const allowed = receipt
+    ? ['configured', 'status', 'revision', 'plugin_id', 'field_key']
+    : ['configured', 'status', 'revision'];
+  if (Object.keys(record).some((key) => !allowed.includes(key))) {
+    throw new Error('Identity Vault returned an invalid credential receipt.');
+  }
+  return {
+    configured: record.configured,
+    status: record.status,
+    revision: record.revision,
+  } as CredentialStatus;
+}
+
+function CredentialField({
+  pluginId,
+  setting,
+  status,
+  onReceipt,
+}: {
+  pluginId: string;
+  setting: SettingSchema;
+  status: CredentialStatus;
+  onReceipt: (status: CredentialStatus) => void;
+}) {
+  const [value, setValue] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [confirmRevoke, setConfirmRevoke] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [completed, setCompleted] = useState<string | null>(null);
+  const path = '/api/extensions/' + encodeURIComponent(pluginId) +
+    '/credentials/' + encodeURIComponent(setting.key);
+
+  const write = async () => {
+    if (!value || busy) return;
+    const submitted = value;
+    setValue(''); // Never preserve entered credential after an API request.
+    setBusy(true);
+    setCompleted(null);
+    setError(null);
+    try {
+      const response: unknown = await apiClient.post(path, {
+        value: submitted,
+        revision: status.revision,
+      });
+      if (
+        !response || typeof response !== 'object' ||
+        (response as { plugin_id?: unknown }).plugin_id !== pluginId ||
+        (response as { field_key?: unknown }).field_key !== setting.key
+      ) {
+        throw new Error('Identity Vault did not confirm credential persistence.');
+      }
+      const checked = checkedCredentialStatus(response, true);
+      if (!checked.configured || checked.revision <= status.revision) {
+        throw new Error('Identity Vault did not confirm credential persistence.');
+      }
+      onReceipt(checked);
+      setCompleted('Credential saved in Identity Vault.');
+    } catch (exception) {
+      setError(exception instanceof Error ? exception.message : 'Credential write failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const revoke = async () => {
+    if (!confirmRevoke || busy) return;
+    setValue('');
+    setBusy(true);
+    setError(null);
+    setCompleted(null);
+    setConfirmRevoke(false);
+    try {
+      const response: unknown = await apiClient.delete(
+        path + '?revision=' + status.revision,
+      );
+      if (
+        !response || typeof response !== 'object' ||
+        (response as { plugin_id?: unknown }).plugin_id !== pluginId ||
+        (response as { field_key?: unknown }).field_key !== setting.key
+      ) {
+        throw new Error('Identity Vault did not confirm credential revocation.');
+      }
+      const checked = checkedCredentialStatus(response, true);
+      if (checked.configured || checked.status !== 'revoked' || checked.revision <= status.revision) {
+        throw new Error('Identity Vault did not confirm credential revocation.');
+      }
+      onReceipt(checked);
+      setCompleted('Credential revoked and encrypted value erased.');
+    } catch (exception) {
+      setError(exception instanceof Error ? exception.message : 'Credential revocation failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="space-y-3 rounded-md border p-3">
+      <div className="flex items-center justify-between gap-2">
+        <Label htmlFor={'credential-' + setting.key}>{setting.label}</Label>
+        <span role="status" className="text-xs text-muted-foreground">
+          {status.configured ? 'Configured in Identity Vault' :
+            status.status === 'revoked' ? 'Revoked' :
+            status.status === 'unavailable' ? 'Unavailable' : 'Not configured'}
+        </span>
+      </div>
+      <p className="text-xs text-muted-foreground">
+        The stored value is never displayed. Re-enter a complete replacement to rotate.
+      </p>
+      <Input
+        id={'credential-' + setting.key}
+        type="password"
+        autoComplete="new-password"
+        value={value}
+        disabled={busy}
+        maxLength={4096}
+        onChange={(event) => {
+          setValue(event.target.value);
+          setCompleted(null);
+          setError(null);
+        }}
+      />
+      <div className="flex flex-wrap gap-2">
+        <Button type="button" size="sm" disabled={busy || !value} onClick={() => { void write(); }}>
+          {busy ? 'Working...' : status.configured ? 'Rotate credential' : 'Save credential'}
+        </Button>
+        {status.configured && (
+          <Button
+            type="button"
+            size="sm"
+            variant="destructive"
+            disabled={busy}
+            onClick={() => {
+              if (!confirmRevoke) {
+                setConfirmRevoke(true);
+              } else {
+                void revoke();
+              }
+            }}
+          >
+            {confirmRevoke ? 'Confirm revoke' : 'Revoke credential'}
+          </Button>
+        )}
+        {confirmRevoke && (
+          <Button type="button" size="sm" variant="outline" onClick={() => setConfirmRevoke(false)}>
+            Cancel
+          </Button>
+        )}
+      </div>
+      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      {completed && <p role="status" className="text-sm">{completed}</p>}
+    </div>
+  );
+}
+
+function PluginCredentialsManager({
+  pluginId,
+  fields,
+}: {
+  pluginId: string;
+  fields: SettingSchema[];
+}) {
+  const [statuses, setStatuses] = useState<Record<string, CredentialStatus> | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    setStatuses(null);
+    setError(null);
+    void (async () => {
+      try {
+        const response: unknown = await apiClient.get(
+          '/api/extensions/' + encodeURIComponent(pluginId) + '/credentials',
+        );
+        if (
+          !response || typeof response !== 'object' ||
+          (response as { plugin_id?: unknown }).plugin_id !== pluginId
+        ) {
+          throw new Error('Identity Vault credential inventory is unavailable.');
+        }
+        const records = (response as { fields?: unknown }).fields;
+        if (!records || typeof records !== 'object' || Array.isArray(records)) {
+          throw new Error('Identity Vault credential inventory is unavailable.');
+        }
+        const result: Record<string, CredentialStatus> = {};
+        for (const field of fields) {
+          result[field.key] = checkedCredentialStatus(
+            (records as Record<string, unknown>)[field.key],
+          );
+        }
+        if (active) setStatuses(result);
+      } catch (exception) {
+        if (active) {
+          setError(exception instanceof Error
+            ? exception.message : 'Identity Vault credential inventory is unavailable.');
+        }
+      }
+    })();
+    return () => { active = false; };
+  }, [pluginId, fields]);
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-lg">Credentials</CardTitle>
+        <CardDescription>Managed by Identity Vault. Ordinary plugin settings never contain secrets.</CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+        {!statuses && !error && <p role="status">Checking credential status...</p>}
+        {statuses && fields.map((field) => (
+          <CredentialField
+            key={field.key}
+            pluginId={pluginId}
+            setting={field}
+            status={statuses[field.key]}
+            onReceipt={(next) => setStatuses((previous) =>
+              previous ? { ...previous, [field.key]: next } : previous
+            )}
+          />
+        ))}
+      </CardContent>
+    </Card>
+  );
+}
+
 /** Form for editing a plugin's settings */
 export function PluginSettingsForm({
   pluginId,
@@ -470,8 +781,12 @@ export function PluginSettingsForm({
   pluginId: string;
   onClose?: () => void;
 }) {
-  const { values: settings, schema, loaded, modified, error } = usePluginSettings(pluginId);
-  const { updateSetting, savePluginSettings, resetPluginSettings } = usePluginSettingsManager();
+  const { values: settings, schema, loaded, modified, error, stored } = usePluginSettings(pluginId);
+  const { updateSetting, savePluginSettings, resetPluginSettings, refreshSettings } = usePluginSettingsManager();
+
+  useEffect(() => {
+    void refreshSettings(pluginId);
+  }, [pluginId, refreshSettings]);
   const [saving, setSaving] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
@@ -482,11 +797,9 @@ export function PluginSettingsForm({
     const success = await savePluginSettings(pluginId);
     setSaving(false);
     if (success) {
+      // Never auto-close: an edit entered while the save was in flight
+      // must remain visible and unsaved rather than being discarded.
       setSaveSuccess(true);
-      setTimeout(() => {
-        setSaveSuccess(false);
-        onClose?.();
-      }, 1500);
     }
   };
 
@@ -500,6 +813,7 @@ export function PluginSettingsForm({
   const groupedSettings = React.useMemo(() => {
     const groups: Record<string, SettingSchema[]> = {};
     for (const s of schema) {
+      if (s.type === 'password') continue;
       const category = s.category || 'General';
       if (!groups[category]) groups[category] = [];
       groups[category].push(s);
@@ -510,6 +824,10 @@ export function PluginSettingsForm({
     }
     return groups;
   }, [schema]);
+  const credentialFields = React.useMemo(
+    () => schema.filter((field) => field.type === 'password'),
+    [schema],
+  );
 
   if (!loaded) {
     return (
@@ -537,7 +855,7 @@ export function PluginSettingsForm({
 
   return (
     <div className="space-y-6">
-      {saveSuccess && (
+      {saveSuccess && !modified && (
         <Alert>
           <CheckCircle2 className="h-4 w-4" />
           <AlertDescription>Settings saved successfully!</AlertDescription>
@@ -566,15 +884,24 @@ export function PluginSettingsForm({
         </Card>
       ))}
 
+      {credentialFields.length > 0 && (
+        <PluginCredentialsManager pluginId={pluginId} fields={credentialFields} />
+      )}
+
       <div className="flex items-center justify-between">
         <Button
           variant="outline"
           onClick={handleReset}
-          disabled={resetting || !modified}
+          disabled={resetting || (!stored && !modified)}
         >
           <RotateCcw className="mr-2 h-4 w-4" />
           {resetting ? 'Resetting...' : 'Reset to Defaults'}
         </Button>
+        {onClose && (
+          <Button variant="outline" onClick={onClose} disabled={saving || resetting || modified}>
+            Done
+          </Button>
+        )}
         <Button onClick={handleSave} disabled={saving || !modified}>
           <Save className="mr-2 h-4 w-4" />
           {saving ? 'Saving...' : 'Save Settings'}

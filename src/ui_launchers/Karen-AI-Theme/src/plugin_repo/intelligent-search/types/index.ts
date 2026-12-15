@@ -1,4 +1,5 @@
 export type SearchModeId =
+  | 'auto'
   | 'general'
   | 'news'
   | 'docs'
@@ -13,11 +14,17 @@ export interface SearchSourceItem {
   title: string;
   snippet?: string;
   content?: string;
-  full_content?: string;
+  full_content?: string | null;
+  article_preview?: string | null;
+  readable_content?: string | null;
+  article_complete?: boolean;
+  article_char_count?: number;
+  article_id?: string | null;
   markdown?: string;
   extracted_data?: Record<string, unknown>;
   publishedDate?: string;
   relevanceScore?: number;
+  evidence_level?: 'fetched_page' | 'search_snippet';
   domain?: string;
   links?: Array<{ url: string; text: string; category?: string }>;
   media?: Record<string, unknown>;
@@ -33,6 +40,19 @@ export interface SearchResultItem {
   score?: number;
   markdown?: string;
   extracted_data?: Record<string, unknown>;
+}
+
+export interface CrawlDiagnostics {
+  enabled: boolean;
+  engine: string;
+  status: string;
+  pages_requested: number;
+  pages_succeeded: number;
+  pages_failed: number;
+  latency_ms: number;
+  capabilities: Record<string, boolean>;
+  degraded: boolean;
+  degradation_reason?: string;
 }
 
 export interface SearchDiagnostics {
@@ -87,19 +107,48 @@ export interface WeatherResult {
   units: 'metric' | 'imperial';
 }
 
+export interface SearchEvidenceGraph {
+  version: number;
+  kind: 'retrieval_evidence';
+  status: 'available' | 'empty';
+  truncated: boolean;
+  nodes: Array<{
+    id: string;
+    kind: 'source' | 'passage';
+    label: string;
+    url: string;
+    evidence_level: 'fetched_page' | 'search_snippet';
+    article_id?: string | null;
+    published_at?: string | null;
+  }>;
+  edges: Array<{
+    id: string;
+    from: string;
+    to: string;
+    type: 'DERIVED_FROM';
+    provenance_url: string;
+    verification_state: 'source_matched';
+  }>;
+}
+
 export interface IntelligentSearchResponse {
   summary: string;
+  runtimeAnswer?: { text: string; provider: string; model: string };
+  citations?: Array<{ url: string; title: string; sourceId: string }>;
   query?: string;
   mode?: SearchModeId | string;
+  status?: string;
   provider?: string;
   total_results?: number;
   search_time?: number;
   can_execute?: boolean;
   reason?: string;
   sources?: SearchSourceItem[];
+  evidenceGraph?: SearchEvidenceGraph;
   extractedData?: Record<string, unknown>;
   insights?: string[];
   diagnostics?: SearchDiagnostics;
+  crawl?: CrawlDiagnostics;
   results?: SearchResultItem[];
   liveSearch?: {
     mode?: string;
@@ -153,6 +202,21 @@ export interface IntelligentSearchOptions {
   includePriceAction?: boolean;
   includeCompanyNews?: boolean;
   includeEarnings?: boolean;
+
+  // Crawl4AI-specific options
+  crawlEnabled?: boolean;
+  crawlMaxPages?: number;
+  crawlMaxDepth?: number;
+  crawlCaptureScreenshot?: boolean;
+  crawlUseCache?: boolean;
+  crawlRespectRobotsTxt?: boolean;
+  crawlIncludeDomains?: string[];
+  crawlExcludeDomains?: string[];
+  crawlExtractLinks?: boolean;
+  crawlExtractMedia?: boolean;
+  crawlExtractCleanedHtml?: boolean;
+  crawlStructuredSchema?: string;
+  crawlWaitForSelector?: string;
 }
 
 export interface IntelligentSearchState {
@@ -162,6 +226,10 @@ export interface IntelligentSearchState {
   isLoading: boolean;
   error: Error | null;
   response: IntelligentSearchResponse | null;
+  /** Last successful request, never inferred from editable form fields. */
+  completedSearch?: { query: string; mode: SearchModeId } | null;
+  /** True when visible evidence belongs to a previous request configuration. */
+  isResultsStale?: boolean;
 }
 
 // Aliases for backward compatibility if needed, but primary naming is now IntelligentSearch

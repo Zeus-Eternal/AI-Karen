@@ -103,7 +103,31 @@ perms = load_permissions_config()
 # Returns dict with role_permissions or empty dict if file missing
 ```
 
+### Web Search Provider Configuration
+
+#### `web_search.py`
+**Purpose**: Canonical defaults and merge logic for live web-search providers.
+
+**Runtime authority**:
+- Shipped provider configuration lives at the root `search` key in `config_assets/config.json`.
+- `WebSearchProviderRegistry` consumes this canonical configuration for enablement, priority, endpoints, and provider selection.
+- Higher numeric `priority` wins among enabled, healthy, policy-permitted providers unless a permitted provider is explicitly requested.
+- Legacy `plugins.intelligent-search.search` configuration is migrated into root `search` during config validation and removed from the plugin section. New code must not write or read provider settings from the legacy location.
+- Plugin manifests do not own provider routing or availability.
+
+**Environment override**:
+`KARI_SEARCH` accepts a JSON object and overrides the root `search` configuration through the standard ConfigManager environment adapter. Example:
+
+```bash
+export KARI_SEARCH='{"duckduckgo":{"enabled":false},"wikipedia":{"enabled":true,"priority":200}}'
+```
+
+Provider credentials belong in validated runtime configuration or secret/environment adapters. Do not hardcode credentials in manifests, UI code, or search clients.
+
 ### Provider & Runtime Management
+
+#### `runtime.py`
+**Strict local-only configuration:** `local_only_mode_enabled()` reads `KAREN_LOCAL_ONLY_MODE` at the point of use. Unset or explicit `0`, `false`, `no`, or `off` (case-insensitive) leaves normal provider policy in force. Explicit true values and malformed configured values retain the additional restriction. ChatRuntime consumes it for local-only expression requests, direct capability inspection consumes it when reporting live web-search availability, and RuntimePolicy rechecks it at the canonical external-model authorization boundary (including governed tool and assessment inference). This flag does not grant external execution permission when disabled, and is not a certification of all network egress paths.
 
 #### `llm_provider_config.py`
 **Purpose**: Configuration management for LLM providers.
@@ -308,3 +332,23 @@ All config logic should be thoroughly tested:
 **Hot reload not working**: Verify file watcher permissions and config file accessibility
 **Provider issues**: Check provider configs in `llm_provider_config.py`</content>
 <parameter name="filePath">src/ai_karen_engine/config/README.md
+
+
+### Signed Supabase Storage range read deadline
+
+`KAREN_ARTIFACT_SIGNED_RANGE_DEADLINE_SECONDS` configures the **total
+wall-clock deadline** for the privileged owner-scoped
+`SupabaseArtifactStore.read_owner_active_text_bounded` signed URL acquisition
+and HTTP range stream. Default: `20.0` seconds. Accepted values: finite
+floating-point seconds from `0.01` through `120.0` inclusive; invalid,
+missing-value-like, NaN and infinite overrides fail closed before making a
+signed Storage request (unset uses the safe default).
+
+The deadline applies across signing and the entire HTTP transfer while
+PostgreSQL holds `FOR SHARE`. It supplements, rather than replaces, the
+HTTPX per-operation transport timeouts, exact HTTP 206 / Content-Range
+verification, byte cap, SHA-256 validation, tenant/owner checks, and release
+acceptance requirements. A deadline expiration returns the existing
+`bounded_artifact_read_unavailable` result and releases the database session.
+It does not certify cloud Storage or protected-browser readiness. An
+operator can increase the deadline only within the validated safety bound.

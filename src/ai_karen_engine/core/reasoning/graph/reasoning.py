@@ -14,23 +14,36 @@ from ai_karen_engine.core.reasoning.soft_reasoning.engine import (
     WritebackConfig,
 )
 from ai_karen_engine.core.reasoning.graph.capsule import CapsuleGraph
-from ai_karen_engine.integrations.llm_utils import LLMUtils
-from ai_karen_engine.integrations.llm_registry import get_registry
+from ai_karen_engine.core.model_runtime.llm_adapter import LLMUtils
 
 logger = logging.getLogger("ai_karen.reasoning.graph")
 
 
 class ReasoningGraph:
-    """ICE façade with optional CapsuleGraph mirroring for explainability."""
+    """ICE facade without an independent memory-graph presentation path.
+
+    Only NeuroRecall's selected, source-authorized evidence may be projected
+    through `project_selected_memory_graph`. Legacy CapsuleGraph mirroring
+    retained raw memory-match fingerprints across calls without tenant scope
+    or revocation checks, so it must not be enabled.
+    """
 
     def __init__(
         self,
         *,
+        llm: LLMUtils,
         engine: Optional[SoftReasoningEngine] = None,
-        llm: Optional[LLMUtils] = None,
         policy: Optional[ICEWritebackPolicy] = None,
-        enable_graph_mirroring: bool = True,
+        enable_graph_mirroring: bool = False,
     ) -> None:
+        if llm is None:
+            raise ValueError("ReasoningGraph requires a runtime-injected generation client")
+        if enable_graph_mirroring:
+            raise ValueError(
+                "Legacy reasoning graph mirroring is disabled: use authorized "
+                "NeuroRecall selection and project_selected_memory_graph"
+            )
+
         self.engine = engine or SoftReasoningEngine(
             ttl_seconds=3600,
             recall=RecallConfig(
@@ -48,15 +61,10 @@ class ReasoningGraph:
                 max_len_chars=5000,
             ),
         )
-        self.llm = llm or (get_registry().get_active() or LLMUtils())  # type: ignore[attr-defined]
+        self.llm = llm
         self.policy = policy or ICEWritebackPolicy()
         self._ice = PremiumICEWrapper(sr=None, subengine=None, llm=self.llm, policy=self.policy)
 
-        self._capsule_graph = CapsuleGraph() if enable_graph_mirroring else None
-
-    # --------------------------
-    # Public API
-    # --------------------------
     def run(
         self,
         text: str,
@@ -65,7 +73,6 @@ class ReasoningGraph:
         policy_overrides: Optional[Dict[str, Any]] = None,
     ) -> ReasoningTrace:
         trace = self._run_internal(text, metadata=metadata, policy_overrides=policy_overrides)
-        self._mirror_to_graph(text, trace)
         return trace
 
     async def arun(
@@ -76,30 +83,23 @@ class ReasoningGraph:
         policy_overrides: Optional[Dict[str, Any]] = None,
     ) -> ReasoningTrace:
         import asyncio
+
         trace = await asyncio.to_thread(self._run_internal, text, metadata, policy_overrides)
-        self._mirror_to_graph(text, trace)
         return trace
 
-    # --------------------------
-    # CapsuleGraph utilities
-    # --------------------------
     @property
     def capsule_graph(self) -> Optional[CapsuleGraph]:
-        return self._capsule_graph
+        """Compatibility reader; never expose ungoverned memory evidence."""
+        return None
 
     def visualize_capsule_cli(self) -> Optional[str]:
-        if not self._capsule_graph:
-            return None
-        return self._capsule_graph.visualize_cli()
+        """Legacy graph display is disabled until canonical authorization."""
+        return None
 
     def capsule_dot(self) -> Optional[str]:
-        if not self._capsule_graph:
-            return None
-        return self._capsule_graph.to_dot()
+        """Legacy graph export is disabled until canonical authorization."""
+        return None
 
-    # --------------------------
-    # Internals
-    # --------------------------
     def _run_internal(
         self,
         text: str,
@@ -107,27 +107,8 @@ class ReasoningGraph:
         policy_overrides: Optional[Dict[str, Any]],
     ) -> ReasoningTrace:
         if policy_overrides:
-            p = ICEWritebackPolicy(**{**self.policy.__dict__, **policy_overrides})
-            tmp = KariICEWrapper(engine=self.engine, llm=self.llm, policy=p)
-            return tmp.process(text, metadata=metadata)
+            policy = ICEWritebackPolicy(**{**self.policy.__dict__, **policy_overrides})
+            wrapper = PremiumICEWrapper(sr=None, subengine=None, llm=self.llm, policy=policy)
+            return wrapper.process(text, metadata=metadata)
         return self._ice.process(text, metadata=metadata)
 
-    def _mirror_to_graph(self, text: str, trace: ReasoningTrace) -> None:
-        if not self._capsule_graph:
-            return
-        q = f"query::{hash(text)}"
-        self._capsule_graph.upsert_node(q, type="query", entropy=trace.entropy, top_score=trace.top_score)
-        for idx, m in enumerate(trace.memory_matches):
-            payload = m.get("payload", {})
-            mem_text = payload.get("text", "")
-            if not mem_text:
-                continue
-            node_name = f"mem::{hash(mem_text)}"
-            self._capsule_graph.upsert_node(
-                node_name,
-                type="memory",
-                ts=payload.get("timestamp"),
-                score=m.get("score", 0.0),
-            )
-            weight = max(0.001, 1.0 - float(m.get("score", 0.0)))
-            self._capsule_graph.upsert_edge(q, node_name, weight=weight, rank=idx)

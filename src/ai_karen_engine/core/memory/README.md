@@ -1,261 +1,264 @@
-# Unified Memory System - AI-Karen
+# Unified Memory System - AI Karen
 
-**Version**: 2.0.0  
-**Status**: Tiered memory architecture in progress
+**Status:** Active canonical Core memory domain  
+**Architecture:** Local-first, adapter-driven, tenant-scoped, auditable
 
-## Overview
+## Purpose
 
-This package now uses a tiered memory layout under `core/memory/`:
+`ai_karen_engine.core.memory` is the single Core authority for memory semantics,
+contracts, subsystem orchestration, recall coordination, and memory writeback
+policy.
 
-1. **STM** - `stm/session_buffer.py`
-2. **Episodic** - reserved for event journaling and promotion policy
-3. **LTM** - reserved for durable semantic storage and curators
-4. **Retrieval** - `retrieval/curated_recall.py`, `retrieval/np_memory.py`
-5. **Adapters** - `adapters/zvec_api_service.py`, `adapters/zvec_neurovault_adapter.py`
-6. **Resilience** - `resilience/offline_mode.py`
-7. **Runtime authority** - `memory_runtime_manager.py`
+The memory system is backend-neutral at the Core boundary. Runtime composes
+platform implementations behind Core contracts. Core memory code must not
+construct Redis/PostgreSQL clients or embed backend-specific persistence logic.
 
-## Target Topology
+For the detailed NeuroRecall/NeuroVault ownership model, see
+[NEURO_MEMORY_ARCHITECTURE.md](./NEURO_MEMORY_ARCHITECTURE.md).
 
-The intended package boundary is:
+## Current Backend Truth
 
-```text
-src/ai_karen_engine/core/memory/
-├── __init__.py
-├── memory_runtime_manager.py
-├── chat_memory_config.py
-├── concurrency_manager.py
-├── protocols.py
-├── sync_protocol.py
-├── types.py
-├── stm/
-│   └── session_buffer.py
-├── episodic/
-│   ├── event_store.py
-│   ├── event_types.py
-│   └── promotion.py
-├── ltm/
-│   ├── semantic_store.py
-│   ├── curator.py
-│   └── vault_adapter.py
-├── retrieval/
-│   ├── curated_recall.py
-│   ├── np_memory.py
-│   └── ranking.py
-├── adapters/
-│   ├── zvec_api_service.py
-│   └── zvec_neurovault_adapter.py
-└── resilience/
-    └── offline_mode.py
-```
+- **Redis** is the current physical backing for bounded/session STM through
+  `STMPort` and `RedisSTMAdapter`.
+- **Supabase-hosted PostgreSQL** is the durable memory source of truth.
+- **SQLAlchemy/PostgresEngine** owns canonical PostgreSQL engine/session
+  lifecycle.
+- **pgvector/PostgreSQL-native indexes** provide durable semantic/search
+  capabilities where enabled.
+- Milvus and Elasticsearch are not part of the current canonical memory runtime.
+
+Backends remain config-driven and replaceable behind ports/adapters.
 
 ## Authority Model
 
-- `memory_runtime_manager.py` is the sole runtime authority.
-- `stm/` owns live session state and short-horizon continuity.
-- `episodic/` owns journaling, event modeling, and STM to episodic promotion.
-- `ltm/` owns durable semantic storage and episodic to LTM curation.
-- `retrieval/` owns recall assembly, scoring, and ranking.
-- `adapters/` owns backend translation and persistence gateways.
-- `resilience/` owns degraded mode and recovery behavior.
-- `chat_memory_config.py`, `concurrency_manager.py`, `protocols.py`, `sync_protocol.py`, and `types.py` remain cross-cutting contracts.
-
-## Research Paper Alignment
-
-Our architecture implements concepts from recent research:
-
-| Paper | Concept | Implementation |
-|-------|---------|----------------|
-| **LongMem** (Wang et al., 2023) | Decoupled memory bank | `ltm/` and durable adapters |
-| **HippoRAG** (Gutierrez et al., 2024) | Hippocampal consolidation | episodic promotion and curator logic |
-| **Think-in-Memory** (Liu et al., 2023) | Recall + post-thinking | retrieval and runtime orchestration |
-
-References:
-- LongMem: https://arxiv.org/abs/2306.07174
-- HippoRAG: https://papers.nips.cc/paper_files/paper/2024/...
-- Think-in-Memory: https://arxiv.org/abs/2311.08719
-
-## Quick Start
-
-```python
-from ai_karen_engine.core.memory import (
-    MemoryEntry,
-    MemoryType,
-    create_memory_entry,
-)
-
-# Create a memory
-memory = create_memory_entry(
-    content="User asked about Python decorators",
-    memory_type=MemoryType.EPISODIC,
-    importance=8.0,
-    tenant_id="tenant_123",
-    user_id="user_456"
-)
-
-print(f"Created memory: {memory.id}")
+```text
+ChatRuntime
+    |
+    v
+MemoryRuntimeManager
+    |----------------------------------|
+    |                                  |
+    v                                  v
+NeuroRecall                       MemoryFormationService
+recall intelligence                    |
+    |                                  v
+    |                              NeuroVault
+    |                         governed durability
+    |                                  |
+    |                                  v
+    |                         Supabase/PostgreSQL
+    |
+    +-- candidate sources
+          |
+          +-- STMPort ----------> RedisSTMAdapter -> Redis
+          +-- Postgres retrievers
+          +-- graph/event/entity source ports
 ```
 
-## Architecture
+`MemoryRuntimeManager` is the explicit dependency-composition boundary for the
+memory subsystem. Core retrieval/projection components receive contracts;
+Runtime wires platform implementations.
 
-### Current focus
-- ✅ Unified types (`types.py`)
-- ✅ Unified protocols (`protocols.py`)
-- ✅ Tiered runtime organization
-- 🔄 Episodic / LTM subpackages still being populated from legacy sources
+## Memory Layers
 
-## Unified Types
+### STM
 
-### MemoryEntry
-The single unified memory entry type:
+STM owns bounded cross-request continuity such as:
 
-```python
-@dataclass
-class MemoryEntry:
-    id: str
-    content: str
-    embedding: Optional[List[float]]
-    
-    # Classification
-    memory_type: MemoryType  # Episodic/Semantic/Procedural
-    namespace: MemoryNamespace  # Short/Long/Persistent/Ephemeral
-    
-    # Temporal
-    timestamp: datetime
-    access_count: int
-    
-    # Scoring
-    importance: float  # 1-10
-    confidence: float  # 0-1
-    relevance: float  # 0-1 (query-specific)
+- recent context;
+- active episode;
+- active goal;
+- active project;
+- bounded working state;
+- tool state where explicitly required by runtime execution.
+
+Canonical STM contract:
+
+```text
+core/memory/stm
+    -> STMPort
+    -> STMScope
+    -> STMSlot
 ```
 
-### Enums
-- `MemoryType`: Episodic, Semantic, Procedural
-- `MemoryNamespace`: Short-term, Long-term, Persistent, Ephemeral
-- `MemoryStatus`: Active, Consolidating, Archived, Expired
-- `MemoryPriority`: Critical, High, Medium, Low, Minimal
+Current physical backing:
 
-## Protocols
-
-All storage backends implement `StorageBackend`:
-
-```python
-class StorageBackend(Protocol):
-    def store(self, entry: MemoryEntry) -> str: ...
-    def retrieve(self, entry_id: str) -> Optional[MemoryEntry]: ...
-    def search_vector(self, vector, top_k) -> List[Tuple[MemoryEntry, float]]: ...
-    def delete(self, entry_id: str) -> bool: ...
+```text
+STMPort
+    -> RedisSTMAdapter
+    -> RedisConnectionManager
+    -> Redis
 ```
 
-All embedding providers implement `EmbeddingProvider`:
+Redis is infrastructure, not the semantic owner of STM.
 
-```python
-class EmbeddingProvider(Protocol):
-    def embed_text(self, text: str) -> List[float]: ...
-    def embed_batch(self, texts: List[str]) -> List[List[float]]: ...
+Active memory-domain code must not bypass `STMPort` through legacy
+`set_short_term/get_short_term/set_session/get_session` helpers. Those methods
+remain compatibility surfaces until repository-wide reference proof permits
+retirement.
+
+STM is session-scoped. A durable event without a session must not create
+synthetic user-global STM.
+
+### Episodic
+
+Episodic memory owns event/experience boundaries, outcomes, temporal grouping,
+and provenance. Active episode continuity may be represented in STM, while
+committed episode/event history remains durable PostgreSQL truth.
+
+### Semantic / LTM
+
+Durable facts, preferences, relationships, stable knowledge, and curated
+assertions live in PostgreSQL and may use pgvector/lexical indexes as derived
+retrieval capabilities.
+
+### Procedural
+
+Learned procedures, successful workflows, tool-use lessons, and reusable
+execution knowledge are durable PostgreSQL-backed memory with canonical event
+provenance.
+
+## Recall Authority
+
+NeuroRecall is the sole final recall authority. Candidate-source components may
+activate and retrieve bounded candidates, but they must not independently own:
+
+- final fusion;
+- guardrails;
+- cross-source deduplication;
+- final reranking;
+- abstention/selection.
+
+The hybrid source router is dependency-injected and backend-neutral. It consumes
+`STMPort`, graph/event source contracts, and entity-resolution contracts rather
+than constructing Redis/Postgres implementations.
+
+STM recall is typed by slot. `TOOL_STATE` is not automatically converted into a
+memory candidate.
+
+## Durable Write Authority
+
+The intended durable path is:
+
+```text
+interaction
+    -> MemoryFormationService
+    -> worthiness / policy / tenant / consent gates
+    -> NeuroVault
+    -> PostgreSQL durable commit
+    -> rebuildable projections
 ```
 
-## Import Surface
+A durable commit happens before derived projections. Projection failure may
+produce degraded status but must never erase the truth that durable persistence
+succeeded.
 
-Prefer the new tiered modules directly:
+Current rebuildable projections include:
 
-```python
-from ai_karen_engine.core.memory.memory_runtime_manager import recall_context, update_memory
-from ai_karen_engine.core.memory.stm.session_buffer import SessionBuffer
-from ai_karen_engine.core.memory.retrieval.curated_recall import filter_curated_memories
-from ai_karen_engine.core.memory.retrieval.np_memory import retrieve
+- bounded STM recent-context projection through `STMPort`;
+- canonical memory graph projection.
+
+Core projection coordination is backend-neutral. Runtime injects concrete
+workers/adapters.
+
+## Tenant and Security Invariants
+
+- Trusted memory scope requires explicit tenant and user identity.
+- The literal tenant value `default` is forbidden as trusted runtime/memory
+  scope.
+- Authentication tokens and trusted principals must carry explicit non-default
+  tenant scope.
+- Anonymous/public requests carry no trusted tenant rather than a manufactured
+  default tenant.
+- Development auth bypass requires explicit `KAREN_DEV_TENANT_ID`.
+- No cross-tenant recall, persistence, graph traversal, or degraded fallback is
+  permitted.
+
+## Configuration Truth
+
+Canonical bounded-memory runtime configuration lives in:
+
+`src/ai_karen_engine/config/memory.py`
+
+Current settings include:
+
+- `MEMORY_STM_SESSION_TTL_SECONDS`
+- `MEMORY_STM_MAX_SLOT_BYTES`
+
+`core/memory/chat_memory_config.py` is legacy compatibility debt and must not be
+used as a canonical Runtime/STM/recall configuration authority. It still
+contains historical Redis/vector/Milvus-era settings and requires a separate
+reference audit before deletion.
+
+## Legacy Convergence
+
+The repository still contains historical compatibility surfaces. Rules:
+
+- extend the strongest existing owner before adding new files/services;
+- do not create another STM manager, recall router, Redis manager, or memory
+  persistence facade;
+- no direct Redis/Postgres construction inside Core memory cognition;
+- compatibility helpers remain only until reference audits prove their removal
+  safe;
+- retired graph/vector providers must not reappear through configuration or
+  fallback logic;
+- deletion requires reference audit, security review, import migration, and
+  tests.
+
+## Observability
+
+Memory paths should emit structured, scoped events for:
+
+- STM read/write/degraded/rejected operations;
+- recall activation/source completion;
+- durable persistence;
+- projection success/failure/degradation;
+- tenant/scope rejection;
+- graph/entity resolution and traversal;
+- request/correlation IDs where available.
+
+No print-based observability and no silent broad exception fallback are allowed
+on canonical paths.
+
+## Architecture Invariants
+
+1. `core/memory/` is the one memory-domain authority.
+2. `MemoryRuntimeManager` is the memory execution/composition authority.
+3. `STMPort` is the canonical bounded-memory contract.
+4. Redis is an STM/platform adapter, not a cognitive authority.
+5. NeuroRecall is the sole final recall-selection authority.
+6. NeuroVault is the sole governed durable-mutation boundary.
+7. PostgreSQL is the durable memory source of truth.
+8. Core memory components do not construct physical storage clients.
+9. Trusted tenant scope is explicit and fail-closed.
+10. Projection/cache/index state is rebuildable and never outranks durable truth.
+11. Compatibility shims have a migration path and may not become new authority.
+12. Persistence and recall failures are observable and truthfully reported.
+
+## Proof
+
+Relevant changes should be proven with:
+
+```bash
+python -m compileall src
+pytest tests/ -q
+ruff check src tests
+mypy src
+docker compose config
 ```
 
-## Migration Status
+Targeted memory proof should cover tenant isolation, STM slot scope, degraded
+behavior, durable persistence, graph provenance, recall authority, projection
+truth, and architecture guards preventing direct backend leaks.
 
-### Completed ✅
-- [x] Unified types system
-- [x] Unified protocol definitions
-- [x] Backward compatibility layer
-- [x] Documentation
+## Final Boundary
 
-### In Progress 🔄
-- [ ] Vault migration (Phase 2)
-- [ ] Recall migration (Phase 3)
-- [ ] Agents migration (Phase 4)
-
-### Planned 📋
-- [ ] Consolidation module (Phase 5)
-- [ ] Cognitive integration (Phase 6)
-- [ ] Update all consumers (Phase 7)
-- [ ] Remove old modules (Phase 8)
-
-## For Developers
-
-### Creating Custom Storage Backend
-
-```python
-from ai_karen_engine.core.memory import StorageBackend, MemoryEntry
-from typing import Optional, List, Tuple
-
-class MyCustomStorage:
-    """Implements StorageBackend protocol"""
-    
-    def store(self, entry: MemoryEntry) -> str:
-        # Store logic here
-        return entry.id
-    
-    def retrieve(self, entry_id: str) -> Optional[MemoryEntry]:
-        # Retrieve logic here
-        pass
-    
-    def search_vector(self, vector, *, top_k=10, filters=None):
-        # Vector search logic here
-        pass
-    
-    # ... implement other protocol methods
+```text
+MemoryRuntimeManager composes and executes memory.
+STM owns bounded continuity semantics.
+Redis backs STM through a platform adapter.
+NeuroRecall decides what memory to retrieve.
+NeuroVault governs durable persistence.
+PostgreSQL owns durable memory truth.
+Core owns semantics; Platform owns infrastructure.
 ```
-
-### Creating Custom Embedding Provider
-
-```python
-from ai_karen_engine.core.memory import EmbeddingProvider
-
-class MyEmbedder:
-    """Implements EmbeddingProvider protocol"""
-    
-    @property
-    def dimension(self) -> int:
-        return 384
-    
-    def embed_text(self, text: str) -> List[float]:
-        # Embedding logic here
-        pass
-```
-
-## Future Enhancements
-
-1. **Memory Consolidation** (HippoRAG-inspired)
-   - Automatic episodic → semantic promotion
-   - Importance-based filtering
-   - Background consolidation tasks
-
-2. **Cognitive Integration**
-   - Memory + CognitiveOrchestrator
-   - Memory + CausalReasoning
-   - Think-in-Memory pattern
-
-3. **Advanced Retrieval**
-   - Hybrid search strategies
-   - Multi-modal memories
-   - Graph-based memory networks
-
-## See Also
-
-- [UNIFIED_MEMORY_ARCHITECTURE.md](../../../UNIFIED_MEMORY_ARCHITECTURE.md) - Full architecture design
-- [MEMORY_UNIFICATION_PLAN.md](../../../MEMORY_UNIFICATION_PLAN.md) - Implementation roadmap
-- [MEMORY_MODULES_DISCOVERY.md](../../../MEMORY_MODULES_DISCOVERY.md) - Discovery of 4 systems
-
-## Contributing
-
-When adding new memory functionality:
-1. Use unified `MemoryEntry` type
-2. Implement appropriate protocols
-3. Maintain backward compatibility
-4. Add tests and documentation

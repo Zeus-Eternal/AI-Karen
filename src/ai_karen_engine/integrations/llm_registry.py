@@ -39,24 +39,28 @@ except ImportError:
     validate = None
     ValidationError = Exception
 
+from ai_karen_engine.config.model_download import (
+    LEGACY_PROVIDER_REGISTRY_PATH,
+    installation_registry_reserved_paths,
+    legacy_registry_write_paths,
+    load_model_download_settings,
+    registry_paths_alias,
+)
 from ai_karen_engine.integrations.llm_utils import LLMProviderBase
 from importlib import import_module
-from ai_karen_engine.routing.types import RouteRequest
 from ai_karen_engine.config.llm_provider_config import (
     get_provider_class_module,
+    get_provider_config_manager,
     resolve_provider_class_name,
     resolve_provider_name,
 )
+from ai_karen_engine.config.provider_execution_resolver import (
+    ProviderExecutionSpec,
+    get_bound_provider_enablement,
+    resolve_provider_execution,
+)
 
 logger = logging.getLogger("kari.llm_registry")
-
-try:
-    from ai_karen_engine.routing.kire_router import KIRERouter as KIREAdapter
-
-    _KIRE_IMPORT_ERROR: Optional[Exception] = None
-except Exception as kire_import_error:  # pragma: no cover - optional dependency path
-    KIREAdapter = None  # type: ignore[assignment]
-    _KIRE_IMPORT_ERROR = kire_import_error
 
 
 @dataclass
@@ -116,7 +120,10 @@ class RegistryWatcher(FileSystemEventHandler if WATCHDOG_AVAILABLE else object):
         """Handle registry file modifications."""
         if not WATCHDOG_AVAILABLE:
             return
-        if not event.is_directory and str(event.src_path).endswith("llm_registry.json"):
+        if (
+            not event.is_directory
+            and Path(event.src_path).resolve() == self.registry.registry_path.resolve()
+        ):
             self.logger.info(f"Registry file modified: {event.src_path}")
             try:
                 # Reload registry and update LLM settings
@@ -146,11 +153,12 @@ class LLMRegistry:
         Initialize LLM registry.
 
         Args:
-            registry_path: Path to registry JSON file (defaults to models/llm_registry.json)
+            registry_path: Compatibility registry path (defaults to the isolated legacy provider cache)
             schema_path: Path to registry schema file (defaults to models/registry.schema.json)
             llm_settings_path: Path to LLM settings file (defaults to llm_settings.json)
         """
-        self.registry_path = registry_path or Path("models/llm_registry.json")
+        self.registry_path = Path(registry_path) if registry_path is not None else LEGACY_PROVIDER_REGISTRY_PATH
+        self._assert_registry_write_path()
         self.schema_path = schema_path or Path("models/registry.schema.json")
         self.llm_settings_path = llm_settings_path or Path("llm_settings.json")
         # Cache of provider instances keyed by name|model to allow multiple models per provider
@@ -158,7 +166,6 @@ class LLMRegistry:
         self._registrations: Dict[str, ProviderRegistration] = {}
         self._model_entries: Dict[str, ModelEntry] = {}
         self._priorities: List[str] = [
-            "builtin_vllm",
             "builtin_transformers",
             "ollama",
             "openai",
@@ -176,13 +183,22 @@ class LLMRegistry:
 
         # Register built-in providers first so runtime lookups always have a canonical
         # baseline for local + cloud providers, then layer persisted registry state.
-        self._register_builtin_providers()
+        self._register_configured_providers()
 
         # Load existing registry data next
         self._load_registry()
 
         # Ensure critical built-ins remain available (race-condition hardening).
         self.ensure_builtin_providers_registered()
+
+    def _assert_registry_write_path(self) -> None:
+        """Refuse writes or backup operations against a configured installation ledger."""
+        reserved = installation_registry_reserved_paths(load_model_download_settings())
+        for target in legacy_registry_write_paths(self.registry_path):
+            if any(registry_paths_alias(target, owner) for owner in reserved):
+                raise RegistryValidationError(
+                    "Installation registry is reserved for ModelOrchestratorService"
+                )
 
     def _load_schema(self):
         """Load schema for validation."""
@@ -386,6 +402,7 @@ class LLMRegistry:
         Raises:
             Exception: If update fails and rollback is performed
         """
+        self._assert_registry_write_path()
         # Create backup
         backup_path = None
         if self.registry_path.exists():
@@ -405,6 +422,7 @@ class LLMRegistry:
         except Exception as ex:
             # Rollback on failure
             if backup_path and backup_path.exists():
+                self._assert_registry_write_path()
                 if self.registry_path.exists():
                     self.registry_path.unlink()
                 shutil.move(backup_path, self.registry_path)
@@ -494,6 +512,7 @@ class LLMRegistry:
 
     def _save_model_registry_data(self, data: Dict[str, Any]) -> None:
         """Save model registry data to file."""
+        self._assert_registry_write_path()
         # Ensure directory exists
         self.registry_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -513,122 +532,30 @@ class LLMRegistry:
                 temp_path.unlink()
             raise ex
 
-    def _register_builtin_providers(self):
-        """Register all built-in LLM providers."""
-        builtin_providers = [
-            {
-                "name": "builtin_vllm",
-                "provider_class": "VLLMRuntime",
-                "description": "Built-in vLLM text serving runtime",
-                "supports_streaming": True,
-                "supports_embeddings": False,
-                "requires_api_key": False,
-                "default_model": "auto",
-            },
-            {
-                "name": "builtin_transformers",
-                "provider_class": "TransformersRuntime",
-                "description": "Built-in Transformers runtime for local embeddings and fallback text generation",
-                "supports_streaming": False,
-                "supports_embeddings": True,
-                "requires_api_key": False,
-                "default_model": "auto",
-            },
-            {
-                "name": "ollama",
-                "provider_class": "OllamaProvider",
-                "description": "Local Ollama server reachable from Karen runtime",
-                "supports_streaming": True,
-                "supports_embeddings": False,
-                "requires_api_key": False,
-                "default_model": "deepseek-r1:1.5b",
-            },
-            {
-                "name": "openai",
-                "provider_class": "OpenAIProvider",
-                "description": "OpenAI GPT models via API",
-                "supports_streaming": True,
-                "supports_embeddings": True,
-                "requires_api_key": True,
-                "default_model": "gpt-3.5-turbo",
-            },
-            {
-                "name": "zai",
-                "provider_class": "OpenAIProvider",
-                "description": "Z.ai models via OpenAI-compatible API",
-                "supports_streaming": True,
-                "supports_embeddings": False,
-                "requires_api_key": True,
-                "default_model": "glm-5",
-            },
-            {
-                "name": "gemini",
-                "provider_class": "GeminiProvider",
-                "description": "Google Gemini models via API",
-                "supports_streaming": True,
-                "supports_embeddings": True,
-                "requires_api_key": True,
-                "default_model": "gemini-1.5-flash",
-            },
-            {
-                "name": "deepseek",
-                "provider_class": "DeepseekProvider",
-                "description": "Deepseek models optimized for coding and reasoning",
-                "supports_streaming": True,
-                "supports_embeddings": False,
-                "requires_api_key": True,
-                "default_model": "deepseek-chat",
-            },
-            {
-                "name": "huggingface",
-                "provider_class": "HuggingFaceProvider",
-                "description": "HuggingFace models via Inference API or local execution",
-                "supports_streaming": False,
-                "supports_embeddings": True,
-                "requires_api_key": True,
-                "default_model": "microsoft/DialoGPT-large",
-            },
-            {
-                "name": "copilotkit",
-                "provider_class": "CopilotKitProvider",
-                "description": "CopilotKit AI-powered code assistance and contextual suggestions",
-                "supports_streaming": False,
-                "supports_embeddings": True,
-                "requires_api_key": True,
-                "default_model": "gpt-4",
-            },
-            {
-                "name": "fallback",
-                "provider_class": "FallbackProvider",
-                "description": "Deterministic offline fallback provider",
-                "supports_streaming": False,
-                "supports_embeddings": True,
-                "requires_api_key": False,
-                "default_model": "kari-fallback-v1",
-                "health_status": "healthy",
-            },
-        ]
-
-        # Get default models from config system
+    def _register_configured_providers(self):
+        """Register all configured providers from the config manager."""
         try:
-            from ai_karen_engine.config.llm_provider_config import (
-                get_provider_config_manager,
-            )
-
             config_mgr = get_provider_config_manager()
+            provider_names = [provider.name for provider in config_mgr.list_providers()]
         except Exception:
-            config_mgr = None
+            provider_names = list(self._priorities)
 
-        for provider_info in builtin_providers:
-            registration = ProviderRegistration(**provider_info)
-
-            # Override default_model with config value if available
-            if config_mgr:
-                config = config_mgr.get_provider(provider_info["name"])
-                if config and config.default_model:
-                    registration.default_model = config.default_model
-
-            self._registrations[provider_info["name"]] = registration
+        for provider_name in provider_names:
+            spec = resolve_provider_execution(provider_name)
+            if spec is None:
+                continue
+            provider_class = self._get_provider_class_from_spec(spec)
+            if provider_class is None:
+                continue
+            self.register_provider(
+                spec.provider_id,
+                provider_class,
+                description=f"Execution adapter for {spec.display_name}",
+                supports_streaming=spec.supports_streaming,
+                supports_embeddings=spec.supports_embeddings,
+                requires_api_key=spec.requires_api_key,
+                default_model=spec.default_model or "",
+            )
 
     def _load_registry(self):
         """Load registry from JSON file."""
@@ -713,6 +640,7 @@ class LLMRegistry:
     def _save_registry(self):
         """Save registry to JSON file."""
         try:
+            self._assert_registry_write_path()
             # Ensure directory exists
             self.registry_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -778,10 +706,6 @@ class LLMRegistry:
         if canonical and canonical in self._registrations:
             return canonical
 
-        normalized = raw.lower().replace("_", "-")
-        if normalized == "local" and "builtin_vllm" in self._registrations:
-            return "builtin_vllm"
-
         return raw
 
     def _get_provider_config_manager(self):
@@ -802,6 +726,13 @@ class LLMRegistry:
         registration = self._registrations.get(name)
         if not registration:
             return False
+
+        if name in {"ollama", "ollama-local"}:
+            try:
+                if get_bound_provider_enablement(name) is not True:
+                    return False
+            except Exception:
+                return False
 
         if not registration.requires_api_key:
             return True
@@ -848,12 +779,23 @@ class LLMRegistry:
         retry_delay = 0.01  # 10ms between retries
 
         resolved_name = self._resolve_provider_alias(name)
+        spec = resolve_provider_execution(resolved_name)
+        if spec is None:
+            logger.error("Provider '%s' could not be resolved", name)
+            return None
+        if not spec.enabled:
+            logger.debug("Skipping provider '%s' because it is disabled", resolved_name)
+            return None
+
+        # Auto-register local endpoints from canonical registry if not already registered
+        if resolved_name not in self._registrations:
+            self._register_local_endpoint_if_available(resolved_name, spec)
+
         for attempt in range(max_retries):
             try:
                 resolved_name = self._resolve_provider_alias(name)
                 if resolved_name not in self._registrations:
                     if attempt < max_retries - 1:
-                        # Provider not found, but maybe it's being registered in another thread
                         time.sleep(retry_delay)
                         continue
                     else:
@@ -864,7 +806,7 @@ class LLMRegistry:
 
                 registration = self._registrations[resolved_name]
 
-                if registration.requires_api_key and not self._provider_is_configured(
+                if spec.requires_api_key and not self._provider_is_configured(
                     resolved_name, init_kwargs
                 ):
                     logger.debug(
@@ -882,14 +824,22 @@ class LLMRegistry:
                     return None
 
                 # Build cache key including model so different model inits are not conflated
-                model_key = init_kwargs.get("model") or registration.default_model or ""
-                cache_key = f"{resolved_name}|{model_key}"
+                model_key = (
+                    init_kwargs.get("model")
+                    or spec.default_model
+                    or registration.default_model
+                    or ""
+                )
+                base_url_key = str(
+                    init_kwargs.get("base_url") or spec.base_url or ""
+                ).strip()
+                cache_key = f"{resolved_name}|{model_key}|{base_url_key}"
 
                 # Return cached instance if available, unless it is a stale failed instance
                 if cache_key in self._providers:
                     cached = self._providers[cache_key]
                     init_error = getattr(cached, "initialization_error", None)
-                    is_local_fallback = resolved_name in ["builtin_vllm", "builtin_transformers"]
+                    is_local_fallback = resolved_name in ["builtin_transformers"]
 
                     if not init_error or is_local_fallback:
                         return cached
@@ -904,26 +854,43 @@ class LLMRegistry:
                         self._providers.pop(cache_key, None)
 
                 # Create new instance
-                provider_class = self._get_provider_class(registration.provider_class)
+                provider_class = self._get_provider_class_from_spec(spec)
 
                 if provider_class:
                     # Use default model if not specified
-                    if "model" not in init_kwargs and registration.default_model:
-                        init_kwargs["model"] = registration.default_model
+                    if "model" not in init_kwargs and spec.default_model:
+                        init_kwargs["model"] = spec.default_model
 
                     init_kwargs = self._apply_saved_provider_settings(
                         resolved_name, init_kwargs
                     )
 
-                    if (
-                        registration.provider_class == "OpenAIProvider"
-                        and "provider_name" not in init_kwargs
-                    ):
-                        init_kwargs["provider_name"] = resolved_name
+                    if spec.adapter_class in {"OpenAIProvider", "OpenAICompatibleProvider"}:
+                        if resolved_name in {"ollama", "ollama-local"}:
+                            init_kwargs["provider_name"] = resolved_name
+                            init_kwargs.setdefault("base_url", spec.base_url)
+                        else:
+                            init_kwargs.setdefault("provider_name", resolved_name)
 
-                    if registration.provider_class == "CopilotKitProvider":
+                    if spec.requires_base_url and not init_kwargs.get("base_url"):
+                        logger.debug(
+                            "Skipping provider '%s' because base URL is missing",
+                            resolved_name,
+                        )
+                        return None
+
+                    if spec.requires_api_key and not self._provider_is_configured(
+                        resolved_name, init_kwargs
+                    ):
+                        logger.debug(
+                            "Skipping provider '%s' because it is not configured after settings resolution",
+                            resolved_name,
+                        )
+                        return None
+
+                    if spec.adapter_class == "CopilotKitProvider":
                         model_name = (
-                            init_kwargs.get("model") or registration.default_model
+                            init_kwargs.get("model") or spec.default_model
                         )
                         provider_config = {
                             "model": model_name,
@@ -1010,7 +977,7 @@ class LLMRegistry:
             from ai_karen_engine.config.llm_provider_config import (
                 get_provider_config_manager,
             )
-            from ai_karen_engine.models.secret_manager import get_secret_manager
+            from ai_karen_engine.core.security.secrets.secrets import get_secret_manager
         except Exception:
             return resolved
 
@@ -1043,6 +1010,15 @@ class LLMRegistry:
                 api_key = secret_manager.get_secret(env_var) or os.getenv(env_var)
             if api_key:
                 resolved["api_key"] = api_key
+        
+        # Apply custom authentication metadata from configuration
+        if provider_config.authentication:
+            if "api_key_header" not in resolved and provider_config.authentication.api_key_header:
+                resolved["api_key_header"] = provider_config.authentication.api_key_header
+            if "api_key_prefix" not in resolved and provider_config.authentication.api_key_prefix is not None:
+                resolved["api_key_prefix"] = provider_config.authentication.api_key_prefix
+            if "custom_headers" not in resolved and provider_config.authentication.custom_headers:
+                resolved["custom_headers"] = provider_config.authentication.custom_headers
 
         if name == "huggingface":
             if "api_key" in resolved and "api_token" not in resolved:
@@ -1080,7 +1056,7 @@ class LLMRegistry:
         return {key: value for key, value in resolved.items() if key in accepted}
 
     # -----------------------------
-    # KIRE routing integration
+    # Provider selection integration
     # -----------------------------
     async def get_provider_with_routing(
         self,
@@ -1092,31 +1068,34 @@ class LLMRegistry:
         requirements: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
-        Route to provider/model using KIRE and return instance + decision.
+        Resolve provider/model using canonical provider registry.
 
-        Returns dict with keys: provider_instance, decision (RouteDecision), provider_name, model_name
+        KIRE retired: provider selection is owned by RuntimePolicy + ProviderRouter.
+        This method now uses the canonical provider registry directly.
         """
         try:
-            if self._kire is None:
-                if KIREAdapter is None:
-                    raise RuntimeError(
-                        f"KIRE routing unavailable: {_KIRE_IMPORT_ERROR!r}"
-                    )
-                self._kire = KIREAdapter(llm_registry=self)
-            decision = await self._kire.route(
-                user_id=user_ctx.get("user_id", "anon"),
-                task_type=task_type,
-                query=query,
-                khrp_step=khrp_step,
-                context={"user_ctx": user_ctx},
-                requirements=requirements or {},
+            from ai_karen_engine.core.model_runtime.provider_registry_service import (
+                get_provider_registry_service,
             )
-            provider = self.get_provider(decision.provider, model=decision.model)
+
+            registry_service = get_provider_registry_service()
+            provider_names = registry_service.get_all_provider_names()
+            provider_name = provider_names[0] if provider_names else "builtin_transformers"
+
+            provider = self.get_provider(provider_name)
             return {
                 "provider_instance": provider,
-                "decision": decision,
-                "provider_name": decision.provider,
-                "model_name": decision.model,
+                "decision": None,
+                "provider_name": provider_name,
+                "model_name": "auto",
+            }
+        except Exception as e:
+            logger.error(f"Provider resolution failed: {e}")
+            return {
+                "provider_instance": None,
+                "decision": None,
+                "provider_name": "builtin_transformers",
+                "model_name": "auto",
             }
         except Exception as ex:
             logger.error(f"KIRE routing failed, falling back. Error: {ex}")
@@ -1156,6 +1135,30 @@ class LLMRegistry:
             )
         return provider_cls
 
+    def _get_provider_class_from_spec(
+        self, spec: Optional[ProviderExecutionSpec]
+    ) -> Optional[Type[LLMProviderBase]]:
+        """Import the executable provider class described by a resolver spec."""
+        if spec is None:
+            return None
+
+        try:
+            module = import_module(spec.adapter_module)
+        except Exception as exc:
+            logger.error(
+                "Failed to import provider module '%s': %s", spec.adapter_module, exc
+            )
+            return None
+
+        provider_cls = getattr(module, spec.adapter_class, None)
+        if provider_cls is None:
+            logger.error(
+                "Provider class '%s' not found in module '%s'",
+                spec.adapter_class,
+                spec.adapter_module,
+            )
+        return provider_cls
+
     # -----------------------------
     # Local GGUF model resolution & verification
     # -----------------------------
@@ -1186,69 +1189,25 @@ class LLMRegistry:
 
     def ensure_builtin_providers_registered(self) -> None:
         """Ensure all built-in providers are registered, fixing any race conditions."""
-        # Define built-in providers that should always be available
-        builtin_providers = [
-            {
-                "name": "builtin_vllm",
-                "provider_class": "VLLMRuntime",
-                "description": "Built-in vLLM text serving runtime",
-                "supports_streaming": True,
-                "supports_embeddings": False,
-                "requires_api_key": False,
-                "default_model": "auto",
-            },
-            {
-                "name": "builtin_transformers",
-                "provider_class": "TransformersRuntime",
-                "description": "Built-in Transformers runtime for local embeddings and fallback text generation",
-                "supports_streaming": False,
-                "supports_embeddings": True,
-                "requires_api_key": False,
-                "default_model": "auto",
-            },
-        ]
-
         # Thread-safe registration of missing built-in providers
         with _registry_lock:
-            for provider_config in builtin_providers:
-                provider_name = provider_config["name"]
+            for provider_name in ["builtin_transformers"]:
+                spec = resolve_provider_execution(provider_name)
+                if spec is None:
+                    continue
                 if provider_name not in self._registrations:
                     try:
-                        # Resolve provider class based on configuration
-                        provider_class_name = provider_config["provider_class"]
-
-                        # Import the correct provider class
-                        if provider_class_name == "VLLMRuntime":
-                            from ai_karen_engine.inference.vllm_runtime import (
-                                VLLMRuntime,
-                            )
-                            provider_class = VLLMRuntime
-                        elif provider_class_name == "TransformersRuntime":
-                            from ai_karen_engine.inference.transformers_runtime import (
-                                TransformersRuntime,
-                            )
-                            provider_class = TransformersRuntime
-                        elif provider_class_name == "OpenAICompatibleProvider":
-                            from .providers.openai_compatible_provider import (
-                                OpenAICompatibleProvider,
-                            )
-                            provider_class = OpenAICompatibleProvider
-                        elif provider_class_name == "OllamaProvider":
-                            from .providers.ollama_provider import OllamaProvider
-                            provider_class = OllamaProvider
-                        else:
-                            # Fallback to trying to resolve the class
-                            provider_class = self._resolve_provider_class(provider_class_name)
-
-                        # Register the provider (already thread-safe)
+                        provider_class = self._get_provider_class_from_spec(spec)
+                        if provider_class is None:
+                            continue
                         self.register_provider(
                             provider_name,
                             provider_class,
-                            description=provider_config["description"],
-                            supports_streaming=provider_config["supports_streaming"],
-                            supports_embeddings=provider_config["supports_embeddings"],
-                            requires_api_key=provider_config["requires_api_key"],
-                            default_model=provider_config["default_model"],
+                            description=f"Execution adapter for {spec.display_name}",
+                            supports_streaming=spec.supports_streaming,
+                            supports_embeddings=spec.supports_embeddings,
+                            requires_api_key=spec.requires_api_key,
+                            default_model=spec.default_model or "",
                         )
                         logger.info(
                             f"Ensured built-in provider is registered: {provider_name}"
@@ -1263,6 +1222,42 @@ class LLMRegistry:
             f"Registry state after ensuring built-in providers: {list(self._registrations.keys())}"
         )
 
+    def _register_local_endpoint_if_available(self, provider_name: str, spec: Any) -> None:
+        """Auto-register a local endpoint from canonical registry if not already registered."""
+        with _registry_lock:
+            if provider_name in self._registrations:
+                return
+
+            try:
+                from ai_karen_engine.core.model_runtime.provider_registry_service import (
+                    get_provider_registry_service,
+                )
+                registry_service = get_provider_registry_service()
+                endpoint = registry_service.get_provider_endpoint(provider_name)
+                if not endpoint:
+                    return
+
+                provider_class = self._get_provider_class_from_spec(spec)
+                if provider_class is None:
+                    return
+
+                self.register_provider(
+                    provider_name,
+                    provider_class,
+                    description=f"OpenAI-compatible endpoint: {endpoint.display_name}",
+                    supports_streaming=endpoint.supports_streaming,
+                    supports_embeddings=endpoint.supports_embeddings,
+                    requires_api_key=spec.requires_api_key,
+                    default_model=spec.default_model or "",
+                )
+                logger.info(
+                    f"Auto-registered local endpoint: {provider_name}"
+                )
+            except Exception as e:
+                logger.debug(
+                    f"Could not auto-register local endpoint {provider_name}: {e}"
+                )
+
     def ensure_registry_consistency(self) -> None:
         """Ensure registry consistency and fix any missing providers."""
         logger.info("Ensuring registry consistency...")
@@ -1271,7 +1266,7 @@ class LLMRegistry:
         self.ensure_builtin_providers_registered()
 
         # Verify critical providers are available
-        critical_providers = ["builtin_vllm", "builtin_transformers", "fallback"]
+        critical_providers = ["builtin_transformers", "fallback"]
         for provider_name in critical_providers:
             if provider_name not in self._registrations:
                 logger.warning(
@@ -1419,7 +1414,7 @@ class LLMRegistry:
 
             # Add model validation for providers with installed models (requirement 2.5)
             # Skip for local fallbacks as they are best-effort and handle their own loading
-            if resolved_name in ["builtin_vllm", "builtin_transformers"]:
+            if resolved_name in ["builtin_transformers"]:
                 provider_models = {}
             else:
                 provider_models = self._get_models_for_provider(resolved_name)
@@ -1508,7 +1503,6 @@ class LLMRegistry:
     def _get_library_for_provider(self, provider_name: str) -> Optional[str]:
         """Get the library type for a provider."""
         provider_library_map = {
-            "builtin_vllm": "vllm",
             "builtin_transformers": "transformers",
             "huggingface": "transformers",
             "openai": None,  # API-based, no local models
@@ -1630,15 +1624,6 @@ class LLMRegistry:
 
     def _entry_matches_provider(self, entry: ModelEntry, provider_name: str) -> bool:
         """Return True when a model entry can be served by the provider."""
-        if provider_name == "builtin_vllm":
-            if entry.library == "vllm":
-                return True
-            compatibility = self._get_runtime_compatibility(entry)
-            return (
-                compatibility["model_type"] == "text_generation"
-                and "vllm" in compatibility["compatible_runtimes"]
-            )
-
         if provider_name in {"builtin_transformers", "huggingface"}:
             if entry.library == "transformers":
                 return True
@@ -1653,12 +1638,6 @@ class LLMRegistry:
 
     def _get_models_for_provider(self, provider_name: str) -> Dict[str, ModelEntry]:
         """Get all registry entries that match a provider."""
-        if provider_name == "builtin_vllm":
-            return self._get_vllm_compatible_models()
-            
-        if provider_name == "builtin_transformers":
-            return self._get_transformers_compatible_models()
-
         if provider_name == "fallback":
             return {
                 "kari-fallback-v1": ModelEntry(
@@ -1678,6 +1657,9 @@ class LLMRegistry:
                     metadata={},
                 )
             }
+
+        if provider_name == "builtin_transformers":
+            return self._get_transformers_compatible_models()
 
         return {
             key: entry
@@ -1728,63 +1710,6 @@ class LLMRegistry:
                 )
         except Exception as exc:
             logger.debug("Failed to augment Transformers compatibility from discovery: %s", exc)
-
-        return compatible
-
-    def _get_vllm_compatible_models(self) -> Dict[str, ModelEntry]:
-        """Return models that can be served by builtin_vllm."""
-        compatible: Dict[str, ModelEntry] = {}
-
-        for key, entry in self._model_entries.items():
-            if entry.library == "vllm":
-                compatible[key] = entry
-                continue
-
-            compatibility = entry.compatibility or {}
-            compatible_runtimes = {
-                str(runtime).lower() for runtime in (compatibility.get("compatible_runtimes") or [])
-            }
-            preferred_runtime = str(compatibility.get("preferred_runtime") or "").lower()
-            model_type = str(compatibility.get("model_type") or "").lower()
-
-            if (
-                model_type == "text_generation"
-                and "vllm" in compatible_runtimes
-                and preferred_runtime in {"vllm", "builtin_vllm"}
-            ):
-                compatible[key] = entry
-
-        try:
-            from ai_karen_engine.core.model_runtime.model_discovery_service import (
-                get_model_discovery_service,
-            )
-
-            discovery = get_model_discovery_service()
-            for model in discovery.get_models(runtime="vllm", model_format="transformers"):
-                if str(model.model_type or "").lower() != "text_generation":
-                    continue
-                model_key = model.model_id.replace("/", "--")
-                if model_key in compatible:
-                    continue
-                compatible[model_key] = ModelEntry(
-                    model_id=model.model_id,
-                    library="vllm",
-                    revision="discovered",
-                    installed_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                    install_path=model.path,
-                    files=[{"path": rel, "size": 0} for rel in (model.metadata_files or [])],
-                    total_size=model.size_bytes,
-                    pinned=False,
-                    compatibility={
-                        "compatible_runtimes": list(model.compatible_runtimes),
-                        "preferred_runtime": model.preferred_runtime,
-                        "compatibility_confidence": model.compatibility_confidence,
-                        "model_type": model.model_type,
-                    },
-                    metadata=model.to_dict(),
-                )
-        except Exception as exc:
-            logger.debug("Failed to augment vLLM compatibility from discovery: %s", exc)
 
         return compatible
 
@@ -1856,7 +1781,7 @@ class LLMRegistry:
         if not self.llm_settings_path.exists():
             # Return default settings
             return {
-                "provider": "builtin_vllm",
+                "provider": "builtin_transformers",
                 "model": "auto",
                 "api_key": None,
                 "base_url": None,
@@ -1864,7 +1789,7 @@ class LLMRegistry:
                 "max_tokens": 2048,
                 "timeout": 30,
                 "max_retries": 3,
-                "fallback_providers": ["builtin_transformers", "openai", "gemini", "deepseek"],
+                "fallback_providers": ["openai", "gemini", "deepseek"],
                 "provider_configs": {},
             }
 
@@ -1880,29 +1805,6 @@ class LLMRegistry:
     ) -> Dict[str, Any]:
         """Update provider configurations based on installed models."""
         provider_configs = settings.get("provider_configs", {})
-
-        served_vllm_model = os.getenv(
-            "KAREN_BUILTIN_VLLM_SERVED_MODEL_NAME", "auto"
-        )
-        if "builtin_vllm" not in provider_configs:
-            provider_configs["builtin_vllm"] = {}
-        provider_configs["builtin_vllm"].pop("model_path", None)
-        provider_configs["builtin_vllm"].update(
-            {
-                "models": [served_vllm_model],
-                "context_length": int(
-                    os.getenv("KAREN_BUILTIN_VLLM_MAX_MODEL_LEN", "4096")
-                ),
-                "base_url": os.getenv(
-                    "KAREN_BUILTIN_VLLM_BASE_URL", "http://vllm:8000/v1"
-                ),
-                "health_url": os.getenv(
-                    "KAREN_BUILTIN_VLLM_HEALTH_URL", "http://vllm:8000/health"
-                ),
-            }
-        )
-        if settings.get("provider") == "builtin_vllm":
-            settings["model"] = served_vllm_model
 
         # Update built-in Transformers provider with local models.
         transformers_models = self._get_models_for_provider("builtin_transformers")
@@ -2002,9 +1904,7 @@ class LLMRegistry:
 
         try:
             # Get appropriate provider for the model's library
-            if self._entry_matches_provider(entry, "builtin_vllm"):
-                provider_name = "builtin_vllm"
-            elif self._entry_matches_provider(entry, "builtin_transformers"):
+            if self._entry_matches_provider(entry, "builtin_transformers"):
                 provider_name = "builtin_transformers"
             else:
                 provider_name = self._get_provider_for_library(entry.library)
@@ -2032,7 +1932,6 @@ class LLMRegistry:
     def _get_provider_for_library(self, library: str) -> Optional[str]:
         """Get the appropriate provider name for a library."""
         library_provider_map = {
-            "vllm": "builtin_vllm",
             "transformers": "huggingface",
             "spacy": "huggingface",  # spaCy models can be used through HF
             "sklearn": None,  # sklearn models don't use LLM providers
@@ -2057,17 +1956,7 @@ class LLMRegistry:
             load_model_fn = getattr(provider, "load_model", None)
             if callable(load_model_fn) and entry.install_path:
                 model_path = Path(entry.install_path)
-                if self._entry_matches_provider(entry, "builtin_vllm"):
-                    # For GGUF models, load the .gguf file
-                    gguf_files = list(model_path.glob("*.gguf"))
-                    if gguf_files:
-                        success = bool(load_model_fn(str(gguf_files[0])))
-                        if not success:
-                            return {
-                                "status": "unhealthy",
-                                "error": f"Failed to load model from {gguf_files[0]}",
-                            }
-                elif self._entry_matches_provider(entry, "builtin_transformers"):
+                if self._entry_matches_provider(entry, "builtin_transformers"):
                     # For transformers models, load from directory
                     load_model_by_path_fn = getattr(
                         provider, "load_model_by_path", None
@@ -2180,7 +2069,7 @@ class LLMRegistry:
             }
 
             # Add provider-specific validation info
-            if provider_name in {"builtin_vllm", "builtin_transformers"}:
+            if provider_name in {"builtin_transformers"}:
                 local_models = [
                     k
                     for k, e in provider_models.items()
@@ -2260,7 +2149,6 @@ class LLMRegistry:
 
                 if model_name not in provider_models and provider_name in [
                     "builtin_transformers",
-                    "builtin_vllm",
                     "huggingface",
                 ]:
                     return {
@@ -2280,7 +2168,7 @@ class LLMRegistry:
                     }
 
                 # Validate provider-specific config
-                if config_provider in {"builtin_transformers", "builtin_vllm"}:
+                if config_provider in {"builtin_transformers"}:
                     model_path = config.get("model_path")
                     if model_path and not Path(model_path).exists():
                         return {
@@ -2338,9 +2226,7 @@ class LLMRegistry:
             )
 
             # Test 2: Provider availability
-            if self._entry_matches_provider(entry, "builtin_vllm"):
-                provider_name = "builtin_vllm"
-            elif self._entry_matches_provider(entry, "builtin_transformers"):
+            if self._entry_matches_provider(entry, "builtin_transformers"):
                 provider_name = "builtin_transformers"
             else:
                 provider_name = self._get_provider_for_library(entry.library)
@@ -2390,23 +2276,7 @@ class LLMRegistry:
             ):
                 try:
                     model_path = Path(entry.install_path)
-                    if self._entry_matches_provider(entry, "builtin_vllm"):
-                        # Find GGUF file
-                        gguf_files = list(model_path.glob("*.gguf"))
-                        load_model_fn = getattr(provider, "load_model", None)
-                        if gguf_files and callable(load_model_fn):
-                            success = bool(load_model_fn(str(gguf_files[0])))
-                            test_results["tests"]["model_loading"] = {
-                                "status": "success" if success else "failed",
-                                "model_file": str(gguf_files[0]),
-                                "loaded": success,
-                            }
-                        else:
-                            test_results["tests"]["model_loading"] = {
-                                "status": "failed",
-                                "error": "No GGUF files found or provider doesn't support loading",
-                            }
-                    elif self._entry_matches_provider(entry, "builtin_transformers"):
+                    if self._entry_matches_provider(entry, "builtin_transformers"):
                         load_model_by_path_fn = getattr(
                             provider, "load_model_by_path", None
                         )
