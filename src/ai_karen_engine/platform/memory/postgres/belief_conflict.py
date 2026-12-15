@@ -75,7 +75,8 @@ def encode_resolution_claim(payload: dict[str, Any]) -> str:
     contradiction_event row, no parallel store, no schema extension. The
     payload is compact JSON with sorted keys for deterministic parsing.
     """
-    return f"{CLAIM_NOTE_PREFIX}{json.dumps(dict(payload or {}), sort_keys=True, separators=(",", ":"))}"
+    serialized = json.dumps(dict(payload or {}), sort_keys=True, separators=(",", ":"))
+    return CLAIM_NOTE_PREFIX + serialized
 
 
 def parse_resolution_claim(note: str | None) -> dict[str, Any] | None:
