@@ -11,6 +11,8 @@ import logging
 import os
 import shutil
 import tempfile
+from contextlib import contextmanager
+from typing import Iterator
 from cryptography.fernet import Fernet
 from pathlib import Path
 from typing import Dict, Optional, Any
@@ -29,13 +31,12 @@ class SecretManager:
         self.secrets_dir = self._resolve_secrets_dir(secrets_dir)
         self.secrets_dir.mkdir(parents=True, exist_ok=True)
         self._ensure_directory_permissions(self.secrets_dir)
-        self._migrate_legacy_secrets_if_needed()
-
         self.key_file = self.secrets_dir / ".key"
-        self.cipher = self._get_or_create_cipher()
-
         self.metadata_file = self.secrets_dir / "metadata.json"
-        self.metadata = self._load_metadata()
+        with self._bootstrap_guard():
+            self._migrate_legacy_secrets_if_needed()
+            self.cipher = self._get_or_create_cipher()
+            self.metadata = self._load_metadata()
 
     def _resolve_secrets_dir(self, secrets_dir: Optional[Path]) -> Path:
         if secrets_dir is not None:
@@ -58,10 +59,10 @@ class SecretManager:
     def _is_directory_writable(self, path: Path) -> bool:
         try:
             path.mkdir(parents=True, exist_ok=True)
-            test_file = path / ".write_test"
-            with open(test_file, "w", encoding="utf-8") as handle:
-                handle.write("ok")
-            test_file.unlink(missing_ok=True)
+            # A fixed probe filename races concurrent initializers and can
+            # incorrectly send a worker to a different credential directory.
+            with tempfile.NamedTemporaryFile(dir=path, prefix=".write-test-") as handle:
+                handle.write(b"ok")
             return True
         except Exception:
             return False
@@ -74,37 +75,98 @@ class SecretManager:
                 "Unable to apply secure permissions to %s", path, exc_info=True
             )
 
+    @contextmanager
+    def _bootstrap_guard(self) -> Iterator[None]:
+        """Serialize cooperating initializers on the existing durable directory.
+
+        Never unlink the lock inode; unsupported host locking fails closed,
+        matching the provider configuration persistence contract.
+        """
+        try:
+            import fcntl
+        except ImportError:
+            raise RuntimeError("Secret bootstrap locking unavailable") from None
+        flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW
+        descriptor = os.open(self.secrets_dir / ".bootstrap.lock", flags, 0o600)
+        with os.fdopen(descriptor, "rb+") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+    def _publish_initial_key(self, key: bytes) -> None:
+        """Publish a complete key, never an in-place partial key file."""
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=self.secrets_dir, prefix=".key-bootstrap-", delete=False,
+            ) as handle:
+                temporary = Path(handle.name)
+                handle.write(key)
+                handle.flush()
+                os.fsync(handle.fileno())
+            # Under the stable bootstrap lock; never replace an existing key.
+            os.link(temporary, self.key_file)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+    def _has_unkeyed_artifacts(self) -> bool:
+        return self.metadata_file.exists() or any(self.secrets_dir.glob("*.enc"))
+
     def _migrate_legacy_secrets_if_needed(self) -> None:
-        if self.secrets_dir == self.legacy_secrets_dir:
-            return
-        if not self.legacy_secrets_dir.exists():
+        # The existing durable encryption key marks an initialized store.
+        # Missing ciphertext in that store may be an intentional deletion;
+        # it must never trigger an automatic import from a legacy backup.
+        if (
+            self.key_file.exists()
+            or self._has_unkeyed_artifacts()
+            or self.secrets_dir.resolve() == self.legacy_secrets_dir.resolve()
+            or not self.legacy_secrets_dir.exists()
+        ):
             return
 
-        for candidate in [
-            ".key",
-            "metadata.json",
-            *[p.name for p in self.legacy_secrets_dir.glob("*.enc")],
-        ]:
-            source = self.legacy_secrets_dir / candidate
-            target = self.secrets_dir / candidate
-            if not source.exists() or target.exists():
-                continue
-            try:
+        legacy_key = self.legacy_secrets_dir / ".key"
+        candidates = [
+            self.legacy_secrets_dir / "metadata.json",
+            *sorted(self.legacy_secrets_dir.glob("*.enc")),
+        ]
+        artifacts = [source for source in candidates if source.exists()]
+        if not legacy_key.exists():
+            if artifacts:
+                raise RuntimeError("Legacy secret store requires explicit recovery")
+            return
+
+        # Validate the encryption key before importing. Publish it last so
+        # an interrupted copy cannot be mistaken for successful bootstrap.
+        try:
+            key = legacy_key.read_bytes()
+            Fernet(key)
+            for source in artifacts:
+                target = self.secrets_dir / source.name
+                if target.exists():
+                    raise RuntimeError("Secret bootstrap target changed")
                 shutil.copy2(source, target)
-            except Exception as exc:
-                logger.warning(
-                    "Failed to migrate legacy secret artifact %s: %s", source, exc
-                )
+                os.chmod(target, 0o600)
+            if self.key_file.exists():
+                raise RuntimeError("Secret bootstrap target changed")
+            self._publish_initial_key(key)
+        except Exception:
+            logger.error("Legacy secret bootstrap failed; explicit recovery required")
+            raise RuntimeError("Legacy secret bootstrap failed") from None
 
     def _get_or_create_cipher(self) -> Fernet:
         if self.key_file.exists():
             with open(self.key_file, "rb") as f:
                 key = f.read()
         else:
+            if self._has_unkeyed_artifacts():
+                # Never generate an unrelated key for an existing or partially
+                # imported encrypted store.
+                raise RuntimeError("Secret store encryption key missing; explicit recovery required")
             key = Fernet.generate_key()
-            with open(self.key_file, "wb") as f:
-                f.write(key)
-            os.chmod(self.key_file, 0o600)
+            self._publish_initial_key(key)
 
         return Fernet(key)
 
