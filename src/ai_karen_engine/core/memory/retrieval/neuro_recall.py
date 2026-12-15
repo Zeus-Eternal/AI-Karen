@@ -174,6 +174,16 @@ class NeuroRecall:
             intent = requested_profile_query(request.query)
         except Exception:
             intent = None
+        if intent is not None:
+            # KPERSONAL-01H: the retrieval authority resolves the governed
+            # predicate once and shares it with retrievers through the
+            # MemoryQuery contract. Profile retrieval consumes this resolved
+            # interpretation instead of reclassifying the query text.
+            query.resolved_profile_query = {
+                "attribute": intent.attribute,
+                "qualifiers": [list(pair) for pair in (intent.qualifiers or [])],
+                "unsupported_context": getattr(intent, "unsupported_context", None),
+            }
         if (
             intent is not None
             and intent.attribute
@@ -266,6 +276,12 @@ class NeuroRecall:
                 **source, "status": "success", "candidate_count": len(value),
                 **({"candidate_batch_complete": value.complete}
                    if isinstance(value, RecallCandidateBatch) else {}),
+                **(
+                    dict(getattr(value, "source_receipt", {}) or {})
+                    if isinstance(value, RecallCandidateBatch)
+                    and getattr(value, "source_receipt", None)
+                    else {}
+                ),
             })
             raw_candidates.extend(value)
 
