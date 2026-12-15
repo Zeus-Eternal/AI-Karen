@@ -52,6 +52,8 @@ from .belief_conflict import (
 )
 from .consent_filter import (
     eligible_assertion_event_join,
+    lock_consent_authorization,
+    memory_event_consent_scope,
     recallable_memory_event,
 )
 from .ledger_models import (
@@ -430,6 +432,30 @@ class PostgresDerivedMemoryProjector:
                 last_error="assertion_identity_invalid_at_projection",
             )
             return
+        # Serialize the current scope grant/revoke, including absence of a
+        # ConsentScope row. Read the exact scoped event under a share lock so
+        # its scope cannot change between selecting the lane and rechecking.
+        scope_name = (
+            await session.execute(
+                select(memory_event_consent_scope())
+                .where(
+                    MemoryEvent.event_id == event_uuid,
+                    MemoryEvent.tenant_id == tenant_uuid,
+                    MemoryEvent.user_id == user_uuid,
+                )
+                .with_for_update(read=True, of=MemoryEvent)
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if not isinstance(scope_name, str) or not scope_name.strip():
+            await record_profile_projection_status(
+                session, event_uuid=event_uuid, status=STATUS_FAILED,
+                last_error="evidence_not_authorized_at_projection",
+            )
+            return
+        await lock_consent_authorization(
+            session, tenant_id=tenant_uuid, user_id=user_uuid, scope_name=scope_name,
+        )
         gate_now = datetime.utcnow()
         eligible_assertion = (
             await session.execute(

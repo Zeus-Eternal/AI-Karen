@@ -64,6 +64,14 @@ async def lock_consent_authorization(
     )
 
 
+def memory_event_consent_scope():
+    """Canonical event scope expression, including the legacy default."""
+    return func.coalesce(
+        MemoryEvent.payload["vault"]["consent_scope"].astext,
+        "memory.write",
+    )
+
+
 def recallable_memory_event(
     *,
     tenant_id: uuid.UUID,
@@ -79,10 +87,7 @@ def recallable_memory_event(
     LIMIT. Trusted tenant-wide reconciliation may supply the correlated
     MemoryEvent.user_id column; each event still uses its own owner's consent.
     """
-    event_consent_scope = func.coalesce(
-        MemoryEvent.payload["vault"]["consent_scope"].astext,
-        "memory.write",
-    )
+    event_consent_scope = memory_event_consent_scope()
     current_consent = (
         select(ConsentScope.is_granted)
         .where(
