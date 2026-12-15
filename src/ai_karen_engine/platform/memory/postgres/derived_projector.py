@@ -44,13 +44,21 @@ from .belief_conflict import (
     STATUS_COMPLETED,
     STATUS_FAILED,
     STATUS_QUARANTINED_UNCERTAIN,
+    BeliefMutationRejected,
     close_conflicts_for_slot,
+    parse_resolution_claim,
     record_belief_conflict,
     record_profile_projection_status,
 )
+from .consent_filter import (
+    eligible_assertion_event_join,
+    recallable_memory_event,
+)
 from .ledger_models import (
+    ContradictionEvent,
     MemoryAssertion,
     MemoryEpisode,
+    MemoryEvent,
     MemoryOpenLoop,
     MemoryProspectiveItem,
     MemoryUserGoal,
@@ -85,6 +93,7 @@ class PostgresDerivedMemoryProjector:
         metadata: dict[str, Any] | None = None,
         project_episode_state: bool = False,
         trust_source_type: str | None = None,
+        mutation_guard: dict[str, Any] | None = None,
     ) -> dict[str, bool]:
         tenant_uuid = uuid.UUID(str(tenant_id))
         user_uuid = uuid.UUID(str(user_id))
@@ -105,6 +114,7 @@ class PostgresDerivedMemoryProjector:
             source_ref=source_ref,
             metadata=merged,
             trust_source_type=trust_source_type,
+            mutation_guard=mutation_guard,
         )
 
         event_data = {
@@ -171,6 +181,7 @@ class PostgresDerivedMemoryProjector:
         source_ref: str | None,
         metadata: dict[str, Any],
         trust_source_type: str | None = None,
+        mutation_guard: dict[str, Any] | None = None,
     ) -> None:
         async with async_transaction_scope(tenant_id=str(tenant_uuid)) as session:
             await self._project_episode(
@@ -195,6 +206,7 @@ class PostgresDerivedMemoryProjector:
                     source_ref=source_ref,
                     metadata=metadata,
                     trust_source_type=trust_source_type,
+                    mutation_guard=mutation_guard,
                 )
 
             if signal.signal_type == "goal":
@@ -364,6 +376,7 @@ class PostgresDerivedMemoryProjector:
         source_ref: str | None,
         metadata: dict[str, Any],
         trust_source_type: str | None = None,
+        mutation_guard: dict[str, Any] | None = None,
     ) -> None:
         # Row locks cannot serialize the first insert when no current row
         # exists. Lock the tenant/user/category/attribute projection lane for
@@ -394,6 +407,55 @@ class PostgresDerivedMemoryProjector:
             )
         ).scalar_one_or_none()
         if existing_event is not None:
+            return
+
+        # BEL-09: revalidate the CURRENT eligibility of the exact evidence
+        # pair (committed assertion bound to this committed event) inside the
+        # mutation transaction itself. The projection's caller may have
+        # selected this evidence in an earlier transaction; consent
+        # revocation, deletion or expiry that committed before this
+        # boundary must never promote evidence. The rows are locked FOR
+        # SHARE so a concurrent revocation (UPDATE consent_state / valid_to)
+        # or deletion on this exact pair cannot slip between the check and
+        # the mutation: either it committed first (rejected here) or it
+        # applies after this transaction (and the existing read-time
+        # consent filtering governs disclosure from then on).
+        try:
+            assertion_uuid = uuid.UUID(str(memory_id))
+        except (TypeError, ValueError):
+            await record_profile_projection_status(
+                session,
+                event_uuid=event_uuid,
+                status=STATUS_FAILED,
+                last_error="assertion_identity_invalid_at_projection",
+            )
+            return
+        gate_now = datetime.utcnow()
+        eligible_assertion = (
+            await session.execute(
+                select(MemoryAssertion.assertion_id)
+                .join(MemoryEvent, eligible_assertion_event_join(gate_now))
+                .where(
+                    MemoryAssertion.assertion_id == assertion_uuid,
+                    MemoryEvent.event_id == event_uuid,
+                    recallable_memory_event(
+                        tenant_id=tenant_uuid, user_id=user_uuid, now=gate_now,
+                    ),
+                )
+                .with_for_update(read=True, of=(MemoryAssertion, MemoryEvent))
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if eligible_assertion is None:
+            # No new belief state may be derived from evidence that is not
+            # currently authorized. The failure is durable so recovery and
+            # reconciliation can observe it; the evidence ledger stays intact.
+            await record_profile_projection_status(
+                session,
+                event_uuid=event_uuid,
+                status=STATUS_FAILED,
+                last_error="evidence_not_authorized_at_projection",
+            )
             return
 
         normalized_value = metadata.get("normalized_value")
@@ -466,6 +528,24 @@ class PostgresDerivedMemoryProjector:
             # reconciliation, not an arbitrary "latest row wins" mutation.
             raise ValueError("multiple current profile facts share a logical slot")
         current = matches[0] if matches else None
+
+        # BEL-07: mutation-bound compare-and-set. A governed resolution
+        # binds its authenticated actor, conflict identity, canonical slot
+        # and claim-bound expected active revision to THIS mutation. Inside
+        # the lane lock the expected revision is re-checked before any
+        # change to the belief: a stale or superseded request is rejected
+        # here, before mutation — never changed-then-failed. This is the
+        # primary concurrency protection; the service's postcondition
+        # verification stays as a secondary proof.
+        if mutation_guard is not None:
+            await self._enforce_mutation_guard(
+                session,
+                guard=mutation_guard,
+                tenant_uuid=tenant_uuid,
+                user_uuid=user_uuid,
+                current=current,
+            )
+
         cardinality = FactCardinality(
             value.get("cardinality") or FactCardinality.SINGLETON.value
         )
@@ -648,6 +728,58 @@ class PostgresDerivedMemoryProjector:
             and str(value[name]).strip()
             and str(value[name]).strip().casefold() not in {"user", "global"}
         }
+
+    @staticmethod
+    async def _enforce_mutation_guard(
+        session: Any,
+        *,
+        guard: dict[str, Any],
+        tenant_uuid: uuid.UUID,
+        user_uuid: uuid.UUID,
+        current: ProfileFact | None,
+    ) -> None:
+        """Enforce a conflict-resolution mutation guard at the CAS boundary.
+
+        Runs inside the locked profile-lane transaction, before any belief
+        mutation. The guard binds the authenticated tenant/user, the conflict
+        identity, the claim token and the claim-bound expected active fact
+        revision. Any mismatch raises :class:`BeliefMutationRejected` so the
+        whole projection transaction rolls back without changing a fact,
+        closing a conflict, or issuing a receipt.
+        """
+        if (
+            str(guard.get("tenant_id") or "") != str(tenant_uuid)
+            or str(guard.get("user_id") or "") != str(user_uuid)
+        ):
+            raise BeliefMutationRejected("guard_scope_mismatch")
+        expected_fact_id = str(guard.get("expected_active_fact_id") or "")
+        current_fact_id = str(current.fact_id) if current is not None else None
+        if not expected_fact_id or current_fact_id != expected_fact_id:
+            raise BeliefMutationRejected("stale_active_revision")
+        try:
+            contradiction_ref = uuid.UUID(str(guard.get("contradiction_id")))
+        except (TypeError, ValueError):
+            raise BeliefMutationRejected("guard_conflict_identity_invalid") from None
+        claim_row = (
+            await session.execute(
+                select(ContradictionEvent)
+                .where(ContradictionEvent.contradiction_id == contradiction_ref)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if (
+            claim_row is None
+            or str(claim_row.tenant_id) != str(tenant_uuid)
+            or str(claim_row.user_id) != str(user_uuid)
+        ):
+            raise BeliefMutationRejected("conflict_not_found")
+        if claim_row.resolution_status == "resolved":
+            # Someone (a racing correction or a prior winner) already closed
+            # this relationship; this request must not mutate under it.
+            raise BeliefMutationRejected("conflict_already_resolved")
+        claim = parse_resolution_claim(claim_row.resolution_note)
+        if claim is None or str(claim.get("token") or "") != str(guard.get("claim_token") or ""):
+            raise BeliefMutationRejected("resolution_claim_lost")
 
     @staticmethod
     def _profile_projection_lock_id(
