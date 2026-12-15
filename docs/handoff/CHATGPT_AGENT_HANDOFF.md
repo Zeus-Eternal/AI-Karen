@@ -88,3 +88,51 @@ actual governed projection/contradiction lifecycle proof, existing fixture
 memory_id migrations, schema provisioning and live inference. The P1
 mutation-time authorization finding is NOT closed. No actual user data or
 production deployment touched. Fresh exact-head CI/review required.
+
+## KPERSONAL-01H BEL-01..BEL-06 remediation (PR #1584, b75c14d11)
+
+PR #1584 was found CLOSED unmerged (2026-12-15T01:44Z, no merge commit);
+branch commits existed only on `fix/kpersonal-01g-targeted-recall-automation-
+continuity`. Reconciled with main `3686a13c42` (PR #1586) as `a7bed7fce`,
+then completed the caller migration + BEL remediation and reopened the PR.
+
+BEL fixes (canonical owners reused; no parallel authorities):
+- BEL-01: belief-mutating resolutions claim the conflict row durably under
+  its lock (identity, ownership, slot-bound expected revision, claim token)
+  before replay; concurrent/replayed resolutions fail closed; failed
+  mutations release the claim with no receipt.
+- BEL-02: promotion postcondition verified against the projected fact bound
+  to the resolution event (unique current row, expected slot/value,
+  superseding the claim-bound revision); null-deref eliminated.
+- BEL-03: correct_to persists via NeuroVault bound to the conflict's
+  category/cardinality/qualifiers; semantic scope in signal_semantics.
+- BEL-04: slot lookups bind canonical slot identity (cardinality +
+  qualifiers, event provenance); sibling-slot/ambiguous fail closed;
+  active fact revision exposed on payloads and receipts.
+- BEL-05: keep_selected_members unavailable fail-closed (no verified
+  exclusion proof) — accepted-but-unavailable per owner decision.
+- BEL-06: all conflict readers re-filter competing-assertion snapshots by
+  current assertion eligibility + event consent via the canonical
+  consent-filter predicate (`eligible_assertion_event_join`); expired,
+  revoked or deleted evidence never leaks through recall, conflict-service
+  or control-repository payloads.
+
+Verification on live local PostgreSQL (migration 88 applied to dev DB):
+migration 88 double-apply idempotent on scratch DB (constraints, RLS,
+legacy NULL status normalized); 15/15 belief-lifecycle integration tests
+including new exactly-one-winner concurrency, failed-mutation claim
+release, and expired-incoming suppression; 8 new unit governance proofs;
+projection/consent 19/19; governed-scope + automation 141/141; core/memory
+756 passed / 16 failed / 2 collection errors — failures strictly below the
+documented pre-existing baseline (18/2), all in untouched files.
+`tests/platform/memory/test_redis_episode_state.py` 3 failures are
+pre-existing on main (stale `_Redis` fake vs main eb0f51089f), not this
+branch. CI workflow now provisions ContradictionEvent + migration 88 and
+runs the lifecycle proof file-per-process. Local-only files
+(docker-compose.yml, models/llm_registry.json, settings.json) uncommitted.
+
+Still outstanding (incident stays OPEN): browser automation journey to
+execution/delivery (live persistence probe blocked on provisioned-tenant
+FK), model-assisted extraction dispatch (no qualified memory_extraction
+model), CI green + independent review on exact head b75c14d11 before any
+merge. PRODUCTION_HOLD=true.
