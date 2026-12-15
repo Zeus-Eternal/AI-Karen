@@ -26,6 +26,7 @@ on:
       - "tests/integration/test_*memory*.py"
       - "tests/integration/test_live_profile_*.py"
       - "tests/integration/test_live_name_formation_path.py"
+      - "tests/integration/test_live_belief_recovery_selection.py"
       - "tests/integration/test_live_automation_task_claims.py"
       - "tests/integration/test_runtime_chat_stop_concurrency_postgres.py"
       - "tests/api_routes/test_chat_run_event_journal.py"
@@ -262,6 +263,7 @@ jobs:
           PY
       - name: Prove live name recall, tenant isolation, and consent revocation
         run: |
+          pytest tests/integration/test_live_belief_recovery_selection.py -q -rs
           pytest tests/integration/test_live_profile_memory_roundtrip.py -q -rs
           pytest tests/integration/test_live_name_formation_path.py -q -rs
           pytest tests/integration/test_live_profile_projection_identity.py -q -rs

@@ -23,9 +23,10 @@ unauthorized evidence is never revived.
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import and_, func, or_, select
 
 from ai_karen_engine.core.memory.signals import MemorySignal
 from ai_karen_engine.persistence.postgres.transactions import (
@@ -37,6 +38,7 @@ from .belief_conflict import (
     STATUS_CONFLICT_RECORDED,
     PROFILE_PROJECTION_STORE,
 )
+from .consent_filter import recallable_memory_event
 from .derived_projector import PostgresDerivedMemoryProjector
 from .ledger_models import (
     MemoryAssertion,
@@ -97,6 +99,81 @@ def rebuild_signal_from_event(event: MemoryEvent) -> MemorySignal | None:
     )
 
 
+def _eligible_assertion(now: datetime):
+    """Match currently valid, consented assertions to their scoped event."""
+    return and_(
+        MemoryAssertion.event_id == MemoryEvent.event_id,
+        MemoryAssertion.tenant_id == MemoryEvent.tenant_id,
+        MemoryAssertion.user_id == MemoryEvent.user_id,
+        MemoryAssertion.consent_state == "granted",
+        or_(MemoryAssertion.valid_from.is_(None), MemoryAssertion.valid_from <= now),
+        or_(MemoryAssertion.valid_to.is_(None), MemoryAssertion.valid_to > now),
+    )
+
+
+def _profile_payload():
+    """Select stamped profile evidence before applying the recovery limit."""
+    custom = MemoryEvent.payload["metadata"]["custom"]
+    semantics = custom["signal_semantics"]
+    signal_type = func.coalesce(
+        func.nullif(custom["signal_type"].astext, ""),
+        semantics["signal_type"].astext,
+        "",
+    )
+    return and_(
+        func.jsonb_typeof(custom) == "object",
+        func.jsonb_typeof(semantics) == "object",
+        signal_type.in_(sorted(PROFILE_SIGNAL_TYPES)),
+        func.jsonb_typeof(MemoryEvent.payload["content"]) == "string",
+        MemoryEvent.payload["content"].astext.op("~")("[^[:space:]]"),
+    )
+
+
+def _pending_events_statement(
+    *, tenant_id: uuid.UUID, user_id: uuid.UUID | None,
+    now: datetime, limit: int,
+):
+    owner = user_id if user_id is not None else MemoryEvent.user_id
+    fact_exists = (
+        select(ProfileFact.fact_id).where(
+            ProfileFact.event_id == MemoryEvent.event_id,
+            ProfileFact.tenant_id == MemoryEvent.tenant_id,
+            ProfileFact.user_id == MemoryEvent.user_id,
+        ).correlate(MemoryEvent).exists()
+    )
+    assertion_exists = (
+        select(MemoryAssertion.assertion_id)
+        .where(_eligible_assertion(now))
+        .correlate(MemoryEvent).exists()
+    )
+    terminal_or_exhausted = (
+        select(ProjectionStatus.event_id).where(
+            ProjectionStatus.event_id == MemoryEvent.event_id,
+            ProjectionStatus.target_store == PROFILE_PROJECTION_STORE,
+            or_(
+                ProjectionStatus.status.in_(TERMINAL_PROFILE_STATUSES),
+                and_(
+                    ProjectionStatus.status == "failed",
+                    ProjectionStatus.retry_count >= REPLAY_RETRY_CAP,
+                ),
+            ),
+        ).correlate(MemoryEvent).exists()
+    )
+    return (
+        select(MemoryEvent.event_id, MemoryEvent.user_id)
+        .where(
+            recallable_memory_event(tenant_id=tenant_id, user_id=owner, now=now),
+            MemoryEvent.event_type == "memory_persisted",
+            _profile_payload(),
+            assertion_exists,
+            ~fact_exists,
+            ~terminal_or_exhausted,
+        )
+        .order_by(MemoryEvent.created_at.asc(), MemoryEvent.event_id.asc())
+        .limit(limit)
+    )
+
+
 async def replay_profile_projection_for_event(
     projector: PostgresDerivedMemoryProjector,
     *,
@@ -115,30 +192,36 @@ async def replay_profile_projection_for_event(
     — not this module — decides whether the promotion is a trusted correction.
     """
     event_uuid = uuid.UUID(str(event_id))
+    tenant_uuid = uuid.UUID(str(tenant_id))
+    user_uuid = uuid.UUID(str(user_id))
+    now = datetime.utcnow()
     async with async_transaction_scope(tenant_id=str(tenant_id)) as session:
-        event = (
+        row = (
             await session.execute(
-                select(MemoryEvent).where(
+                select(MemoryEvent, MemoryAssertion.assertion_id)
+                .join(MemoryAssertion, _eligible_assertion(now))
+                .where(
                     MemoryEvent.event_id == event_uuid,
-                    MemoryEvent.tenant_id == uuid.UUID(str(tenant_id)),
-                    MemoryEvent.user_id == uuid.UUID(str(user_id)),
-                ).limit(1)
+                    MemoryEvent.event_type == "memory_persisted",
+                    recallable_memory_event(
+                        tenant_id=tenant_uuid, user_id=user_uuid, now=now,
+                    ),
+                    _profile_payload(),
+                )
+                .order_by(
+                    MemoryAssertion.created_at.desc(),
+                    MemoryAssertion.assertion_id.desc(),
+                )
+                .limit(1)
             )
-        ).scalar_one_or_none()
-    if event is None:
+        ).first()
+    if row is None:
+        # Do not disclose out-of-scope or currently ineligible evidence.
         return {"event_id": str(event_id), "outcome": "event_not_found"}
-    if str(event.consent_state or "granted") != "granted":
-        return {"event_id": str(event_id), "outcome": "skipped_consent_not_granted"}
-
+    event, assertion_id = row
     signal = rebuild_signal_from_event(event)
     if signal is None:
         return {"event_id": str(event_id), "outcome": "skipped_not_profile_evidence"}
-
-    assertion_id = (
-        await _assertion_id_for_event(tenant_id, user_id, event_uuid)
-    )
-    if assertion_id is None:
-        return {"event_id": str(event_id), "outcome": "skipped_missing_assertion"}
 
     payload = event.payload if isinstance(event.payload, dict) else {}
     custom = (
@@ -158,7 +241,7 @@ async def replay_profile_projection_for_event(
             event_id=str(event_uuid),
             memory_id=str(assertion_id),
             signal=signal,
-            confidence=max(0.0, min(1.0, float(event.confidence or 0.5))),
+            confidence=signal.confidence,
             # Persisted provenance stays the canonical committed event's
             # source type; the override feeds only the correction trust gate.
             source_type=str(event.source_type),
@@ -198,59 +281,26 @@ async def replay_pending_profile_projections(
     tenant_uuid = uuid.UUID(str(tenant_id))
     user_uuid = uuid.UUID(str(user_id))
     async with async_transaction_scope(tenant_id=str(tenant_id)) as session:
-        fact_event_ids = select(ProfileFact.event_id).where(
-            ProfileFact.tenant_id == tenant_uuid,
-            ProfileFact.user_id == user_uuid,
-        )
-        # Terminal statuses live per (event, store); unresolved retries are
-        # identified by status, not by absence alone. Permanently failing
-        # replays (retry cap reached) are excluded from automatic retries.
-        exhausted_status_event_ids = (
-            select(ProjectionStatus.event_id)
-            .where(
-                ProjectionStatus.target_store == PROFILE_PROJECTION_STORE,
-                ProjectionStatus.status == "failed",
-                ProjectionStatus.retry_count >= REPLAY_RETRY_CAP,
-            )
-        )
-        terminal_status_event_ids = (
-            select(ProjectionStatus.event_id)
-            .where(
-                ProjectionStatus.target_store == PROFILE_PROJECTION_STORE,
-                ProjectionStatus.status.in_(TERMINAL_PROFILE_STATUSES),
-            )
-        )
-        pending_events = (
-            await session.execute(
-                select(MemoryEvent.event_id)
-                .where(
-                    MemoryEvent.tenant_id == tenant_uuid,
-                    MemoryEvent.user_id == user_uuid,
-                    MemoryEvent.event_type == "memory_persisted",
-                    MemoryEvent.consent_state == "granted",
-                    MemoryEvent.event_id.not_in(fact_event_ids),
-                    MemoryEvent.event_id.not_in(terminal_status_event_ids),
-                    MemoryEvent.event_id.not_in(exhausted_status_event_ids),
-                )
-                .order_by(MemoryEvent.created_at.asc())
-                .limit(max(1, min(int(batch_limit), 200)))
-            )
-        ).scalars().all()
-    event_ids = [str(value) for value in pending_events]
+        candidates = (
+            await session.execute(_pending_events_statement(
+                tenant_id=tenant_uuid, user_id=user_uuid,
+                now=datetime.utcnow(), limit=max(1, min(int(batch_limit), 200)),
+            ))
+        ).all()
     outcomes: list[dict[str, Any]] = []
-    for event_id in event_ids:
+    for event_id, event_owner in candidates:
         outcomes.append(await replay_profile_projection_for_event(
             projector,
             tenant_id=tenant_id,
-            user_id=user_id,
-            event_id=event_id,
+            user_id=str(event_owner),
+            event_id=str(event_id),
         ))
     replayed = sum(1 for item in outcomes if item.get("outcome") == "replayed")
     return {
         "status": "success",
         "tenant_id": tenant_id,
         "user_id": user_id,
-        "pending_scanned": len(event_ids),
+        "pending_scanned": len(candidates),
         "replayed": replayed,
         "outcomes": outcomes,
     }
@@ -272,64 +322,21 @@ async def reconcile_historical_belief_projections(
     through the same durable projection statuses as live formation.
     """
     tenant_uuid = uuid.UUID(str(tenant_id))
-    user_uuid = uuid.UUID(str(user_id)) if user_id else None
+    user_uuid = uuid.UUID(str(user_id)) if user_id is not None else None
     async with async_transaction_scope(tenant_id=str(tenant_id)) as session:
-        fact_event_ids = select(ProfileFact.event_id).where(
-            ProfileFact.tenant_id == tenant_uuid,
-            *( [ProfileFact.user_id == user_uuid] if user_uuid else [] )
-        )
-        exhausted_status_event_ids = (
-            select(ProjectionStatus.event_id)
-            .where(
-                ProjectionStatus.target_store == PROFILE_PROJECTION_STORE,
-                ProjectionStatus.status == "failed",
-                ProjectionStatus.retry_count >= REPLAY_RETRY_CAP,
-            )
-        )
-        terminal_status_event_ids = (
-            select(ProjectionStatus.event_id)
-            .where(
-                ProjectionStatus.target_store == PROFILE_PROJECTION_STORE,
-                ProjectionStatus.status.in_(TERMINAL_PROFILE_STATUSES),
-            )
-        )
-        stmt = (
-            select(MemoryEvent.event_id)
-            .where(
-                MemoryEvent.tenant_id == tenant_uuid,
-                MemoryEvent.event_type == "memory_persisted",
-                MemoryEvent.consent_state == "granted",
-                MemoryEvent.event_id.not_in(fact_event_ids),
-                MemoryEvent.event_id.not_in(terminal_status_event_ids),
-                MemoryEvent.event_id.not_in(exhausted_status_event_ids),
-            )
-            .order_by(MemoryEvent.created_at.asc())
-            .limit(max(1, min(int(batch_limit), 500)))
-        )
-        if user_uuid is not None:
-            stmt = stmt.where(MemoryEvent.user_id == user_uuid)
-        candidate_events = (
-            await session.execute(stmt)
-        ).scalars().all()
-        # Cheap in-transaction filter to profile-relevant payloads only.
-        candidates: list[tuple[str, str]] = []
-        for event_id in candidate_events:
-            event = (
-                await session.execute(
-                    select(MemoryEvent).where(MemoryEvent.event_id == event_id).limit(1)
-                )
-            ).scalar_one_or_none()
-            signal = rebuild_signal_from_event(event) if event is not None else None
-            if signal is None:
-                continue
-            candidates.append((str(event_id), signal.signal_type))
+        candidates = (
+            await session.execute(_pending_events_statement(
+                tenant_id=tenant_uuid, user_id=user_uuid,
+                now=datetime.utcnow(), limit=max(1, min(int(batch_limit), 500)),
+            ))
+        ).all()
     outcomes: list[dict[str, Any]] = []
-    for event_id, _signal_type in candidates:
+    for event_id, event_owner in candidates:
         outcomes.append(await replay_profile_projection_for_event(
             projector,
             tenant_id=tenant_id,
-            user_id=user_id or str(user_uuid or ""),
-            event_id=event_id,
+            user_id=str(event_owner),
+            event_id=str(event_id),
         ))
     replayed = sum(1 for item in outcomes if item.get("outcome") == "replayed")
     skipped = sum(
@@ -345,21 +352,6 @@ async def reconcile_historical_belief_projections(
         "skipped": skipped,
         "outcomes": outcomes,
     }
-
-
-async def _assertion_id_for_event(
-    tenant_id: str, user_id: str, event_uuid: uuid.UUID,
-) -> uuid.UUID | None:
-    async with async_transaction_scope(tenant_id=str(tenant_id)) as session:
-        return (
-            await session.execute(
-                select(MemoryAssertion.assertion_id).where(
-                    MemoryAssertion.event_id == event_uuid,
-                    MemoryAssertion.tenant_id == uuid.UUID(str(tenant_id)),
-                    MemoryAssertion.user_id == uuid.UUID(str(user_id)),
-                ).order_by(MemoryAssertion.created_at.desc()).limit(1)
-            )
-        ).scalar_one_or_none()
 
 
 __all__ = [

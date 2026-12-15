@@ -71,3 +71,20 @@ needs a real account fixture); model-assisted extraction dispatch
 (`review_model_memory_candidate_output` + prompt exist, no production caller;
 blocked on a qualified `memory_extraction` model — `qwen2.5-coder:1.5b` remains
 unqualified); Personal Facts durable contradiction workflow. PRODUCTION_HOLD=true.
+
+## KPERSONAL-01H recovery selection correction (PR #1584)
+
+Reconciled main `532d746cb8c4e91cce0fa2257da71c13b97fab0a` without discarding external branch changes.
+Pending and historical scans share one scoped candidate query, applying
+canonical current event consent/validity, valid scoped assertion existence,
+profile payload filtering and terminal/retry exclusion before LIMIT. Replay
+carries the selected event owner and rechecks scoped eligibility before
+projector dispatch. Deterministic event/assertion ordering; no new store.
+Live PostgreSQL selection test covers owner preservation, non-profile
+starvation, revoked scope, expired event/assertion, missing/revoked assertion
+and wrong-owner refusal; projector is a spy, not a live mutation proof.
+**Still blocked:** concurrent revocation/expiry between dispatch and mutation,
+actual governed projection/contradiction lifecycle proof, existing fixture
+memory_id migrations, schema provisioning and live inference. The P1
+mutation-time authorization finding is NOT closed. No actual user data or
+production deployment touched. Fresh exact-head CI/review required.

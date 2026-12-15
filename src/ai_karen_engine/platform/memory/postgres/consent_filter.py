@@ -12,6 +12,7 @@ import uuid
 from datetime import datetime
 
 from sqlalchemy import and_, func, or_, select, true
+from sqlalchemy.orm import InstrumentedAttribute
 
 from .ledger_models import ConsentScope, MemoryEvent, ProfileFact
 
@@ -19,7 +20,7 @@ from .ledger_models import ConsentScope, MemoryEvent, ProfileFact
 def recallable_memory_event(
     *,
     tenant_id: uuid.UUID,
-    user_id: uuid.UUID,
+    user_id: uuid.UUID | InstrumentedAttribute,
     now: datetime,
 ):
     """Return tenant/user and current consent restrictions for MemoryEvent.
@@ -28,6 +29,8 @@ def recallable_memory_event(
     canonical write-consent policy. Legacy ledger events without a vault
     consent-scope annotation use the canonical memory.write scope. A revoked
     scope is checked at SQL selection time, before candidate ranking and LIMIT.
+    Trusted tenant-wide reconciliation may supply the correlated
+    MemoryEvent.user_id column; each event still uses its own owner's consent.
     """
     event_consent_scope = func.coalesce(
         MemoryEvent.payload["vault"]["consent_scope"].astext,
