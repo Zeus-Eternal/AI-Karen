@@ -268,7 +268,7 @@ class MemoryOpenLoop(Base):
     source_ref = Column(String(255), nullable=True)
     target_text = Column(Text, nullable=True)
     target_at = Column(DateTime, nullable=True)
-    valid_from = Column(DateTime, default=datetime.utcnow)
+    valid_from = Column(DateTime, default=datetime.utcnow, nullable=False)
     valid_to = Column(DateTime, nullable=True)
     metadata_payload = Column(JSONB, default=lambda: {}, nullable=False)
     created_at = Column(DateTime, default=func.now(), nullable=False)
