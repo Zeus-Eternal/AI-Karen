@@ -18,7 +18,11 @@ import pytest
 
 from ai_karen_engine.platform.memory.postgres import conflict_service as service_module
 from ai_karen_engine.platform.memory.postgres.belief_conflict import (
+    BeliefMutationRejected,
     _conflict_consumer_payload,
+    claim_age_seconds,
+    encode_resolution_claim,
+    parse_resolution_claim,
     permitted_resolution_options,
 )
 from ai_karen_engine.platform.memory.postgres.conflict_service import (
@@ -270,3 +274,50 @@ def test_consumer_payload_masks_claim_and_exposes_active_revision():
     assert payload["active_fact_id"] == "fact-123"
     assert payload["active_event_id"] == str(row.active_event_id)
     assert payload["competing_values"][0]["value"] == "red"
+
+
+def test_resolution_claim_payload_roundtrip_and_legacy_token():
+    """BEL-08: the durable claim encodes its recovery payload in-band on the
+    same row (no parallel store) and stays parseable across restarts."""
+    payload = {
+        "v": 1,
+        "token": "a1b2c3",
+        "actor": "user-1",
+        "decision": "confirm_incoming",
+        "prior_status": "open",
+        "expected_active_fact_id": "fact-9",
+        "claimed_at": "2026-12-15T00:00:00",
+        "phase": "claimed",
+        "incoming_event_id": "event-7",
+        "corrected_value": None,
+        "note": "keeping red",
+    }
+    note = encode_resolution_claim(payload)
+    assert note.startswith("__claim__:")
+    assert parse_resolution_claim(note) == payload
+
+    # Legacy bare-token claims remain recognizable for recovery.
+    assert parse_resolution_claim("__claim__:deadbeef") == {
+        "token": "deadbeef", "legacy": True,
+    }
+    # Non-claims and malformed notes are never treated as claims.
+    assert parse_resolution_claim(None) is None
+    assert parse_resolution_claim("owner note") is None
+    assert parse_resolution_claim("__claim__:") is None
+
+
+def test_claim_age_seconds_parses_and_fails_closed():
+    """An unageable claim payload is never treated as fresh: recovery must
+    inspect canonical outcomes, never the timestamp alone."""
+    aged = claim_age_seconds({"claimed_at": "2020-01-01T00:00:00"})
+    assert aged is not None and aged > 1000.0
+    assert claim_age_seconds({"token": "x"}) is None
+    assert claim_age_seconds(None) is None
+
+
+def test_belief_mutation_rejection_carries_reason_before_any_mutation():
+    rejected = BeliefMutationRejected("stale_active_revision")
+    assert rejected.reason == "stale_active_revision"
+    assert str(rejected) == "stale_active_revision"
+    with pytest.raises(BeliefMutationRejected):
+        raise BeliefMutationRejected("resolution_claim_lost")

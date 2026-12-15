@@ -37,8 +37,14 @@ class _Session:
         self.added = []
 
     async def execute(self, statement, *_args, **_kwargs):
-        if "pg_advisory_xact_lock" in str(statement):
+        statement_sql = str(statement)
+        if "pg_advisory_xact_lock" in statement_sql:
             return _Result(None)
+        if "memory_assertion" in statement_sql and "memory_event" in statement_sql:
+            # BEL-09 mutation-boundary eligibility gate (assertion joined to
+            # its event): observe an eligible pair without consuming the
+            # positional statement queue.
+            return _Result(uuid.uuid4())
         self.statements.append(statement)
         return _Result(None if len(self.statements) == 1 else self.old_row)
 
