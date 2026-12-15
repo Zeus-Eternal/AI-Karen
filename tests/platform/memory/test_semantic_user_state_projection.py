@@ -135,6 +135,14 @@ async def test_identity_fact_projects_current_profile_fact(monkeypatch):
     assert facts[0].category == "identity"
     assert facts[0].attribute == "preferred_name"
     assert facts[0].value["value"] == "Orlando"
+    from ai_karen_engine.platform.memory.postgres.consent_filter import consent_authorization_lock_id
+    assert session.advisory_locks == [
+        projector._profile_projection_lock_id(
+            tenant_id=str(TENANT), user_id=str(USER), category="identity", attribute="preferred_name",
+        ),
+        consent_authorization_lock_id(tenant_id=str(TENANT), user_id=str(USER), scope_name="memory.write"),
+    ]
+
 
 
 @pytest.mark.asyncio
@@ -696,3 +704,44 @@ async def test_new_profile_correction_cannot_override_nonasserted_modality(monke
     )
     assert not any(isinstance(row, ProfileFact) for row in session.added)
     assert previous.valid_to is None
+
+
+@pytest.mark.asyncio
+async def test_consent_writer_locks_same_scope_before_read_and_commit():
+    from types import SimpleNamespace
+    from ai_karen_engine.platform.memory.postgres.consent_filter import consent_authorization_lock_id
+    from ai_karen_engine.platform.memory.postgres.control_repository import PostgresMemoryControlRepository
+
+    operations = []
+    row = SimpleNamespace(scope_id=uuid.uuid4(), tenant_id=TENANT, user_id=USER,
+                          scope_name="memory.write", is_granted=True,
+                          granted_at=datetime.utcnow(), revoked_at=None)
+
+    class ConsentSession:
+        async def execute(self, stmt, params=None):
+            if params is not None:
+                assert str(stmt) == "SELECT pg_advisory_xact_lock(:lock_id)"
+                assert params == {"lock_id": consent_authorization_lock_id(
+                    tenant_id=str(TENANT), user_id=str(USER), scope_name="memory.write",
+                )}
+                operations.append("lock")
+                return _Result()
+            operations.append("read")
+            return _Result(row)
+
+        async def commit(self):
+            assert row.is_granted is False and row.revoked_at is not None
+            operations.append("commit")
+
+        async def refresh(self, value):
+            assert value is row
+
+    @asynccontextmanager
+    async def scope():
+        yield ConsentSession()
+
+    result = await PostgresMemoryControlRepository(session_factory=scope).set_consent_scope(
+        tenant_id=str(TENANT), user_id=str(USER), scope_name="memory.write", granted=False,
+    )
+    assert result["status"] == "success"
+    assert operations == ["lock", "read", "commit"]

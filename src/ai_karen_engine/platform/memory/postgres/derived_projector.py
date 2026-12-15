@@ -13,7 +13,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import func, select, text
+from sqlalchemy import select, text
 
 from ai_karen_engine.core.memory.belief_resolution import (
     BeliefResolutionReason,
@@ -53,6 +53,7 @@ from .belief_conflict import (
 from .consent_filter import (
     eligible_assertion_event_join,
     lock_consent_authorization,
+    memory_event_consent_scope,
     recallable_memory_event,
 )
 from .ledger_models import (
@@ -432,33 +433,33 @@ class PostgresDerivedMemoryProjector:
                 last_error="assertion_identity_invalid_at_projection",
             )
             return
-        gate_now = datetime.utcnow()
-        # BEL-09 residual: serialize against consent grant/revocation for
-        # the exact (tenant, user, scope) lane this evidence depends on.
-        # The consent predicate reads ConsentScope (which consent
-        # management updates or inserts independently, including the
-        # previously-absent-row case); the FOR SHARE locks below only
-        # cover the assertion/event rows. The event's declared consent
-        # scope is immutable at formation, so read it and take the shared
-        # canonical authorization lock BEFORE evaluating eligibility --
-        # a revocation that commits before this boundary is observed
-        # here; one that waits applies only after this transaction.
+        # Lock the scoped event before selecting the consent lane, then
+        # serialize with consent writers (including first scope insertion).
         declared_consent_scope = (
             await session.execute(
-                select(
-                    func.coalesce(
-                        MemoryEvent.payload["vault"]["consent_scope"].astext,
-                        "memory.write",
-                    )
-                ).where(MemoryEvent.event_id == event_uuid).limit(1)
+                select(memory_event_consent_scope())
+                .where(
+                    MemoryEvent.event_id == event_uuid,
+                    MemoryEvent.tenant_id == tenant_uuid,
+                    MemoryEvent.user_id == user_uuid,
+                )
+                .with_for_update(read=True, of=MemoryEvent)
+                .limit(1)
             )
         ).scalar_one_or_none()
+        if not isinstance(declared_consent_scope, str) or not declared_consent_scope.strip():
+            await record_profile_projection_status(
+                session, event_uuid=event_uuid, status=STATUS_FAILED,
+                last_error="evidence_not_authorized_at_projection",
+            )
+            return
         await lock_consent_authorization(
-            session,
-            tenant_id=tenant_uuid,
-            user_id=user_uuid,
-            scope_name=str(declared_consent_scope or "memory.write"),
+            session, tenant_id=tenant_uuid, user_id=user_uuid,
+            scope_name=declared_consent_scope,
         )
+        # Evidence can expire while the consent authorization lock is held
+        # by a competing transaction. Evaluate validity after acquisition.
+        gate_now = datetime.utcnow()
         eligible_assertion = (
             await session.execute(
                 select(MemoryAssertion.assertion_id)
