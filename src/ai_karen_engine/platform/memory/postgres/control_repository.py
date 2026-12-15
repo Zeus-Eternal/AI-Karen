@@ -166,6 +166,12 @@ class PostgresMemoryControlRepository(MemoryControlPort):
                 contradiction_stmt = contradiction_stmt.where(
                     MemoryEvent.user_id == user_uuid
                 )
+            # KPERSONAL-01H: "open_contradictions" must actually mean open.
+            # The list and the count below both filter the resolution status
+            # explicitly; deferred conflicts stay out of the open set.
+            contradiction_stmt = contradiction_stmt.where(
+                ContradictionEvent.resolution_status == "open"
+            )
             contradiction_result = await session.execute(
                 contradiction_stmt.order_by(ContradictionEvent.created_at.desc()).limit(limit)
             )
@@ -224,6 +230,9 @@ class PostgresMemoryControlRepository(MemoryControlPort):
                 contradiction_count = contradiction_count.where(
                     MemoryEvent.user_id == user_uuid
                 )
+            contradiction_count = contradiction_count.where(
+                ContradictionEvent.resolution_status == "open"
+            )
             result = await session.execute(contradiction_count)
             counts["contradictions"] = int(result.scalar_one() or 0)
 
@@ -340,15 +349,7 @@ class PostgresMemoryControlRepository(MemoryControlPort):
                 for row in episodes
             ],
             "open_contradictions": [
-                {
-                    "contradiction_id": str(row.contradiction_id),
-                    "event_id": str(row.event_id),
-                    "source_assertion_id": str(row.source_assertion_id),
-                    "target_assertion_id": str(row.target_assertion_id),
-                    "resolution_status": row.resolution_status,
-                    "created_at": self._dt(row.created_at),
-                    "resolved_at": self._dt(row.resolved_at),
-                }
+                self._open_contradiction_payload(row)
                 for row in contradictions
             ],
             "consent_scopes": [self._consent_payload(row) for row in consents],
@@ -366,6 +367,40 @@ class PostgresMemoryControlRepository(MemoryControlPort):
                 }
                 for row in projections
             ],
+        }
+
+    @classmethod
+    def _open_contradiction_payload(cls, row: ContradictionEvent) -> dict[str, Any]:
+        """Consumer-safe open-conflict payload with attributable values.
+
+        Exposes genuine conflict identity, competing values and the permitted
+        resolution options for its cardinality. Administrative inspector-only
+        internals (raw assertion UUID pairs without values) are not exposed.
+        """
+        competing_values = []
+        for item in row.competing_assertions or []:
+            if not isinstance(item, dict):
+                continue
+            competing_values.append({
+                "role": item.get("role"),
+                "assertion_id": item.get("assertion_id"),
+                "event_id": item.get("event_id"),
+                "value": item.get("value"),
+                "text": item.get("text"),
+                "source_type": item.get("source_type"),
+            })
+        from .belief_conflict import permitted_resolution_options
+
+        return {
+            "contradiction_id": str(row.contradiction_id),
+            "attribute": row.attribute,
+            "category": row.category,
+            "cardinality": row.cardinality,
+            "conflict_reason": row.conflict_reason,
+            "resolution_status": row.resolution_status,
+            "created_at": cls._dt(row.created_at),
+            "competing_values": competing_values,
+            "permitted_resolutions": permitted_resolution_options(row.cardinality),
         }
 
     @classmethod
