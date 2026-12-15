@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import uuid
 from datetime import datetime, timezone
+from typing import Any
 
 from sqlalchemy import case, func, or_, select
 
 from ai_karen_engine.core.intelligence.profile_attribute import (
+    ProfileQueryIntent,
     requested_profile_attribute, requested_profile_query,
 )
 from ai_karen_engine.core.memory.neuro import decide_activation_mode
@@ -22,8 +24,14 @@ from ai_karen_engine.core.memory.types import (
 )
 from ai_karen_engine.persistence.postgres.transactions import async_transaction_scope
 
+from .belief_conflict import (
+    PROFILE_PROJECTION_STORE,
+    STATUS_PENDING,
+    STATUS_FAILED,
+    _conflict_consumer_payload,
+)
 from .consent_filter import recallable_memory_event
-from .ledger_models import MemoryEvent, ProfileFact
+from .ledger_models import ContradictionEvent, MemoryEvent, ProfileFact, ProjectionStatus
 
 
 class PostgresProfileRecallRetriever:
@@ -34,10 +42,23 @@ class PostgresProfileRecallRetriever:
     PREDICATE_SOURCE = "profile_fact"
 
     async def recall(self, query: MemoryQuery) -> list[MemoryEntry]:
-        # CORTEX/Intelligence has already resolved typed profile predicates.
-        # Do not let NeuroRecall's older lexical activation heuristics discard
-        # semantically resolved queries with abbreviations or natural phrasing.
-        intent = requested_profile_query(query.text or "")
+        # KPERSONAL-01H: consume the interpretation resolved once by the
+        # retrieval authority (NeuroRecall) through the MemoryQuery contract.
+        # Direct retriever callers without a resolved interpretation retain
+        # the deterministic intelligence-owned fallback below.
+        resolved = getattr(query, "resolved_profile_query", None)
+        if isinstance(resolved, dict):
+            intent = ProfileQueryIntent(
+                attribute=resolved.get("attribute"),
+                qualifiers=tuple(
+                    (str(pair[0]), str(pair[1]))
+                    for pair in (resolved.get("qualifiers") or [])
+                    if isinstance(pair, (list, tuple)) and len(pair) == 2
+                ),
+                unsupported_context=resolved.get("unsupported_context"),
+            )
+        else:
+            intent = requested_profile_query(query.text or "")
         preferred_attribute = intent.attribute or self._preferred_attribute(query.text or "")
         if intent.unsupported_context:
             # The current profile projection cannot answer historical or
@@ -101,17 +122,156 @@ class PostgresProfileRecallRetriever:
                     )
             rows = (await session.execute(stmt)).all()
 
+            # KPERSONAL-01H: an empty contradiction table is never proof of
+            # conflict absence, and an open conflict for the requested
+            # predicate must always be disclosed. Scope the read to the
+            # attributes actually in play for this query.
+            conflict_attributes = {
+                str(row[0].attribute) for row in rows
+            }
+            if preferred_attribute:
+                conflict_attributes.add(str(preferred_attribute))
+            conflicts_by_attribute: dict[str, list] = {}
+            if conflict_attributes:
+                conflict_rows = (
+                    await session.execute(
+                        select(ContradictionEvent)
+                        .where(
+                            ContradictionEvent.tenant_id == tenant_uuid,
+                            ContradictionEvent.user_id == user_uuid,
+                            ContradictionEvent.attribute.in_(list(conflict_attributes)),
+                            ContradictionEvent.resolution_status.in_(("open", "deferred")),
+                        )
+                        .order_by(ContradictionEvent.created_at.desc())
+                    )
+                ).scalars().all()
+                for conflict_row in conflict_rows:
+                    conflicts_by_attribute.setdefault(
+                        str(conflict_row.attribute), []
+                    ).append(conflict_row)
+
+            # Committed evidence awaiting belief resolution is pending by
+            # definition. A failed or pending relational projection status
+            # for this predicate must downgrade the answer to incomplete.
+            pending_stmt = (
+                select(ProjectionStatus.event_id)
+                .join(MemoryEvent, MemoryEvent.event_id == ProjectionStatus.event_id)
+                .where(
+                    ProjectionStatus.target_store == PROFILE_PROJECTION_STORE,
+                    ProjectionStatus.status.in_((STATUS_PENDING, STATUS_FAILED)),
+                    MemoryEvent.tenant_id == tenant_uuid,
+                    MemoryEvent.user_id == user_uuid,
+                )
+                .limit(5)
+            )
+            if preferred_attribute:
+                pending_stmt = pending_stmt.where(
+                    func.lower(
+                        MemoryEvent.payload["metadata"]["custom"]["signal_semantics"][
+                            "attribute"
+                        ].astext
+                    )
+                    == str(preferred_attribute).casefold()
+                )
+            pending_ids = (
+                await session.execute(pending_stmt)
+            ).scalars().all()
+
+            # A committed profile-relevant event with no ProfileFact row and
+            # no terminal relational status is pending by definition — this
+            # closes the crash window between evidence persistence and
+            # projection (KPERSONAL-01H Correction C).
+            if preferred_attribute and not pending_ids:
+                fact_event_ids = select(ProfileFact.event_id).where(
+                    ProfileFact.tenant_id == tenant_uuid,
+                    ProfileFact.user_id == user_uuid,
+                )
+                terminal_status_event_ids = select(ProjectionStatus.event_id).where(
+                    ProjectionStatus.target_store == PROFILE_PROJECTION_STORE,
+                    ProjectionStatus.status.in_(
+                        ("completed", "conflict_recorded", "quarantined_uncertain")
+                    ),
+                )
+                unprojected_stmt = (
+                    select(MemoryEvent.event_id)
+                    .where(
+                        MemoryEvent.tenant_id == tenant_uuid,
+                        MemoryEvent.user_id == user_uuid,
+                        MemoryEvent.event_type == "memory_persisted",
+                        MemoryEvent.consent_state == "granted",
+                        MemoryEvent.event_id.not_in(fact_event_ids),
+                        MemoryEvent.event_id.not_in(terminal_status_event_ids),
+                        func.lower(
+                            MemoryEvent.payload["metadata"]["custom"][
+                                "signal_semantics"
+                            ]["attribute"].astext
+                        )
+                        == str(preferred_attribute).casefold(),
+                    )
+                    .limit(5)
+                )
+                unprojected_ids = (
+                    await session.execute(unprojected_stmt)
+                ).scalars().all()
+                pending_ids = list(pending_ids) + [
+                    value for value in unprojected_ids if value not in pending_ids
+                ]
+
+        conflict_disclosure: dict[str, dict[str, Any]] = {}
+        for attribute_key, conflict_list in conflicts_by_attribute.items():
+            payloads = [_conflict_consumer_payload(c) for c in conflict_list]
+            conflict_disclosure[attribute_key] = {
+                "contradiction_ids": [c["contradiction_id"] for c in payloads],
+                "conflicts": payloads,
+            }
+
         # Inspect one extra row before provenance filtering. Neither a full
         # bounded page nor discarded source mismatches establish exhaustion.
         candidates = [
-            self._entry(row, query, source_type, source_ref)
+            self._entry(row, query, source_type, source_ref,
+                        conflict_disclosure=conflict_disclosure)
             for row, source_type, source_ref in rows[:top_k]
             # A projection cannot override canonical event origin. Any
             # discrepancy is quarantined at the read boundary.
             if row.source_type == source_type and row.source_ref == source_ref
         ]
+
+        # When no active fact answers the predicate but durable open
+        # conflicts do, surface the attributable competing values explicitly.
+        # Each conflict-derived candidate carries CONFIRMED contradiction
+        # metadata so evidence sufficiency cannot certify a stale belief.
+        if not candidates and conflict_disclosure:
+            disclosed_attributes = (
+                [str(preferred_attribute)]
+                if preferred_attribute and str(preferred_attribute) in conflict_disclosure
+                else list(conflict_disclosure)
+            )
+            for attribute_key in disclosed_attributes:
+                disclosure = conflict_disclosure[attribute_key]
+                for payload in disclosure["conflicts"]:
+                    for value_item in payload["competing_values"]:
+                        if not value_item.get("value"):
+                            continue
+                        candidates.append(self._conflict_entry(
+                            query=query,
+                            attribute=attribute_key,
+                            value=str(value_item["value"]),
+                            payload=payload,
+                            disclosure=disclosure,
+                        ))
+
+        source_receipt: dict[str, Any] = {
+            "open_conflict_attributes": sorted(conflict_disclosure),
+        }
+        if pending_ids:
+            source_receipt["projection_pending"] = True
+            source_receipt["projection_pending_event_ids"] = [
+                str(value) for value in pending_ids
+            ]
         return RecallCandidateBatch(
-            candidates, complete=len(rows) <= top_k and len(candidates) == len(rows),
+            candidates,
+            complete=len(rows) <= top_k and len(candidates) == len(rows),
+            source_receipt=source_receipt,
         )
 
     @staticmethod
@@ -187,6 +347,8 @@ class PostgresProfileRecallRetriever:
         query: MemoryQuery,
         canonical_source_type: str | None = None,
         canonical_source_ref: str | None = None,
+        *,
+        conflict_disclosure: dict[str, dict[str, Any]] | None = None,
     ) -> MemoryEntry:
         value = row.value
         if isinstance(value, dict) and "value" in value:
@@ -200,13 +362,8 @@ class PostgresProfileRecallRetriever:
         )
         content = f"{row.attribute}: {rendered}"
         created_at = row.created_at or datetime.utcnow()
-        metadata = MemoryMetadata(
-            tenant_id=str(row.tenant_id),
-            user_id=str(row.user_id),
-            conversation_id=query.conversation_id,
-            session_id=getattr(query, "session_id", None),
-            source="postgres_profile_fact",
-            custom={
+        disclosure = (conflict_disclosure or {}).get(str(row.attribute))
+        custom = {
                 "source_store": "postgres",
                 "memory_class": "semantic",
                 "profile_fact_id": str(row.fact_id),
@@ -245,7 +402,28 @@ class PostgresProfileRecallRetriever:
                     "source_type": canonical_source_type,
                     "source_ref": canonical_source_ref,
                 },
-            },
+            }
+        if disclosure:
+            # An open durable conflict for this exact predicate is disclosed
+            # on every candidate that could otherwise certify the stale
+            # belief. Values and identity come from contradiction_event.
+            custom["profile_conflicts"] = disclosure["conflicts"]
+            custom["contradiction_ids"] = disclosure["contradiction_ids"]
+        metadata_kwargs: dict[str, Any] = {}
+        if disclosure:
+            metadata_kwargs = {
+                "contradiction_status": "confirmed",
+                "conflicting_evidence_ids": list(disclosure["contradiction_ids"]),
+                "contradiction_reason_codes": ["unresolved_profile_conflict"],
+            }
+        metadata = MemoryMetadata(
+            tenant_id=str(row.tenant_id),
+            user_id=str(row.user_id),
+            conversation_id=query.conversation_id,
+            session_id=getattr(query, "session_id", None),
+            source="postgres_profile_fact",
+            custom=custom,
+            **metadata_kwargs,
         )
         return MemoryEntry(
             id=str(row.fact_id),
@@ -264,6 +442,60 @@ class PostgresProfileRecallRetriever:
             confidence=float(row.confidence or 0.0),
             importance=7.0,
             metadata=metadata,
+        )
+
+    @staticmethod
+    def _conflict_entry(
+        *,
+        query: MemoryQuery,
+        attribute: str,
+        value: str,
+        payload: dict[str, Any],
+        disclosure: dict[str, Any],
+    ) -> MemoryEntry:
+        """Attribute conflict-derived candidate for an unanswered predicate.
+
+        Surfaced only when no active fact answers the requested attribute and
+        durable open conflicts exist. Carries the real competing value and
+        the contradiction identity so downstream evidence sufficiency returns
+        an explicit contradictory outcome instead of silently missing.
+        """
+        now = datetime.utcnow()
+        contradiction_id = str(payload.get("contradiction_id") or uuid.uuid4())
+        return MemoryEntry(
+            id=f"conflict:{contradiction_id}:{str(value).strip().casefold()[:48]}",
+            content=f"{attribute}: {value}",
+            memory_type=MemoryType.SEMANTIC,
+            namespace=MemoryNamespace.LONG_TERM,
+            timestamp=now,
+            created_at=now,
+            updated_at=now,
+            relevance=0.55,
+            confidence=1.0,
+            importance=7.0,
+            metadata=MemoryMetadata(
+                tenant_id=str(query.tenant_id),
+                user_id=str(query.user_id),
+                conversation_id=query.conversation_id,
+                session_id=getattr(query, "session_id", None),
+                source="postgres_profile_conflict",
+                contradiction_status="confirmed",
+                conflicting_evidence_ids=list(disclosure["contradiction_ids"]),
+                contradiction_reason_codes=["unresolved_profile_conflict"],
+                custom={
+                    "source_store": "postgres",
+                    "memory_class": "semantic",
+                    "record_type": "profile_conflict",
+                    "profile_fact_id": None,
+                    "event_id": None,
+                    "category": payload.get("category") or "preference",
+                    "attribute": attribute,
+                    "cardinality": payload.get("cardinality") or "singleton",
+                    "semantic_scope": {},
+                    "profile_conflicts": disclosure["conflicts"],
+                    "contradiction_ids": disclosure["contradiction_ids"],
+                },
+            ),
         )
 
 
