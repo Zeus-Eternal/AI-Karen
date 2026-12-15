@@ -37,6 +37,7 @@ from .belief_conflict import (
     CLAIM_PHASE_EVIDENCE_PERSISTED,
     CLAIM_PHASE_PROJECTION_COMMITTED,
     CLAIM_STALENESS_THRESHOLD_SECONDS,
+    STATUS_RESOLUTION_REJECTED,
     _conflict_consumer_payload,
     _normalize_slot_qualifiers,
     active_fact_ids_for_conflicts,
@@ -46,6 +47,7 @@ from .belief_conflict import (
     encode_resolution_claim,
     parse_resolution_claim,
     permitted_resolution_options,
+    record_profile_projection_status,
 )
 from .ledger_models import ContradictionEvent, ProfileFact
 
@@ -166,10 +168,23 @@ class PostgresBeliefConflictService:
         # BEL-08: an interrupted resolution (cancellation, process death,
         # disconnect, restart) can strand a durable claim. Before failing
         # closed on a claim, recover provably stale ones by inspecting the
-        # durable canonical outcomes — never by age alone. Runs before any
-        # row lock is taken so a live in-flight resolution is never raced.
+        # durable canonical outcomes — never by age alone.
+        #
+        # BEL-08 residual: recovery is caller-triggered, so exact ownership
+        # is authenticated BEFORE any recovery activity. Possession of a
+        # contradiction id inside the tenant must never authorize
+        # releasing, finalizing or replaying another user's conflict. The
+        # pre-check below is read-only; user_id on a conflict row is
+        # immutable, so the ownership decision cannot go stale. Trusted
+        # tenant-wide maintenance recovery stays a separately invoked
+        # authority (recover_interrupted_resolution_claims with no user
+        # scope); it is never reachable from this consumer path.
         await self._recover_stale_claim_if_needed(
-            tenant_id=tenant_id, contradiction_uuid=contradiction_uuid,
+            tenant_id=tenant_id,
+            tenant_uuid=tenant_uuid,
+            user_uuid=user_uuid,
+            actor=actor,
+            contradiction_uuid=contradiction_uuid,
         )
 
         # Phase 1: validate identity, ownership and cardinality permission.
@@ -456,6 +471,22 @@ class PostgresBeliefConflictService:
             # authority using the dedicated authenticated profile-correction
             # ingress shape, bound to this conflict's category, cardinality
             # and slot qualifiers — never a hardcoded preference singleton.
+            #
+            # BEL-07/08 residual: the claim-bound resolution intent is
+            # persisted ATOMICALLY WITH the evidence. If this guarded
+            # projection is later refused (stale revision, lost claim) or
+            # interrupted, the correction carries its original authorization
+            # and expected revision, and the ordinary pending-replay path
+            # refuses it: a rejected or unresolved correction must never
+            # acquire greater mutation authority through recovery than it
+            # possessed during its original execution.
+            resolution_binding = {
+                "contradiction_id": str(contradiction_uuid),
+                "claim_token": claim_token,
+                "decision": "correct_to",
+                "actor": actor,
+                "expected_active_fact_id": str(snapshot["active_fact_id"]),
+            }
             vault = await self._vault_for_tenant(tenant_id)
             entry = self._correction_entry(
                 tenant_id=tenant_id,
@@ -468,6 +499,7 @@ class PostgresBeliefConflictService:
                 source_conversation_id=source_conversation_id,
                 session_id=session_id,
                 request_id=request_id,
+                resolution_binding=resolution_binding,
             )
             from ai_karen_engine.core.memory.protocols import VaultContext
 
@@ -505,6 +537,16 @@ class PostgresBeliefConflictService:
                 mutation_guard=guard,
             )
             if result.get("outcome") != "replayed":
+                # The guarded projection was refused or failed before any
+                # belief change. Mark the claim-bound correction terminally
+                # non-promotable so no later generic replay can promote it
+                # without its original guard (BEL-07/08). The immutable
+                # evidence ledger row stays intact for review.
+                await self._record_correction_rejected(
+                    tenant_id=tenant_id,
+                    event_id=event_id,
+                    reason=str(result.get("reason") or result.get("outcome") or ""),
+                )
                 raise self._mutation_outcome_error(result)
             # Same postcondition discipline as confirm_incoming: the
             # correction event must now be the current projection of this
@@ -874,7 +916,7 @@ class PostgresBeliefConflictService:
         if outcome == "mutation_rejected":
             # Pre-mutation rejection by the canonical projection lane:
             # stale expected revision, lost claim, closed conflict or scope
-            # mismatch. No belief changed and the claim is released above.
+                       # mismatch. No belief changed and the claim is released above.
             return BeliefConflictResolutionError(
                 str(result.get("reason") or "mutation_rejected")
             )
@@ -925,24 +967,43 @@ class PostgresBeliefConflictService:
             row.resolution_note = encode_resolution_claim(claim)
 
     async def _recover_stale_claim_if_needed(
-        self, *, tenant_id: str, contradiction_uuid: uuid.UUID,
+        self, *, tenant_id: str, tenant_uuid: uuid.UUID, user_uuid: uuid.UUID,
+        actor: str, contradiction_uuid: uuid.UUID,
     ) -> None:
-        """Recover an interrupted claim when it is provably stale (BEL-08).
+        """Owner-authenticated pre-flight recovery of a stale claim (BEL-08).
 
-        Reads the claim without locks first; only a stale claim (older than
+        Caller-triggered recovery authenticates exact ownership BEFORE any
+        recovery activity: the row must belong to the requesting tenant and
+        the requesting user must be the conflict owner. A same-tenant
+        non-owner (or a foreign tenant) is rejected without triggering
+        recovery and without disclosing anything beyond the ordinary
+        conflict_not_found the caller would receive anyway. Reads the claim
+        without locks; only a stale claim (older than
         CLAIM_STALENESS_THRESHOLD_SECONDS, or an unageable legacy payload)
         triggers the canonical recovery authority, which inspects durable
         outcomes before finalizing or releasing. A fresh claim may still be
         owned by a live resolution and is never raced.
         """
         async with async_transaction_scope(tenant_id=tenant_id) as session:
-            note = (
+            owner_row = (
                 await session.execute(
-                    select(ContradictionEvent.resolution_note)
-                    .where(ContradictionEvent.contradiction_id == contradiction_uuid)
+                    select(ContradictionEvent)
+                    .where(
+                        ContradictionEvent.contradiction_id == contradiction_uuid
+                    )
                     .limit(1)
                 )
             ).scalar_one_or_none()
+            note = getattr(owner_row, "resolution_note", None) if owner_row else None
+        # Authenticate ownership before recovery begins. A missing row is
+        # left to the caller's Phase-1 validation (conflict_not_found).
+        if (
+            owner_row is None
+            or owner_row.tenant_id != tenant_uuid
+            or owner_row.user_id != user_uuid
+            or actor != str(user_uuid)
+        ):
+            return
         claim = parse_resolution_claim(note)
         if claim is None:
             return
@@ -955,13 +1016,39 @@ class PostgresBeliefConflictService:
             return
         from .belief_recovery import recover_interrupted_resolution_claims
 
+        # Owner scope is enforced through the recovery call itself: the
+        # consumer path may never trigger tenant-wide recovery.
         await recover_interrupted_resolution_claims(
             tenant_id=tenant_id,
+            user_id=str(user_uuid),
             contradiction_id=str(contradiction_uuid),
+            projector=self._projector,
             min_claim_age_seconds=(
                 0.0 if age is None else CLAIM_STALENESS_THRESHOLD_SECONDS
             ),
         )
+
+    async def _record_correction_rejected(
+        self, *, tenant_id: str, event_id: str, reason: str,
+    ) -> None:
+        """Mark a claim-bound correction terminally non-promotable.
+
+        Evidence preservation is distinct from permission to promote: the
+        committed event and assertion rows stay immutable and reviewable,
+        while the profile-projection lane records a terminal resolution
+        rejection so neither the pending-replay authority nor historical
+        reconciliation can later project this correction without the guard
+        of its original resolution claim.
+        """
+        async with async_transaction_scope(tenant_id=tenant_id) as session:
+            await record_profile_projection_status(
+                session,
+                event_uuid=uuid.UUID(event_id),
+                status=STATUS_RESOLUTION_REJECTED,
+                last_error=(
+                    f"resolution_rejected:{reason}" if reason else "resolution_rejected"
+                ),
+            )
 
     @staticmethod
     def _slot_matches(row: ContradictionEvent, fact: ProfileFact) -> bool:
@@ -1015,6 +1102,7 @@ class PostgresBeliefConflictService:
         source_conversation_id: str | None,
         session_id: str | None,
         request_id: str | None,
+        resolution_binding: dict[str, Any] | None = None,
     ) -> MemoryEntry:
         """Authenticated profile-correction ingress for a user-owned decision.
 
@@ -1025,6 +1113,15 @@ class PostgresBeliefConflictService:
         describes — never a hardcoded preference/singleton. A semantic
         ``scope`` qualifier rides in ``signal_semantics`` only, so the
         access-scope ``scope: user`` at top level is not clobbered.
+
+        ``resolution_binding`` (BEL-07/08) persists the claim-bound
+        resolution intent atomically with the evidence: contradiction
+        identity, claim token, decision, actor and the claim-bound expected
+        active revision. The generic pending-replay authority refuses
+        claim-bound events, so a rejected, stale or interrupted correction
+        can only ever be projected through recovery carrying its original
+        mutation guard — never with greater authority than it originally
+        possessed.
         """
         resolved_category = str(category or "preference").strip().casefold() or "preference"
         resolved_cardinality = (
@@ -1075,6 +1172,11 @@ class PostgresBeliefConflictService:
                     "cardinality": resolved_cardinality,
                     **flattened_qualifiers,
                     "signal_semantics": semantics,
+                    **(
+                        {"resolution_binding": dict(resolution_binding)}
+                        if resolution_binding is not None
+                        else {}
+                    ),
                 },
             ),
         )

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -225,10 +226,26 @@ def test_keep_selected_members_is_unavailable():
 @pytest.mark.asyncio
 async def test_claimed_conflict_rejects_new_resolution(monkeypatch):
     tenant_id, user_id = uuid.uuid4(), uuid.uuid4()
+    # BEL-08 caller migration: the resolve path now owner-authenticates a
+    # pre-flight recovery of provably stale claims before rejecting. A
+    # legacy unageable note (``__claim__:deadbeef``) is treated as
+    # inspect-and-release and handed to the recovery authority instead of
+    # an immediate rejection; that behavior is proven on real PostgreSQL
+    # in test_live_belief_resolution_integrity.py. This unit proof keeps
+    # the consumer-facing contract: a LIVE (fresh, structured) claim is
+    # never raced — the pre-flight skips it and Phase 1 still rejects a
+    # competing resolution with resolution_in_progress.
     row = _row(
         tenant_id=tenant_id,
         user_id=user_id,
-        resolution_note="__claim__:deadbeef",
+        resolution_note=encode_resolution_claim({
+            "v": 1,
+            "token": "liveclaim0001",
+            "actor": str(user_id),
+            "decision": "confirm_incoming",
+            "claimed_at": datetime.utcnow().isoformat(),
+            "phase": "claimed",
+        }),
         resolution_decision="confirm_incoming",
     )
 
