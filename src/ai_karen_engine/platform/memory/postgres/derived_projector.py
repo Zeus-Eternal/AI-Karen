@@ -16,6 +16,7 @@ from typing import Any
 from sqlalchemy import select, text
 
 from ai_karen_engine.core.memory.belief_resolution import (
+    BeliefResolutionReason,
     ProfileProjectionEvidence,
     resolve_profile_projection,
     is_trusted_profile_correction,
@@ -24,6 +25,7 @@ from ai_karen_engine.core.memory.semantic_contract import (
     AssertionModality,
     FactCardinality,
     MemoryOperation,
+    PROFILE_PROJECTION_QUALIFIERS,
     merge_memory_metadata,
     profile_projection_key,
     profile_projection_slot,
@@ -38,6 +40,14 @@ from ai_karen_engine.core.memory.user_state_lifecycle import (
 )
 from ai_karen_engine.persistence.postgres.transactions import async_transaction_scope
 
+from .belief_conflict import (
+    STATUS_COMPLETED,
+    STATUS_FAILED,
+    STATUS_QUARANTINED_UNCERTAIN,
+    close_conflicts_for_slot,
+    record_belief_conflict,
+    record_profile_projection_status,
+)
 from .ledger_models import (
     MemoryAssertion,
     MemoryEpisode,
@@ -74,6 +84,7 @@ class PostgresDerivedMemoryProjector:
         source_ref: str | None,
         metadata: dict[str, Any] | None = None,
         project_episode_state: bool = False,
+        trust_source_type: str | None = None,
     ) -> dict[str, bool]:
         tenant_uuid = uuid.UUID(str(tenant_id))
         user_uuid = uuid.UUID(str(user_id))
@@ -87,11 +98,13 @@ class PostgresDerivedMemoryProjector:
             tenant_uuid=tenant_uuid,
             user_uuid=user_uuid,
             event_uuid=event_uuid,
+            memory_id=memory_id,
             signal=signal,
             confidence=confidence,
             source_type=source_type,
             source_ref=source_ref,
             metadata=merged,
+            trust_source_type=trust_source_type,
         )
 
         event_data = {
@@ -151,11 +164,13 @@ class PostgresDerivedMemoryProjector:
         tenant_uuid: uuid.UUID,
         user_uuid: uuid.UUID,
         event_uuid: uuid.UUID,
+        memory_id: str,
         signal: MemorySignal,
         confidence: float,
         source_type: str,
         source_ref: str | None,
         metadata: dict[str, Any],
+        trust_source_type: str | None = None,
     ) -> None:
         async with async_transaction_scope(tenant_id=str(tenant_uuid)) as session:
             await self._project_episode(
@@ -173,11 +188,13 @@ class PostgresDerivedMemoryProjector:
                     tenant_uuid=tenant_uuid,
                     user_uuid=user_uuid,
                     event_uuid=event_uuid,
+                    memory_id=memory_id,
                     signal=signal,
                     confidence=confidence,
                     source_type=source_type,
                     source_ref=source_ref,
                     metadata=metadata,
+                    trust_source_type=trust_source_type,
                 )
 
             if signal.signal_type == "goal":
@@ -340,11 +357,13 @@ class PostgresDerivedMemoryProjector:
         tenant_uuid: uuid.UUID,
         user_uuid: uuid.UUID,
         event_uuid: uuid.UUID,
+        memory_id: str,
         signal: MemorySignal,
         confidence: float,
         source_type: str,
         source_ref: str | None,
         metadata: dict[str, Any],
+        trust_source_type: str | None = None,
     ) -> None:
         # Row locks cannot serialize the first insert when no current row
         # exists. Lock the tenant/user/category/attribute projection lane for
@@ -399,6 +418,13 @@ class PostgresDerivedMemoryProjector:
         ):
             if metadata.get(key) is not None:
                 value[key] = metadata.get(key)
+        # Access-scope annotations are not semantic qualifiers. A "scope"
+        # value of "user"/"global" describes where the assertion may be used,
+        # not which belief slot it belongs to; leaving it in the projected
+        # value would split one predicate into inconsistent slots purely on
+        # classifier annotation variance (KPERSONAL-01H).
+        if str(value.get("scope") or "").strip().casefold() in {"user", "global"}:
+            value.pop("scope", None)
         if signal.keywords:
             value["keywords"] = list(signal.keywords)
         if signal.entities:
@@ -475,8 +501,12 @@ class PostgresDerivedMemoryProjector:
             incoming_evidence, existing_evidence,
             # Corrections must be identified by the canonical classifier on
             # direct user input, never by runtime metadata or recency.
+            # trust_source_type is reserved for the governed conflict
+            # resolution service (owner-confirmed evidence replay) and only
+            # feeds this gate: the projection's persisted provenance stays
+            # the canonical committed event's source type.
             explicit_correction=is_trusted_profile_correction(
-                source_type=source_type,
+                source_type=trust_source_type or source_type,
                 signal_metadata=signal.metadata,
                 merged_metadata=metadata,
             ),
@@ -486,6 +516,46 @@ class PostgresDerivedMemoryProjector:
             # Never silently promote disputed or tentative evidence into the
             # current profile view. Retrieval keeps seeing the last supported
             # value, while the new evidence remains available for review.
+            #
+            # KPERSONAL-01H Correction A: the operation is not the reason.
+            # Only UNRESOLVED_CONFLICT between eligible asserted values is a
+            # durable belief conflict. Uncertain, hypothetical, quoted or
+            # otherwise non-asserted evidence stays reviewable in the ledger
+            # without manufacturing a contradiction record.
+            if resolution.reason is BeliefResolutionReason.UNRESOLVED_CONFLICT:
+                try:
+                    await record_belief_conflict(
+                        session,
+                        tenant_uuid=tenant_uuid,
+                        user_uuid=user_uuid,
+                        event_uuid=event_uuid,
+                        incoming_assertion_id=uuid.UUID(str(memory_id)),
+                        incoming_value=incoming_value,
+                        incoming_text=signal.text,
+                        incoming_confidence=confidence,
+                        category=category,
+                        attribute=attribute,
+                        slot_qualifiers=self._slot_qualifiers(value),
+                        cardinality=cardinality.value,
+                        conflict_reason=resolution.reason.value,
+                        active_fact=current,
+                    )
+                except ValueError:
+                    # A malformed assertion identity cannot manufacture a
+                    # conflict row. The projection lane records the failure
+                    # durably so recovery and reconciliation can observe it.
+                    await record_profile_projection_status(
+                        session,
+                        event_uuid=event_uuid,
+                        status=STATUS_FAILED,
+                        last_error="conflict_invalid_assertion_identity",
+                    )
+            else:
+                await record_profile_projection_status(
+                    session,
+                    event_uuid=event_uuid,
+                    status=STATUS_QUARANTINED_UNCERTAIN,
+                )
             return
         if resolution.operation not in {
             MemoryOperation.CREATE, MemoryOperation.REINFORCE,
@@ -539,6 +609,45 @@ class PostgresDerivedMemoryProjector:
                 supersedes=supersedes,
             )
         )
+        if resolution.operation is MemoryOperation.SUPERSEDE:
+            # An ordinary trusted chat correction reconciles affected open
+            # conflicts for this slot: the disagreement they recorded described
+            # the superseded belief. Ledger evidence stays immutable; only the
+            # conflict lifecycle state advances with durable provenance.
+            await close_conflicts_for_slot(
+                session,
+                tenant_uuid=tenant_uuid,
+                user_uuid=user_uuid,
+                category=category,
+                attribute=attribute,
+                slot_qualifiers=self._slot_qualifiers(value),
+                cardinality=cardinality.value,
+                resolution_decision="superseded_by_correction",
+                resolution_event_uuid=event_uuid,
+                resolution_note="belief superseded by trusted explicit correction",
+            )
+        await record_profile_projection_status(
+            session,
+            event_uuid=event_uuid,
+            status=STATUS_COMPLETED,
+        )
+
+    @staticmethod
+    def _slot_qualifiers(value: dict[str, Any]) -> dict[str, str]:
+        """Canonical slot qualifier identity from a projected profile value.
+
+        Access-scope annotations ("user", "global") are not semantic
+        qualifiers and must not partition conflict identity: the same
+        predicate is one belief slot regardless of how the classifier
+        annotated access scope on individual events.
+        """
+        return {
+            name: str(value[name])
+            for name in PROFILE_PROJECTION_QUALIFIERS
+            if value.get(name) is not None
+            and str(value[name]).strip()
+            and str(value[name]).strip().casefold() not in {"user", "global"}
+        }
 
     @staticmethod
     def _profile_projection_lock_id(
