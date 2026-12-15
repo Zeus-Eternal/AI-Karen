@@ -23,6 +23,7 @@ from typing import Any
 
 from sqlalchemy import select
 
+from ai_karen_engine.core.memory.semantic_contract import profile_projection_slot
 from ai_karen_engine.core.memory.types import (
     MemoryEntry,
     MemoryMetadata,
@@ -32,14 +33,22 @@ from ai_karen_engine.core.memory.types import (
 from ai_karen_engine.persistence.postgres.transactions import async_transaction_scope
 
 from .belief_conflict import (
+    CLAIM_NOTE_PREFIX,
+    _conflict_consumer_payload,
+    _normalize_slot_qualifiers,
+    active_fact_ids_for_conflicts,
     close_conflicts_for_slot,
+    eligible_competing_items,
     permitted_resolution_options,
 )
 from .ledger_models import ContradictionEvent, ProfileFact
 
+# "keep_selected_members" is intentionally absent: no verified path proves
+# excluded set members left the belief, so the decision is unavailable
+# (fail-closed) rather than simulated. See permitted_resolution_options.
 RESOLUTION_DECISIONS = frozenset({
     "confirm_incoming", "retain_existing", "reject_incoming",
-    "correct_to", "defer", "keep_selected_members",
+    "correct_to", "defer",
 })
 
 
@@ -83,12 +92,22 @@ class PostgresBeliefConflictService:
                         ).order_by(ContradictionEvent.created_at.desc())
                     )
                 ).scalars().all()
-                grouped: dict[str, list[dict[str, Any]]] = {}
-                from .belief_conflict import _conflict_consumer_payload
-
+                # BEL-06: snapshot values are re-filtered against current
+                # consent/validity; BEL-04: expose the active fact revision
+                # consumers must bind when resolving.
+                eligible = await eligible_competing_items(session, rows)
+                fact_ids = await active_fact_ids_for_conflicts(session, rows)
+                grouped = {}
                 for row in rows:
+                    items = eligible.get(str(row.contradiction_id)) or []
+                    if not items:
+                        continue
                     grouped.setdefault(row.attribute, []).append(
-                        _conflict_consumer_payload(row)
+                        _conflict_consumer_payload(
+                            row,
+                            competing_items=items,
+                            active_fact_id=fact_ids.get(str(row.contradiction_id)),
+                        )
                     )
         conflicts = [
             conflict
@@ -121,11 +140,13 @@ class PostgresBeliefConflictService:
     ) -> dict[str, Any]:
         """Apply one governed resolution decision to one actual conflict row.
 
-        Phase discipline prevents self-deadlock: the validation transaction
-        releases its row lock before any nested replay or close transaction
-        re-acquires it. Every mutating phase re-validates the conflict state
-        under its own row lock, so concurrent or replayed resolutions fail
-        closed instead of racing.
+        Belief-mutating decisions first durably *claim* the conflict row
+        under its lock (identity, ownership, slot-bound expected revision),
+        then mutate, prove the postcondition against the projected fact,
+        and finalize — all keyed by the claim token. A concurrent or
+        replayed resolution observes the claim (or the resolved row) and
+        fails closed; a failed mutation releases the claim so the conflict
+        returns to its prior open/deferred state without a false receipt.
         """
         if decision not in RESOLUTION_DECISIONS:
             raise BeliefConflictResolutionError("unsupported_resolution_decision")
@@ -156,6 +177,8 @@ class PostgresBeliefConflictService:
                 raise BeliefConflictResolutionError("resolution_not_owner")
             if row.resolution_status == "resolved":
                 raise BeliefConflictResolutionError("conflict_already_resolved")
+            if self._claim_token(row) is not None:
+                raise BeliefConflictResolutionError("resolution_in_progress")
             if decision not in permitted_resolution_options(row.cardinality):
                 raise BeliefConflictResolutionError(
                     "resolution_decision_not_permitted_for_cardinality"
@@ -170,7 +193,7 @@ class PostgresBeliefConflictService:
 
         # Phase 2: belief-mutating decisions replay through the canonical
         # projection path in their own transactions (no outer lock held).
-        if decision in ("confirm_incoming", "correct_to", "keep_selected_members"):
+        if decision in ("confirm_incoming", "correct_to"):
             return await self._resolve_belief_mutation(
                 tenant_id=tenant_id, user_id=user_id,
                 tenant_uuid=tenant_uuid, user_uuid=user_uuid,
@@ -199,6 +222,8 @@ class PostgresBeliefConflictService:
                 raise BeliefConflictResolutionError("conflict_not_found")
             if row.resolution_status == "resolved":
                 raise BeliefConflictResolutionError("conflict_already_resolved")
+            if self._claim_token(row) is not None:
+                raise BeliefConflictResolutionError("resolution_in_progress")
             if decision == "defer":
                 row.resolution_status = "deferred"
                 row.resolution_decision = "defer"
@@ -206,7 +231,7 @@ class PostgresBeliefConflictService:
                 row.resolution_note = self._note(resolution_note)
                 return self._receipt(row, outcome="deferred")
             if decision in ("retain_existing", "reject_incoming"):
-                await self._verify_expected_revision(
+                active_fact = await self._verify_expected_revision(
                     session, row=row,
                     expected_active_fact_id=expected_active_fact_id,
                 )
@@ -215,7 +240,10 @@ class PostgresBeliefConflictService:
                 row.resolved_at = datetime.utcnow()
                 row.resolved_by = actor
                 row.resolution_note = self._note(resolution_note)
-                return self._receipt(row, outcome="resolved", belief_changed=False)
+                return self._receipt(
+                    row, outcome="resolved", belief_changed=False,
+                    active_fact_id=str(active_fact.fact_id),
+                )
 
         raise BeliefConflictResolutionError("unsupported_resolution_decision")
 
@@ -240,36 +268,85 @@ class PostgresBeliefConflictService:
         session_id: str | None,
         request_id: str | None,
     ) -> dict[str, Any]:
-        """Belief-mutating decisions run outside the validation transaction.
+        """Claim, mutate, verify, finalize — with claim release on failure.
 
-        Every phase runs its own short transaction; the conflict row is
-        re-validated under its row lock in the final close phase, so replayed
-        or concurrent resolutions fail closed.
+        The durable claim (conflict row lock + claim token) makes the
+        validate→mutate→close sequence atomic against every other resolver:
+        a second resolution observes the claim and fails closed. If the
+        mutation or its postcondition proof fails, the claim is released
+        and the conflict returns to its prior open/deferred state; no
+        receipt is ever issued for a belief change that was not proven.
         """
+        # selected_assertion_ids is accepted for API compatibility; the
+        # keep_selected_members decision is unavailable (see
+        # RESOLUTION_DECISIONS), so it is never consumed here.
+        _ = selected_assertion_ids
+        claim_token = uuid.uuid4().hex
+        snapshot = await self._claim_resolution(
+            tenant_id=tenant_id,
+            tenant_uuid=tenant_uuid,
+            user_uuid=user_uuid,
+            contradiction_uuid=contradiction_uuid,
+            decision=decision,
+            actor=actor,
+            expected_active_fact_id=expected_active_fact_id,
+            claim_token=claim_token,
+        )
+        try:
+            return await self._apply_belief_mutation(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                tenant_uuid=tenant_uuid,
+                user_uuid=user_uuid,
+                contradiction_uuid=contradiction_uuid,
+                decision=decision,
+                actor=actor,
+                snapshot=snapshot,
+                claim_token=claim_token,
+                corrected_value=corrected_value,
+                expected_active_fact_id=expected_active_fact_id,
+                resolution_note=resolution_note,
+                source_conversation_id=source_conversation_id,
+                session_id=session_id,
+                request_id=request_id,
+            )
+        except Exception:
+            try:
+                await self._release_claim(
+                    tenant_id=tenant_id,
+                    contradiction_uuid=contradiction_uuid,
+                    claim_token=claim_token,
+                )
+            except Exception:  # noqa: BLE001 - original failure is the outcome
+                pass
+            raise
+
+    async def _apply_belief_mutation(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str,
+        tenant_uuid: uuid.UUID,
+        user_uuid: uuid.UUID,
+        contradiction_uuid: uuid.UUID,
+        decision: str,
+        actor: str,
+        snapshot: dict[str, Any],
+        claim_token: str,
+        corrected_value: str | None,
+        expected_active_fact_id: str | None,
+        resolution_note: str | None,
+        source_conversation_id: str | None,
+        session_id: str | None,
+        request_id: str | None,
+    ) -> dict[str, Any]:
         from .belief_recovery import replay_profile_projection_for_event
 
-        # Load the conflict snapshot for the mutation phase and bind the
-        # expected active revision before any belief mutation.
-        async with async_transaction_scope(tenant_id=tenant_id) as session:
-            row = (
-                await session.execute(
-                    select(ContradictionEvent)
-                    .where(ContradictionEvent.contradiction_id == contradiction_uuid)
-                )
-            ).scalar_one_or_none()
-            if row is None or row.tenant_id != tenant_uuid or row.user_id != user_uuid:
-                raise BeliefConflictResolutionError("conflict_not_found")
-            if row.resolution_status == "resolved":
-                raise BeliefConflictResolutionError("conflict_already_resolved")
-            await self._verify_expected_revision(
-                session, row=row,
-                expected_active_fact_id=expected_active_fact_id,
-            )
-            attribute = str(row.attribute)
-            category = str(row.category or "preference")
-            slot_qualifiers = dict(row.slot_qualifiers or {})
-            cardinality = row.cardinality
-            competing_assertions = list(row.competing_assertions or [])
+        attribute = str(snapshot["attribute"])
+        category = str(snapshot["category"])
+        slot_qualifiers = dict(snapshot["slot_qualifiers"])
+        cardinality = snapshot["cardinality"]
+        incoming = snapshot["incoming"]
 
         if decision == "confirm_incoming":
             if not incoming or not incoming.get("event_id"):
@@ -293,30 +370,23 @@ class PostgresBeliefConflictService:
                 raise BeliefConflictResolutionError(
                     f"belief_projection_failed:{result.get('outcome')}"
                 )
-            incoming_value = str(incoming.get("value") or "").strip().casefold()
+            # "replayed" only proves the projector ran; it may have
+            # quarantined again. Prove the belief actually changed to this
+            # event's projection of exactly this slot, superseding the
+            # revision bound at claim time.
             async with async_transaction_scope(tenant_id=tenant_id) as session:
-                promoted = (
-                    await session.execute(
-                        select(ProfileFact)
-                        .where(
-                            ProfileFact.tenant_id == tenant_uuid,
-                            ProfileFact.user_id == user_uuid,
-                            ProfileFact.attribute == attribute,
-                            ProfileFact.valid_to.is_(None),
-                        )
-                        .order_by(ProfileFact.updated_at.desc())
-                        .limit(1)
-                    )
-                ).scalar_one_or_none()
-                promoted_value = str(
-                    (promoted.value or {}).get("value") or ""
-                ).strip().casefold()
-                # Fail closed: a replay that did not actually change the
-                # active belief must never be reported as durable resolution.
-                if promoted is None or promoted_value != incoming_value:
-                    raise BeliefConflictResolutionError(
-                        "belief_promotion_not_confirmed"
-                    )
+                promoted = await self._verify_promoted_fact(
+                    session,
+                    tenant_uuid=tenant_uuid,
+                    user_uuid=user_uuid,
+                    category=category,
+                    attribute=attribute,
+                    event_uuid=uuid.UUID(str(incoming["event_id"])),
+                    expected_value=str(incoming.get("value") or ""),
+                    slot_qualifiers=slot_qualifiers,
+                    cardinality=cardinality,
+                    expected_supersedes=str(expected_active_fact_id),
+                )
             return await self._close_with_receipt(
                 tenant_id=tenant_id, tenant_uuid=tenant_uuid,
                 user_uuid=user_uuid, contradiction_uuid=contradiction_uuid,
@@ -327,6 +397,8 @@ class PostgresBeliefConflictService:
                 resolution_note=resolution_note,
                 default_note="incoming value confirmed by owner",
                 belief_changed=True,
+                claim_token=claim_token,
+                active_fact_id=str(promoted.fact_id),
                 extra={
                     "confirmed_event_id": str(incoming["event_id"]),
                     "projection": {
@@ -341,12 +413,16 @@ class PostgresBeliefConflictService:
                 raise BeliefConflictResolutionError("invalid_corrected_value")
             # Persist the owner's correction through NeuroVault mutation
             # authority using the dedicated authenticated profile-correction
-            # ingress shape.
+            # ingress shape, bound to this conflict's category, cardinality
+            # and slot qualifiers — never a hardcoded preference singleton.
             vault = await self._vault_for_tenant(tenant_id)
             entry = self._correction_entry(
                 tenant_id=tenant_id,
                 user_id=user_id,
                 attribute=attribute,
+                category=category,
+                cardinality=cardinality,
+                slot_qualifiers=slot_qualifiers,
                 value=value,
                 source_conversation_id=source_conversation_id,
                 session_id=session_id,
@@ -380,6 +456,22 @@ class PostgresBeliefConflictService:
                 raise BeliefConflictResolutionError(
                     f"belief_projection_failed:{result.get('outcome')}"
                 )
+            # Same postcondition discipline as confirm_incoming: the
+            # correction event must now be the current projection of this
+            # exact slot, superseding the revision bound at claim time.
+            async with async_transaction_scope(tenant_id=tenant_id) as session:
+                corrected_fact = await self._verify_promoted_fact(
+                    session,
+                    tenant_uuid=tenant_uuid,
+                    user_uuid=user_uuid,
+                    category=category,
+                    attribute=attribute,
+                    event_uuid=uuid.UUID(event_id),
+                    expected_value=value,
+                    slot_qualifiers=slot_qualifiers,
+                    cardinality=cardinality,
+                    expected_supersedes=str(expected_active_fact_id),
+                )
             return await self._close_with_receipt(
                 tenant_id=tenant_id, tenant_uuid=tenant_uuid,
                 user_uuid=user_uuid, contradiction_uuid=contradiction_uuid,
@@ -390,6 +482,8 @@ class PostgresBeliefConflictService:
                 resolution_note=resolution_note,
                 default_note=f"belief corrected to {value} by owner",
                 belief_changed=True,
+                claim_token=claim_token,
+                active_fact_id=str(corrected_fact.fact_id),
                 extra={
                     "correction_event_id": event_id,
                     "corrected_value": value,
@@ -399,59 +493,97 @@ class PostgresBeliefConflictService:
                 },
             )
 
-        # decision == "keep_selected_members"
-        if str(cardinality or "").casefold() != "set":
-            raise BeliefConflictResolutionError(
-                "multi_value_requires_set_cardinality"
-            )
-        selected = {
-            str(item) for item in (selected_assertion_ids or []) if str(item).strip()
-        }
-        if not selected:
-            raise BeliefConflictResolutionError("no_members_selected")
-        available = {
-            str(item.get("assertion_id")): item
-            for item in competing_assertions
-            if isinstance(item, dict) and item.get("assertion_id")
-        }
-        if selected - set(available):
-            raise BeliefConflictResolutionError(
-                "selected_members_not_in_conflict"
-            )
-        replayed_events: list[str] = []
-        for assertion_id, item in available.items():
-            if assertion_id not in selected:
-                continue
-            event_id = str(item.get("event_id") or "")
-            if not event_id:
-                raise BeliefConflictResolutionError(
-                    "selected_member_missing_provenance"
+        raise BeliefConflictResolutionError("unsupported_resolution_decision")
+
+    async def _claim_resolution(
+        self,
+        *,
+        tenant_id: str,
+        tenant_uuid: uuid.UUID,
+        user_uuid: uuid.UUID,
+        contradiction_uuid: uuid.UUID,
+        decision: str,
+        actor: str,
+        expected_active_fact_id: str | None,
+        claim_token: str,
+    ) -> dict[str, Any]:
+        """Atomically validate and claim the conflict for one resolution.
+
+        Runs entirely under the conflict row lock: identity, ownership,
+        unclaimed state, cardinality permission and the slot-bound expected
+        revision are all re-validated here, then the claim token is written
+        in the same transaction. Concurrent resolvers block on the row lock
+        and then observe either the claim or the resolved row.
+        """
+        async with async_transaction_scope(tenant_id=tenant_id) as session:
+            row = (
+                await session.execute(
+                    select(ContradictionEvent)
+                    .where(ContradictionEvent.contradiction_id == contradiction_uuid)
+                    .with_for_update()
                 )
-            result = await replay_profile_projection_for_event(
-                self._projector,
-                tenant_id=tenant_id,
-                user_id=user_id,
-                event_id=event_id,
-            )
-            if result.get("outcome") != "replayed":
+            ).scalar_one_or_none()
+            if row is None or row.tenant_id != tenant_uuid or row.user_id != user_uuid:
+                raise BeliefConflictResolutionError("conflict_not_found")
+            if actor != str(user_uuid):
+                raise BeliefConflictResolutionError("resolution_not_owner")
+            if row.resolution_status == "resolved":
+                raise BeliefConflictResolutionError("conflict_already_resolved")
+            if self._claim_token(row) is not None:
+                raise BeliefConflictResolutionError("resolution_in_progress")
+            if decision not in permitted_resolution_options(row.cardinality):
                 raise BeliefConflictResolutionError(
-                    f"belief_projection_failed:{result.get('outcome')}"
+                    "resolution_decision_not_permitted_for_cardinality"
                 )
-            replayed_events.append(event_id)
-        return await self._close_with_receipt(
-            tenant_id=tenant_id, tenant_uuid=tenant_uuid,
-            user_uuid=user_uuid, contradiction_uuid=contradiction_uuid,
-            decision=decision, actor=actor,
-            category=category, attribute=attribute,
-            slot_qualifiers=slot_qualifiers, cardinality=cardinality,
-            resolution_event_uuid=(
-                uuid.UUID(replayed_events[0]) if replayed_events else None
-            ),
-            resolution_note=resolution_note,
-            default_note=f"kept selected set members: {sorted(selected)!r}",
-            belief_changed=True,
-            extra={"kept_member_events": replayed_events},
-        )
+            active_fact = await self._verify_expected_revision(
+                session, row=row,
+                expected_active_fact_id=expected_active_fact_id,
+            )
+            row.resolution_decision = decision
+            row.resolved_by = actor
+            row.resolution_note = f"{CLAIM_NOTE_PREFIX}{claim_token}"
+            return {
+                "attribute": str(row.attribute),
+                "category": str(row.category or "preference"),
+                "slot_qualifiers": dict(row.slot_qualifiers or {}),
+                "cardinality": row.cardinality,
+                "incoming": next(
+                    (
+                        item for item in (row.competing_assertions or [])
+                        if isinstance(item, dict) and item.get("role") == "incoming"
+                    ),
+                    None,
+                ),
+                "active_fact_id": str(active_fact.fact_id),
+            }
+
+    async def _release_claim(
+        self,
+        *,
+        tenant_id: str,
+        contradiction_uuid: uuid.UUID,
+        claim_token: str,
+    ) -> None:
+        """Compensating release: clear our claim fields back to unclaimed.
+
+        Only clears the row when it still carries our token; a row the
+        projector hook already resolved (superseded_by_correction with our
+        event) is left untouched — that closure is truthful provenance.
+        """
+        async with async_transaction_scope(tenant_id=tenant_id) as session:
+            row = (
+                await session.execute(
+                    select(ContradictionEvent)
+                    .where(ContradictionEvent.contradiction_id == contradiction_uuid)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if row is None:
+                return
+            if self._claim_token(row) == claim_token:
+                row.resolution_decision = None
+                row.resolved_by = None
+                row.resolution_note = None
 
     async def _close_with_receipt(
         self,
@@ -470,16 +602,19 @@ class PostgresBeliefConflictService:
         resolution_note: str | None,
         default_note: str,
         belief_changed: bool,
-        extra: dict[str, Any],
+        claim_token: str,
+        active_fact_id: str | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Final phase: re-validate and close the conflict under its lock.
 
-        The replay's own SUPERSEDE hook may have already resolved the slot
-        conflict as superseded_by_correction. When that closure carries this
-        same resolution event identity, the phase records the owner's specific
-        decision on top of it instead of failing; a closure by any other
-        event remains a rejected replay.
+        The claim token must still be ours (or the projector's own SUPERSEDE
+        hook must have closed the row with our resolution event — that
+        closure carries this same event identity and no other actor). The
+        phase then records the owner's specific decision; a closure by any
+        other event remains a rejected replay.
         """
+        extra = extra or {}
         async with async_transaction_scope(tenant_id=tenant_id) as session:
             row = (
                 await session.execute(
@@ -495,6 +630,7 @@ class PostgresBeliefConflictService:
                     row.resolution_source_event_id is not None
                     and resolution_event_uuid is not None
                     and row.resolution_source_event_id == resolution_event_uuid
+                    and row.resolved_by in (None, actor)
                 )
                 if not own_side_effect:
                     raise BeliefConflictResolutionError("conflict_already_resolved")
@@ -503,10 +639,15 @@ class PostgresBeliefConflictService:
                 if self._note(resolution_note):
                     row.resolution_note = self._note(resolution_note)
                 return {
-                    **self._receipt(row, outcome="resolved", belief_changed=belief_changed),
+                    **self._receipt(
+                        row, outcome="resolved", belief_changed=belief_changed,
+                        active_fact_id=active_fact_id,
+                    ),
                     "slot_conflicts_closed": 0,
                     **extra,
                 }
+            if self._claim_token(row) != claim_token:
+                raise BeliefConflictResolutionError("resolution_in_progress")
             closed = await close_conflicts_for_slot(
                 session,
                 tenant_uuid=tenant_uuid,
@@ -520,7 +661,18 @@ class PostgresBeliefConflictService:
                 resolved_by=actor,
                 resolution_note=self._note(resolution_note) or default_note,
             )
-            receipt = self._receipt(row, outcome="resolved", belief_changed=belief_changed)
+            # close_conflicts_for_slot already wrote decision/by/note on this
+            # row; make the finalize fields explicit so the receipt reflects
+            # this resolution transaction, not a sibling slot closure.
+            row.resolution_decision = decision
+            row.resolved_by = actor
+            row.resolved_at = datetime.utcnow()
+            row.resolution_source_event_id = resolution_event_uuid
+            row.resolution_note = self._note(resolution_note) or default_note
+            receipt = self._receipt(
+                row, outcome="resolved", belief_changed=belief_changed,
+                active_fact_id=active_fact_id,
+            )
         return {**receipt, "slot_conflicts_closed": closed, **extra}
 
     # ---- helpers ----
@@ -528,25 +680,142 @@ class PostgresBeliefConflictService:
     async def _verify_expected_revision(
         self, session: Any, *, row: ContradictionEvent,
         expected_active_fact_id: str | None,
-    ) -> None:
-        attribute = str(row.attribute)
-        active_fact = (
+    ) -> ProfileFact:
+        """Bind the expected revision to this conflict's exact belief slot.
+
+        The lookup is scoped by tenant, user, category and attribute, then
+        narrowed by the canonical profile slot identity (cardinality +
+        qualifiers, event provenance for event/series slots). An
+        attribute-only "latest fact" match is never sufficient: a fact from
+        a sibling qualifier slot cannot satisfy this conflict's revision.
+        Returns the verified active fact; fails closed when absent,
+        ambiguous, or not the expected revision.
+        """
+        if expected_active_fact_id is None:
+            raise BeliefConflictResolutionError("expected_active_revision_required")
+        stmt = select(ProfileFact).where(
+            ProfileFact.tenant_id == row.tenant_id,
+            ProfileFact.user_id == row.user_id,
+            ProfileFact.attribute == str(row.attribute),
+            ProfileFact.valid_to.is_(None),
+        )
+        if row.category:
+            stmt = stmt.where(ProfileFact.category == str(row.category))
+        candidates = (await session.execute(stmt)).scalars().all()
+        matches = [fact for fact in candidates if self._slot_matches(row, fact)]
+        if not matches:
+            raise BeliefConflictResolutionError("stale_active_revision")
+        if len(matches) > 1:
+            raise BeliefConflictResolutionError("ambiguous_active_revision")
+        active_fact = matches[0]
+        if str(active_fact.fact_id) != str(expected_active_fact_id):
+            raise BeliefConflictResolutionError("stale_active_revision")
+        return active_fact
+
+    async def _verify_promoted_fact(
+        self,
+        session: Any,
+        *,
+        tenant_uuid: uuid.UUID,
+        user_uuid: uuid.UUID,
+        category: str,
+        attribute: str,
+        event_uuid: uuid.UUID,
+        expected_value: str,
+        slot_qualifiers: dict[str, str],
+        cardinality: str | None,
+        expected_supersedes: str,
+    ) -> ProfileFact:
+        """Prove a replay actually promoted this event into the belief.
+
+        Fail-closed postcondition for belief-mutating resolutions: the
+        current fact projected from exactly ``event_uuid`` must exist
+        (checked before any dereference), match category/attribute, carry
+        the expected value in the expected canonical slot, and supersede
+        the revision bound at claim time. A replay that quarantined,
+        reinforced a sibling slot, or superseded a newer fact is rejected
+        here instead of being reported as a durable resolution.
+        """
+        facts = (
             await session.execute(
                 select(ProfileFact)
                 .where(
-                    ProfileFact.tenant_id == row.tenant_id,
-                    ProfileFact.user_id == row.user_id,
-                    ProfileFact.attribute == attribute,
+                    ProfileFact.tenant_id == tenant_uuid,
+                    ProfileFact.user_id == user_uuid,
+                    ProfileFact.event_id == event_uuid,
                     ProfileFact.valid_to.is_(None),
                 )
-                .order_by(ProfileFact.updated_at.desc())
-                .limit(1)
             )
-        ).scalar_one_or_none()
-        if expected_active_fact_id is None:
-            raise BeliefConflictResolutionError("expected_active_revision_required")
-        if active_fact is None or str(active_fact.fact_id) != str(expected_active_fact_id):
-            raise BeliefConflictResolutionError("stale_active_revision")
+        ).scalars().all()
+        if len(facts) != 1:
+            raise BeliefConflictResolutionError("belief_promotion_not_confirmed")
+        promoted = facts[0]
+        if str(promoted.category) != category or str(promoted.attribute) != attribute:
+            raise BeliefConflictResolutionError("belief_promotion_not_confirmed")
+        promoted_value = str((promoted.value or {}).get("value") or "")
+        if promoted_value.strip().casefold() != str(expected_value).strip().casefold():
+            raise BeliefConflictResolutionError("belief_promotion_not_confirmed")
+        if str(promoted.supersedes or "") != str(expected_supersedes):
+            raise BeliefConflictResolutionError("belief_promotion_not_confirmed")
+        expected_slot_value = {
+            "value": str(expected_value),
+            "cardinality": cardinality or "singleton",
+            **_normalize_slot_qualifiers(slot_qualifiers),
+        }
+        try:
+            expected_slot = profile_projection_slot(
+                expected_slot_value, source_event_id=str(event_uuid),
+            )
+            promoted_slot = profile_projection_slot(
+                promoted.value if isinstance(promoted.value, dict) else {},
+                source_event_id=str(promoted.event_id),
+            )
+        except ValueError:
+            raise BeliefConflictResolutionError(
+                "belief_promotion_not_confirmed"
+            ) from None
+        if expected_slot is None or promoted_slot != expected_slot:
+            raise BeliefConflictResolutionError("belief_promotion_not_confirmed")
+        return promoted
+
+    @staticmethod
+    def _claim_token(row: ContradictionEvent) -> str | None:
+        note = str(row.resolution_note or "")
+        if note.startswith(CLAIM_NOTE_PREFIX):
+            return note[len(CLAIM_NOTE_PREFIX):] or None
+        return None
+
+    @staticmethod
+    def _slot_matches(row: ContradictionEvent, fact: ProfileFact) -> bool:
+        """True when ``fact`` occupies this conflict's canonical slot."""
+        active_item = next(
+            (
+                item for item in (row.competing_assertions or [])
+                if isinstance(item, dict) and item.get("role") == "active_belief"
+            ),
+            None,
+        )
+        expected_value = {
+            "value": str(active_item.get("value") or "") if active_item else "",
+            "cardinality": row.cardinality or "singleton",
+            **_normalize_slot_qualifiers(dict(row.slot_qualifiers or {})),
+        }
+        try:
+            expected_slot = profile_projection_slot(
+                expected_value,
+                source_event_id=str(row.active_event_id) if row.active_event_id else None,
+            )
+            fact_slot = profile_projection_slot(
+                fact.value if isinstance(fact.value, dict) else {},
+                source_event_id=str(fact.event_id) if fact.event_id else None,
+            )
+        except ValueError:
+            return False
+        return (
+            expected_slot is not None
+            and fact_slot is not None
+            and expected_slot == fact_slot
+        )
 
     async def _vault_for_tenant(self, tenant_id: str) -> Any:
         from ai_karen_engine.platform.memory.postgres.vault import PostgresNeuroVault
@@ -561,12 +830,48 @@ class PostgresBeliefConflictService:
         tenant_id: str,
         user_id: str,
         attribute: str,
+        category: str,
+        cardinality: str | None,
+        slot_qualifiers: dict[str, str],
         value: str,
         source_conversation_id: str | None,
         session_id: str | None,
         request_id: str | None,
     ) -> MemoryEntry:
-        """Authenticated profile-correction ingress for a user-owned decision."""
+        """Authenticated profile-correction ingress for a user-owned decision.
+
+        The correction is bound to the conflict's actual slot: its category,
+        cardinality and qualifiers are carried into both the flattened
+        custom metadata and the preserved ``signal_semantics`` so the
+        canonical projector lands it in the same slot the conflict
+        describes — never a hardcoded preference/singleton. A semantic
+        ``scope`` qualifier rides in ``signal_semantics`` only, so the
+        access-scope ``scope: user`` at top level is not clobbered.
+        """
+        resolved_category = str(category or "preference").strip().casefold() or "preference"
+        resolved_cardinality = (
+            str(cardinality or "singleton").strip().casefold() or "singleton"
+        )
+        qualifiers = _normalize_slot_qualifiers(slot_qualifiers)
+        signal_type = (
+            "identity_fact" if resolved_category == "identity" else "preference"
+        )
+        semantics = {
+            "attribute": attribute,
+            "normalized_value": value,
+            "explicit_user_statement": True,
+            "explicit_correction": True,
+            "assertion_modality": "asserted",
+            "source": "explicit_semantic_rule",
+            "category": resolved_category,
+            "cardinality": resolved_cardinality,
+            **qualifiers,
+        }
+        flattened_qualifiers = {
+            key: qualifier_value
+            for key, qualifier_value in qualifiers.items()
+            if key != "scope"
+        }
         return MemoryEntry(
             id=str(uuid.uuid4()),
             content=f"{attribute}: {value}",
@@ -584,18 +889,14 @@ class PostgresBeliefConflictService:
                     "source_type": "profile_correction",
                     "consent_scope": "memory.write",
                     "scope": "user",
-                    "signal_type": "preference",
+                    "signal_type": signal_type,
                     "request_id": str(request_id or uuid.uuid4()),
-                    "signal_semantics": {
-                        "attribute": attribute,
-                        "normalized_value": value,
-                        "explicit_user_statement": True,
-                        "explicit_correction": True,
-                        "assertion_modality": "asserted",
-                        "source": "explicit_semantic_rule",
-                        "category": "preference",
-                        "cardinality": "singleton",
-                    },
+                    "attribute": attribute,
+                    "normalized_value": value,
+                    "category": resolved_category,
+                    "cardinality": resolved_cardinality,
+                    **flattened_qualifiers,
+                    "signal_semantics": semantics,
                 },
             ),
         )
@@ -608,6 +909,7 @@ class PostgresBeliefConflictService:
     @staticmethod
     def _receipt(
         row: ContradictionEvent, *, outcome: str, belief_changed: bool = False,
+        active_fact_id: str | None = None,
     ) -> dict[str, Any]:
         return {
             "status": outcome,
@@ -617,6 +919,7 @@ class PostgresBeliefConflictService:
             "resolution_decision": row.resolution_decision,
             "resolved_at": row.resolved_at.isoformat() if row.resolved_at else None,
             "belief_changed": belief_changed,
+            "active_fact_id": active_fact_id,
         }
 
     @staticmethod

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from datetime import datetime
+import uuid
 from uuid import UUID
 
 import pytest
@@ -88,6 +89,7 @@ async def test_identity_fact_projects_current_profile_fact(monkeypatch):
         tenant_uuid=TENANT,
         user_uuid=USER,
         event_uuid=EVENT,
+        memory_id=str(uuid.uuid4()),
         signal=MemorySignal(
             text="My name is Orlando",
             signal_type="identity_fact",
@@ -131,6 +133,7 @@ async def test_general_profile_fact_projects_to_canonical_profile(monkeypatch):
         tenant_uuid=TENANT,
         user_uuid=USER,
         event_uuid=EVENT,
+        memory_id=str(uuid.uuid4()),
         signal=MemorySignal(
             text="I work at Ford",
             signal_type="profile_fact",
@@ -190,6 +193,7 @@ async def test_new_preference_without_explicit_correction_is_quarantined(monkeyp
         tenant_uuid=TENANT,
         user_uuid=USER,
         event_uuid=EVENT,
+        memory_id=str(uuid.uuid4()),
         signal=MemorySignal(
             text="My favorite color is orange",
             signal_type="preference",
@@ -232,6 +236,7 @@ async def test_goal_projects_to_durable_goal_view(monkeypatch):
         tenant_uuid=TENANT,
         user_uuid=USER,
         event_uuid=EVENT,
+        memory_id=str(uuid.uuid4()),
         signal=MemorySignal(
             text="I'm trying to work out four days a week",
             signal_type="goal",
@@ -268,6 +273,7 @@ async def test_interview_projects_to_prospective_memory(monkeypatch):
         tenant_uuid=TENANT,
         user_uuid=USER,
         event_uuid=EVENT,
+        memory_id=str(uuid.uuid4()),
         signal=MemorySignal(
             text="I have a job interview with Ford Friday at 2 PM",
             signal_type="prospective_event",
@@ -319,6 +325,7 @@ async def test_goal_transition_abandons_matching_durable_goal(monkeypatch):
         tenant_uuid=TENANT,
         user_uuid=USER,
         event_uuid=EVENT,
+        memory_id=str(uuid.uuid4()),
         signal=MemorySignal(
             text="I stopped trying to work out four days a week",
             signal_type="goal_transition",
@@ -368,6 +375,7 @@ async def test_job_offer_completes_single_current_interview(monkeypatch):
         tenant_uuid=TENANT,
         user_uuid=USER,
         event_uuid=EVENT,
+        memory_id=str(uuid.uuid4()),
         signal=MemorySignal(
             text="They offered me the job",
             signal_type="prospective_transition",
@@ -427,6 +435,7 @@ async def test_ambiguous_multiple_current_interviews_do_not_auto_transition(monk
         tenant_uuid=TENANT,
         user_uuid=USER,
         event_uuid=EVENT,
+        memory_id=str(uuid.uuid4()),
         signal=MemorySignal(
             text="They offered me the job",
             signal_type="prospective_transition",
@@ -461,6 +470,7 @@ async def test_open_loop_projects_and_completion_closes_it(monkeypatch):
         tenant_uuid=TENANT,
         user_uuid=USER,
         event_uuid=EVENT,
+        memory_id=str(uuid.uuid4()),
         signal=MemorySignal(
             text="I still need to send the client the revised estimate",
             signal_type="open_loop",
@@ -493,6 +503,7 @@ async def test_open_loop_projects_and_completion_closes_it(monkeypatch):
         tenant_uuid=TENANT,
         user_uuid=USER,
         event_uuid=UUID("00000000-0000-0000-0000-000000000099"),
+        memory_id=str(uuid.uuid4()),
         signal=MemorySignal(
             text="I finished sending the client the revised estimate",
             signal_type="open_loop_transition",
@@ -541,6 +552,7 @@ async def test_new_location_without_explicit_correction_preserves_current(monkey
         tenant_uuid=TENANT,
         user_uuid=USER,
         event_uuid=EVENT,
+        memory_id=str(uuid.uuid4()),
         signal=MemorySignal(
             text="I'm from Jamaica",
             signal_type="profile_fact",
@@ -611,6 +623,7 @@ async def test_profile_projector_correction_ingresses_preserve_authored_truth(
         tenant_uuid=TENANT,
         user_uuid=USER,
         event_uuid=EVENT,
+        memory_id=str(uuid.uuid4()),
         signal=MemorySignal(
             text="Actually I work at New Company now",
             signal_type="profile_fact",
@@ -654,6 +667,7 @@ async def test_new_profile_correction_cannot_override_nonasserted_modality(monke
     await projector._project_profile_fact(
         session=session, tenant_uuid=TENANT, user_uuid=USER,
         event_uuid=EVENT,
+        memory_id=str(uuid.uuid4()),
         signal=MemorySignal(
             text="Perhaps my favorite genre is jazz",
             signal_type="preference", confidence=0.70,

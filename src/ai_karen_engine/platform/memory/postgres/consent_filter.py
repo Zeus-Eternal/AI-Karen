@@ -14,7 +14,7 @@ from datetime import datetime
 from sqlalchemy import and_, func, or_, select, true
 from sqlalchemy.orm import InstrumentedAttribute
 
-from .ledger_models import ConsentScope, MemoryEvent, ProfileFact
+from .ledger_models import ConsentScope, MemoryAssertion, MemoryEvent, ProfileFact
 
 
 def recallable_memory_event(
@@ -87,4 +87,26 @@ def non_profile_memory_event(*, tenant_id: uuid.UUID, user_id: uuid.UUID):
     )
 
 
-__all__ = ["recallable_memory_event", "non_profile_memory_event"]
+def eligible_assertion_event_join(now: datetime):
+    """Canonical assertion↔event eligibility for assertion-keyed reads.
+
+    An assertion is currently usable only when it is granted, inside its
+    validity window, and belongs (tenant and user) to its joined event.
+    Callers combine this with :func:`recallable_memory_event` so the event's
+    own consent scope and validity are enforced at SQL selection time.
+    """
+    return and_(
+        MemoryAssertion.event_id == MemoryEvent.event_id,
+        MemoryAssertion.tenant_id == MemoryEvent.tenant_id,
+        MemoryAssertion.user_id == MemoryEvent.user_id,
+        MemoryAssertion.consent_state == "granted",
+        or_(MemoryAssertion.valid_from.is_(None), MemoryAssertion.valid_from <= now),
+        or_(MemoryAssertion.valid_to.is_(None), MemoryAssertion.valid_to > now),
+    )
+
+
+__all__ = [
+    "recallable_memory_event",
+    "non_profile_memory_event",
+    "eligible_assertion_event_join",
+]

@@ -26,7 +26,9 @@ from ai_karen_engine.platform.memory.postgres.profile_retriever import (
 
 
 pytestmark = [
-    pytest.mark.asyncio,
+    # Module-scoped loop: see test_live_profile_memory_roundtrip.py — the
+    # shared asyncpg engine must not cross closed event loops.
+    pytest.mark.asyncio(loop_scope="module"),
     pytest.mark.skipif(
         os.getenv("KAREN_TEST_POSTGRES_MEMORY") != "1",
         reason="Requires isolated migrated PostgreSQL test database",
@@ -91,7 +93,7 @@ async def test_profile_projection_canonical_source_and_live_revocation():
                 projection_manager=None
             )._project_profile_fact(
                 session=session, tenant_uuid=tenant, user_uuid=user,
-                event_uuid=event_id, signal=signal, confidence=0.99,
+                event_uuid=event_id, memory_id=str(uuid.uuid4()), signal=signal, confidence=0.99,
                 source_type="web", source_ref=source_ref,
                 metadata=dict(signal.metadata),
             )

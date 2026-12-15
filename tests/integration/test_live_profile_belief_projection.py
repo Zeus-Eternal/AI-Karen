@@ -93,7 +93,7 @@ async def test_reinforcement_disagreement_explicit_correction_and_recall():
         async with async_transaction_scope(tenant_id=str(tenant)) as session:
             await projector._project_profile_fact(
                 session=session, tenant_uuid=tenant, user_uuid=user,
-                event_uuid=event, signal=signal, confidence=0.98,
+                event_uuid=event, memory_id=str(uuid.uuid4()), signal=signal, confidence=0.98,
                 source_type=source_type, source_ref=None,
                 metadata=dict(metadata),
             )
@@ -165,7 +165,7 @@ async def test_reinforcement_disagreement_explicit_correction_and_recall():
         async with async_transaction_scope(tenant_id=str(tenant)) as session:
             await projector._project_profile_fact(
                 session=session, tenant_uuid=tenant, user_uuid=user,
-                event_uuid=corrected, signal=replay, confidence=0.98,
+                event_uuid=corrected, memory_id=str(uuid.uuid4()), signal=replay, confidence=0.98,
                 source_type="chat_user", source_ref=None,
                 metadata=dict(replay.metadata),
             )
@@ -292,7 +292,7 @@ async def test_distinct_favorite_categories_are_independent():
             async with async_transaction_scope(tenant_id=str(tenant)) as session:
                 await projector._project_profile_fact(
                     session=session, tenant_uuid=tenant, user_uuid=user,
-                    event_uuid=event_id, signal=signal, confidence=0.98,
+                    event_uuid=event_id, memory_id=str(uuid.uuid4()), signal=signal, confidence=0.98,
                     source_type="chat_user", source_ref=None,
                     metadata=dict(signal.metadata),
                 )

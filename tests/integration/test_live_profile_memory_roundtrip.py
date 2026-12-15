@@ -23,7 +23,10 @@ from ai_karen_engine.platform.memory.postgres.profile_retriever import PostgresP
 
 
 pytestmark = [
-    pytest.mark.asyncio,
+    # Module-scoped loop: the shared asyncpg engine binds to the first event
+    # loop; mixing function-scoped loops with module-scoped suites in one
+    # pytest process reuses pooled connections across closed loops.
+    pytest.mark.asyncio(loop_scope="module"),
     pytest.mark.skipif(
         os.getenv("KAREN_TEST_POSTGRES_MEMORY") != "1",
         reason="Requires an explicitly enabled, isolated migrated PostgreSQL test database",
@@ -92,6 +95,7 @@ async def test_live_profile_name_roundtrip_scope_and_consent():
                 tenant_uuid=tenant_id,
                 user_uuid=user_id,
                 event_uuid=event_id,
+                memory_id=str(uuid.uuid4()),
                 signal=signal,
                 confidence=0.98,
                 source_type="integration_test",

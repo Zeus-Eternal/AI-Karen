@@ -38,7 +38,7 @@ from .belief_conflict import (
     STATUS_CONFLICT_RECORDED,
     PROFILE_PROJECTION_STORE,
 )
-from .consent_filter import recallable_memory_event
+from .consent_filter import eligible_assertion_event_join, recallable_memory_event
 from .derived_projector import PostgresDerivedMemoryProjector
 from .ledger_models import (
     MemoryAssertion,
@@ -100,15 +100,12 @@ def rebuild_signal_from_event(event: MemoryEvent) -> MemorySignal | None:
 
 
 def _eligible_assertion(now: datetime):
-    """Match currently valid, consented assertions to their scoped event."""
-    return and_(
-        MemoryAssertion.event_id == MemoryEvent.event_id,
-        MemoryAssertion.tenant_id == MemoryEvent.tenant_id,
-        MemoryAssertion.user_id == MemoryEvent.user_id,
-        MemoryAssertion.consent_state == "granted",
-        or_(MemoryAssertion.valid_from.is_(None), MemoryAssertion.valid_from <= now),
-        or_(MemoryAssertion.valid_to.is_(None), MemoryAssertion.valid_to > now),
-    )
+    """Match currently valid, consented assertions to their scoped event.
+
+    Delegates to the canonical consent-filter predicate so recovery,
+    conflict readers and recall share one eligibility definition.
+    """
+    return eligible_assertion_event_join(now)
 
 
 def _profile_payload():

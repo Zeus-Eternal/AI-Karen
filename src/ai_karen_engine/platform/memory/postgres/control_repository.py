@@ -16,6 +16,7 @@ from sqlalchemy import func, select
 
 from ai_karen_engine.core.memory.control import MemoryControlPort
 
+from .belief_conflict import eligible_competing_items
 from .ledger_models import (
     ConsentScope,
     ContradictionEvent,
@@ -176,6 +177,14 @@ class PostgresMemoryControlRepository(MemoryControlPort):
                 contradiction_stmt.order_by(ContradictionEvent.created_at.desc()).limit(limit)
             )
             contradictions = list(contradiction_result.scalars().all())
+            # BEL-06: snapshot values must not outlive consent. Filter each
+            # row's competing assertions by current eligibility; rows whose
+            # every assertion is revoked/expired/deleted are omitted from
+            # the payload list (the aggregate count below remains a pure
+            # lifecycle-row count and exposes no values).
+            eligible_items_by_contradiction = await eligible_competing_items(
+                session, contradictions,
+            )
 
             retention_stmt = select(RetentionPolicy)
             if tenant_uuid is not None:
@@ -349,8 +358,14 @@ class PostgresMemoryControlRepository(MemoryControlPort):
                 for row in episodes
             ],
             "open_contradictions": [
-                self._open_contradiction_payload(row)
+                self._open_contradiction_payload(
+                    row,
+                    competing_items=eligible_items_by_contradiction.get(
+                        str(row.contradiction_id)
+                    ) or [],
+                )
                 for row in contradictions
+                if eligible_items_by_contradiction.get(str(row.contradiction_id))
             ],
             "consent_scopes": [self._consent_payload(row) for row in consents],
             "retention_policies": [self._retention_payload(row) for row in retentions],
@@ -370,15 +385,23 @@ class PostgresMemoryControlRepository(MemoryControlPort):
         }
 
     @classmethod
-    def _open_contradiction_payload(cls, row: ContradictionEvent) -> dict[str, Any]:
+    def _open_contradiction_payload(
+        cls,
+        row: ContradictionEvent,
+        *,
+        competing_items: Any = None,
+    ) -> dict[str, Any]:
         """Consumer-safe open-conflict payload with attributable values.
 
         Exposes genuine conflict identity, competing values and the permitted
         resolution options for its cardinality. Administrative inspector-only
         internals (raw assertion UUID pairs without values) are not exposed.
+        ``competing_items`` must be the consent-filtered snapshot items
+        (see ``eligible_competing_items``); the raw snapshot is only used
+        when a caller supplies no filtered items.
         """
         competing_values = []
-        for item in row.competing_assertions or []:
+        for item in (row.competing_assertions if competing_items is None else competing_items) or []:
             if not isinstance(item, dict):
                 continue
             competing_values.append({

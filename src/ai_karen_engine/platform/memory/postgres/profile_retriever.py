@@ -29,6 +29,8 @@ from .belief_conflict import (
     STATUS_PENDING,
     STATUS_FAILED,
     _conflict_consumer_payload,
+    active_fact_ids_for_conflicts,
+    eligible_competing_items,
 )
 from .consent_filter import recallable_memory_event
 from .ledger_models import ContradictionEvent, MemoryEvent, ProfileFact, ProjectionStatus
@@ -132,6 +134,7 @@ class PostgresProfileRecallRetriever:
             if preferred_attribute:
                 conflict_attributes.add(str(preferred_attribute))
             conflicts_by_attribute: dict[str, list] = {}
+            conflict_payloads_by_id: dict[str, dict[str, Any]] = {}
             if conflict_attributes:
                 conflict_rows = (
                     await session.execute(
@@ -149,6 +152,30 @@ class PostgresProfileRecallRetriever:
                     conflicts_by_attribute.setdefault(
                         str(conflict_row.attribute), []
                     ).append(conflict_row)
+                # BEL-06: competing-value snapshots are provenance from
+                # recording time. Re-filter against current consent and
+                # validity so revoked/expired/deleted evidence is never
+                # disclosed through recall; conflicts whose every
+                # competing assertion is ineligible are not disclosed.
+                eligible_items = await eligible_competing_items(
+                    session, conflict_rows,
+                )
+                active_fact_ids = await active_fact_ids_for_conflicts(
+                    session, conflict_rows,
+                )
+                for conflict_row in conflict_rows:
+                    items = eligible_items.get(str(conflict_row.contradiction_id)) or []
+                    if not items:
+                        continue
+                    conflict_payloads_by_id[str(conflict_row.contradiction_id)] = (
+                        _conflict_consumer_payload(
+                            conflict_row,
+                            competing_items=items,
+                            active_fact_id=active_fact_ids.get(
+                                str(conflict_row.contradiction_id)
+                            ),
+                        )
+                    )
 
             # Committed evidence awaiting belief resolution is pending by
             # definition. A failed or pending relational projection status
@@ -219,7 +246,13 @@ class PostgresProfileRecallRetriever:
 
         conflict_disclosure: dict[str, dict[str, Any]] = {}
         for attribute_key, conflict_list in conflicts_by_attribute.items():
-            payloads = [_conflict_consumer_payload(c) for c in conflict_list]
+            payloads = [
+                conflict_payloads_by_id[str(c.contradiction_id)]
+                for c in conflict_list
+                if str(c.contradiction_id) in conflict_payloads_by_id
+            ]
+            if not payloads:
+                continue
             conflict_disclosure[attribute_key] = {
                 "contradiction_ids": [c["contradiction_id"] for c in payloads],
                 "conflicts": payloads,

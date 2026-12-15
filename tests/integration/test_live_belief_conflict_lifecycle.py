@@ -11,9 +11,11 @@ Run with: KAREN_TEST_POSTGRES_MEMORY=1 DATABASE_URL=... pytest tests/integration
 """
 from __future__ import annotations
 
+import asyncio
 import os
 import time
 import uuid
+from datetime import datetime, timedelta
 
 import pytest
 from sqlalchemy import delete, select
@@ -633,3 +635,127 @@ async def test_targeted_recall_conflict_values_when_no_fact_remains():
         getattr(entry.metadata, "contradiction_status", None) == "confirmed"
         for entry in entries
     )
+
+
+async def test_concurrent_confirm_resolutions_exactly_one_wins():
+    """BEL-01: the durable claim makes concurrent resolutions atomic.
+
+    Two simultaneous confirm_incoming resolutions against the same expected
+    revision must produce exactly one durable resolution receipt; the loser
+    fails closed (in-progress or already-resolved) and the belief changes
+    exactly once.
+    """
+    tenant_id, user_id = str(uuid.uuid4()), str(uuid.uuid4())
+    await _provision(tenant_id, user_id)
+    await _form("My favorite color is black.", tenant_id, user_id, str(uuid.uuid4()))
+    await _form("My favorite color is red.", tenant_id, user_id, str(uuid.uuid4()))
+    conflict = (await _open_conflicts(tenant_id))[0]
+    fact = await _active_fact(tenant_id, user_id, "favorite_color")
+    service = _conflict_service()
+
+    async def attempt():
+        return await service.resolve_conflict(
+            tenant_id=tenant_id, user_id=user_id,
+            contradiction_id=str(conflict.contradiction_id),
+            decision="confirm_incoming", actor_id=user_id,
+            expected_active_fact_id=str(fact.fact_id),
+        )
+
+    results = await asyncio.gather(attempt(), attempt(), return_exceptions=True)
+    successes = [item for item in results if isinstance(item, dict)]
+    failures = [
+        item for item in results
+        if isinstance(item, BeliefConflictResolutionError)
+    ]
+    assert len(successes) == 1, f"expected exactly one winner, got {results!r}"
+    assert len(failures) == 1, f"expected exactly one fail-closed loser, got {results!r}"
+    assert successes[0]["resolution_status"] == "resolved"
+    assert successes[0]["belief_changed"] is True
+    assert successes[0]["active_fact_id"]
+
+    fact_after = await _active_fact(tenant_id, user_id, "favorite_color")
+    assert fact_after.value["value"] == "red"
+    assert str(fact_after.fact_id) == successes[0]["active_fact_id"]
+    assert not await _open_conflicts(tenant_id)
+
+
+async def test_expired_incoming_suppressed_and_failed_mutation_releases_claim():
+    """BEL-06 + BEL-01 compensation on real PostgreSQL.
+
+    Expiring the incoming assertion must (a) suppress its snapshot value
+    from consumer reads immediately, (b) make confirm_incoming fail closed
+    with no receipt, and (c) release the resolution claim so the conflict
+    returns to a clean open state that can still be resolved later.
+    """
+    tenant_id, user_id = str(uuid.uuid4()), str(uuid.uuid4())
+    await _provision(tenant_id, user_id)
+    await _form("My favorite color is black.", tenant_id, user_id, str(uuid.uuid4()))
+    await _form("My favorite color is red.", tenant_id, user_id, str(uuid.uuid4()))
+    conflict = (await _open_conflicts(tenant_id))[0]
+    fact = await _active_fact(tenant_id, user_id, "favorite_color")
+    service = _conflict_service()
+    incoming = next(
+        item for item in conflict.competing_assertions if item["role"] == "incoming"
+    )
+    async with async_transaction_scope(tenant_id=tenant_id) as session:
+        assertion = (await session.execute(
+            select(MemoryAssertion).where(
+                MemoryAssertion.assertion_id == uuid.UUID(str(incoming["assertion_id"]))
+            )
+        )).scalar_one()
+        assertion.valid_to = datetime.utcnow() - timedelta(minutes=1)
+
+    # (a) Consumer reads never surface the expired snapshot value, and the
+    # current belief revision is exposed for optimistic binding.
+    listed = await service.list_user_conflicts(tenant_id=tenant_id, user_id=user_id)
+    assert listed["count"] == 1
+    listed_conflict = listed["conflicts"][0]
+    assert listed_conflict["active_fact_id"] == str(fact.fact_id)
+    listed_values = {
+        str(item["value"]).casefold()
+        for item in listed_conflict["competing_values"]
+    }
+    assert listed_values == {"black"}, "expired incoming value must be suppressed"
+
+    # Recall disclosure is bound by the same eligibility filter: the
+    # expired incoming value must not appear in any disclosed payload.
+    batch = await _recall(tenant_id, user_id, "What is my favorite color?")
+    for entry in batch:
+        for payload in entry.metadata.custom.get("profile_conflicts") or []:
+            disclosed_values = {
+                str(item["value"]).casefold()
+                for item in payload.get("competing_values") or []
+            }
+            assert "red" not in disclosed_values
+        assert entry.content != "favorite_color: red"
+
+    # (b) Confirming ineligible evidence fails closed; no receipt is issued.
+    with pytest.raises(BeliefConflictResolutionError):
+        await service.resolve_conflict(
+            tenant_id=tenant_id, user_id=user_id,
+            contradiction_id=str(conflict.contradiction_id),
+            decision="confirm_incoming", actor_id=user_id,
+            expected_active_fact_id=str(fact.fact_id),
+        )
+
+    # (c) The claim was released: clean open row, resolvable afterwards.
+    async with async_transaction_scope(tenant_id=tenant_id) as session:
+        row = (await session.execute(
+            select(ContradictionEvent).where(
+                ContradictionEvent.contradiction_id == conflict.contradiction_id
+            )
+        )).scalar_one()
+        assert row.resolution_status == "open"
+        assert row.resolution_decision is None
+        assert not str(row.resolution_note or "").startswith("__claim__:")
+
+    resolved = await service.resolve_conflict(
+        tenant_id=tenant_id, user_id=user_id,
+        contradiction_id=str(conflict.contradiction_id),
+        decision="retain_existing", actor_id=user_id,
+        expected_active_fact_id=str(fact.fact_id),
+    )
+    assert resolved["resolution_status"] == "resolved"
+    assert resolved["active_fact_id"] == str(fact.fact_id)
+    fact_after = await _active_fact(tenant_id, user_id, "favorite_color")
+    assert fact_after.value["value"] == "black"

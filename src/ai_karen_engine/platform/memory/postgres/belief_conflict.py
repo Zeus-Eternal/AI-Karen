@@ -26,9 +26,15 @@ from typing import Any, Iterable
 
 from sqlalchemy import select
 
+from .consent_filter import eligible_assertion_event_join, recallable_memory_event
 from .ledger_models import ContradictionEvent, MemoryAssertion, MemoryEvent, ProfileFact, ProjectionStatus
 
 PROFILE_PROJECTION_STORE = "profile_fact"
+
+# Resolution-claim marker written into resolution_note while a governed
+# belief-mutating resolution is in flight (see conflict_service). Readers
+# must never present claim internals as a resolution decision.
+CLAIM_NOTE_PREFIX = "__claim__:"
 
 STATUS_COMPLETED = "completed"
 STATUS_CONFLICT_RECORDED = "conflict_recorded"
@@ -384,26 +390,176 @@ async def open_conflict_values_for_attribute(
         ContradictionEvent.resolution_status.in_(("open", "deferred")),
     ).order_by(ContradictionEvent.created_at.desc())
     rows = (await session.execute(stmt)).scalars().all()
+    eligible_items = await eligible_competing_items(session, rows)
+    active_fact_ids = await active_fact_ids_for_conflicts(session, rows)
     grouped: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
-        grouped.setdefault(row.attribute, []).append(_conflict_consumer_payload(row))
+        items = eligible_items.get(str(row.contradiction_id)) or []
+        if not items:
+            # Every competing assertion was revoked, expired or deleted:
+            # the snapshot must not surface their values to any consumer.
+            continue
+        grouped.setdefault(row.attribute, []).append(_conflict_consumer_payload(
+            row,
+            competing_items=items,
+            active_fact_id=active_fact_ids.get(str(row.contradiction_id)),
+        ))
     return grouped
+
+
+async def eligible_competing_items(
+    session: Any,
+    rows: Iterable[ContradictionEvent],
+) -> dict[str, list[dict[str, Any]]]:
+    """Filter competing-assertion snapshots by current consent/validity.
+
+    The snapshot stored on the conflict row is provenance captured at
+    conflict-recording time. A later consent revocation, assertion expiry
+    or event deletion must suppress that assertion's value from every
+    reader, so eligibility is re-evaluated against the canonical ledger
+    (consented, currently valid assertion joined to a recallable event)
+    on each read. Items without a parseable assertion identity, and rows
+    without an owning tenant/user, fail closed.
+    """
+    materialized = list(rows)
+    assertion_ids_by_owner: dict[tuple[uuid.UUID, uuid.UUID], set[uuid.UUID]] = {}
+    for row in materialized:
+        if row.tenant_id is None or row.user_id is None:
+            continue
+        owner = (uuid.UUID(str(row.tenant_id)), uuid.UUID(str(row.user_id)))
+        for item in row.competing_assertions or []:
+            if not isinstance(item, dict) or not item.get("assertion_id"):
+                continue
+            try:
+                assertion_uuid = uuid.UUID(str(item["assertion_id"]))
+            except (TypeError, ValueError):
+                continue
+            assertion_ids_by_owner.setdefault(owner, set()).add(assertion_uuid)
+
+    eligible_by_owner: dict[tuple[uuid.UUID, uuid.UUID], set[uuid.UUID]] = {}
+    now = datetime.utcnow()
+    for (tenant_uuid, user_uuid), assertion_ids in assertion_ids_by_owner.items():
+        if not assertion_ids:
+            continue
+        eligible = (
+            await session.execute(
+                select(MemoryAssertion.assertion_id)
+                .join(MemoryEvent, eligible_assertion_event_join(now))
+                .where(
+                    MemoryAssertion.assertion_id.in_(sorted(assertion_ids, key=str)),
+                    recallable_memory_event(
+                        tenant_id=tenant_uuid, user_id=user_uuid, now=now,
+                    ),
+                )
+            )
+        ).scalars().all()
+        eligible_by_owner[(tenant_uuid, user_uuid)] = {
+            uuid.UUID(str(value)) for value in eligible
+        }
+
+    filtered: dict[str, list[dict[str, Any]]] = {}
+    for row in materialized:
+        if row.tenant_id is None or row.user_id is None:
+            filtered[str(row.contradiction_id)] = []
+            continue
+        eligible_ids = eligible_by_owner.get(
+            (uuid.UUID(str(row.tenant_id)), uuid.UUID(str(row.user_id))), set(),
+        )
+        items: list[dict[str, Any]] = []
+        for item in row.competing_assertions or []:
+            if not isinstance(item, dict):
+                continue
+            try:
+                assertion_uuid = uuid.UUID(str(item.get("assertion_id")))
+            except (TypeError, ValueError):
+                continue
+            if assertion_uuid in eligible_ids:
+                items.append(item)
+        filtered[str(row.contradiction_id)] = items
+    return filtered
+
+
+async def active_fact_ids_for_conflicts(
+    session: Any,
+    rows: Iterable[ContradictionEvent],
+) -> dict[str, str | None]:
+    """Resolve the current active ProfileFact revision for each conflict.
+
+    Consumers need the actual revision to pass as ``expected_active_fact_id``;
+    the conflict row only records the active *event* provenance. The lookup
+    binds tenant, user and that event and returns the currently valid fact
+    (``valid_to IS NULL``), or ``None`` when no current fact backs the event.
+    """
+    materialized = list(rows)
+    wanted: dict[tuple[uuid.UUID, uuid.UUID], set[uuid.UUID]] = {}
+    for row in materialized:
+        if (
+            row.tenant_id is None or row.user_id is None
+            or row.active_event_id is None
+        ):
+            continue
+        owner = (uuid.UUID(str(row.tenant_id)), uuid.UUID(str(row.user_id)))
+        wanted.setdefault(owner, set()).add(uuid.UUID(str(row.active_event_id)))
+
+    fact_by_owner_event: dict[tuple[uuid.UUID, uuid.UUID, uuid.UUID], str] = {}
+    for (tenant_uuid, user_uuid), event_ids in wanted.items():
+        facts = (
+            await session.execute(
+                select(ProfileFact.event_id, ProfileFact.fact_id)
+                .where(
+                    ProfileFact.tenant_id == tenant_uuid,
+                    ProfileFact.user_id == user_uuid,
+                    ProfileFact.event_id.in_(sorted(event_ids, key=str)),
+                    ProfileFact.valid_to.is_(None),
+                )
+            )
+        ).all()
+        for event_id, fact_id in facts:
+            fact_by_owner_event[(tenant_uuid, user_uuid, uuid.UUID(str(event_id)))] = str(fact_id)
+
+    resolved: dict[str, str | None] = {}
+    for row in materialized:
+        fact_id: str | None = None
+        if (
+            row.tenant_id is not None and row.user_id is not None
+            and row.active_event_id is not None
+        ):
+            fact_id = fact_by_owner_event.get((
+                uuid.UUID(str(row.tenant_id)),
+                uuid.UUID(str(row.user_id)),
+                uuid.UUID(str(row.active_event_id)),
+            ))
+        resolved[str(row.contradiction_id)] = fact_id
+    return resolved
 
 
 def permitted_resolution_options(cardinality: str | None) -> list[str]:
     """Resolution options allowed for one conflict's semantic cardinality."""
-    options = [
+    # "keep_selected_members" is deliberately NOT permitted: no verified
+    # path exists that proves excluded set members left the belief, so the
+    # decision stays unavailable instead of simulating a durable outcome.
+    return [
         "confirm_incoming", "retain_existing", "reject_incoming",
         "correct_to", "defer",
     ]
-    if str(cardinality or "").casefold() == "set":
-        options.append("keep_selected_members")
-    return options
 
 
-def _conflict_consumer_payload(row: ContradictionEvent) -> dict[str, Any]:
+def _conflict_consumer_payload(
+    row: ContradictionEvent,
+    *,
+    competing_items: Iterable[dict[str, Any]] | None = None,
+    active_fact_id: str | None = None,
+) -> dict[str, Any]:
+    """Consumer payload for one conflict row.
+
+    ``competing_items`` must come from :func:`eligible_competing_items` so
+    revoked/expired/deleted evidence never leaks through the snapshot.
+    ``active_fact_id`` exposes the current belief revision consumers must
+    bind as ``expected_active_fact_id`` when resolving.
+    """
     values: list[dict[str, Any]] = []
-    for item in row.competing_assertions or []:
+    items = row.competing_assertions if competing_items is None else competing_items
+    for item in items or []:
         if not isinstance(item, dict):
             continue
         values.append({
@@ -414,6 +570,7 @@ def _conflict_consumer_payload(row: ContradictionEvent) -> dict[str, Any]:
             "text": item.get("text"),
             "source_type": item.get("source_type"),
         })
+    claimed = str(row.resolution_note or "").startswith(CLAIM_NOTE_PREFIX)
     return {
         "contradiction_id": str(row.contradiction_id),
         "attribute": row.attribute,
@@ -421,16 +578,19 @@ def _conflict_consumer_payload(row: ContradictionEvent) -> dict[str, Any]:
         "cardinality": row.cardinality,
         "conflict_reason": row.conflict_reason,
         "resolution_status": row.resolution_status,
-        "resolution_decision": row.resolution_decision,
+        "resolution_decision": None if claimed else row.resolution_decision,
         "created_at": row.created_at.isoformat() if row.created_at else None,
         "resolved_at": row.resolved_at.isoformat() if row.resolved_at else None,
         "resolved_by": row.resolved_by,
+        "active_event_id": str(row.active_event_id) if row.active_event_id else None,
+        "active_fact_id": active_fact_id,
         "competing_values": values,
         "permitted_resolutions": permitted_resolution_options(row.cardinality),
     }
 
 
 __all__ = [
+    "CLAIM_NOTE_PREFIX",
     "PROFILE_PROJECTION_STORE",
     "STATUS_COMPLETED",
     "STATUS_CONFLICT_RECORDED",
@@ -443,6 +603,8 @@ __all__ = [
     "close_conflicts_for_slot",
     "record_profile_projection_status",
     "open_conflict_values_for_attribute",
+    "eligible_competing_items",
+    "active_fact_ids_for_conflicts",
     "permitted_resolution_options",
     "_conflict_consumer_payload",
 ]
