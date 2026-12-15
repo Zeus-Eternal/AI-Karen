@@ -33,12 +33,18 @@ from ai_karen_engine.core.memory.types import (
 from ai_karen_engine.persistence.postgres.transactions import async_transaction_scope
 
 from .belief_conflict import (
-    CLAIM_NOTE_PREFIX,
+    CLAIM_PHASE_CLAIMED,
+    CLAIM_PHASE_EVIDENCE_PERSISTED,
+    CLAIM_PHASE_PROJECTION_COMMITTED,
+    CLAIM_STALENESS_THRESHOLD_SECONDS,
     _conflict_consumer_payload,
     _normalize_slot_qualifiers,
     active_fact_ids_for_conflicts,
+    claim_age_seconds,
     close_conflicts_for_slot,
     eligible_competing_items,
+    encode_resolution_claim,
+    parse_resolution_claim,
     permitted_resolution_options,
 )
 from .ledger_models import ContradictionEvent, ProfileFact
@@ -156,6 +162,15 @@ class PostgresBeliefConflictService:
         actor = str(actor_id or "").strip()
         if not actor:
             raise BeliefConflictResolutionError("resolution_actor_required")
+
+        # BEL-08: an interrupted resolution (cancellation, process death,
+        # disconnect, restart) can strand a durable claim. Before failing
+        # closed on a claim, recover provably stale ones by inspecting the
+        # durable canonical outcomes — never by age alone. Runs before any
+        # row lock is taken so a live in-flight resolution is never raced.
+        await self._recover_stale_claim_if_needed(
+            tenant_id=tenant_id, contradiction_uuid=contradiction_uuid,
+        )
 
         # Phase 1: validate identity, ownership and cardinality permission.
         incoming: dict[str, Any] | None = None
@@ -290,6 +305,8 @@ class PostgresBeliefConflictService:
             decision=decision,
             actor=actor,
             expected_active_fact_id=expected_active_fact_id,
+            resolution_note=resolution_note,
+            corrected_value=corrected_value,
             claim_token=claim_token,
         )
         try:
@@ -348,6 +365,22 @@ class PostgresBeliefConflictService:
         cardinality = snapshot["cardinality"]
         incoming = snapshot["incoming"]
 
+        # BEL-07: bind the authenticated actor, conflict identity, claim
+        # ownership and the claim-bound expected active revision to the
+        # actual mutation. The projector enforces this compare-and-set
+        # inside the locked canonical projection lane, BEFORE any belief
+        # change — a stale or superseded request is rejected pre-mutation,
+        # never changed-then-failed.
+        guard = {
+            "tenant_id": tenant_id,
+            "user_id": user_id,
+            "contradiction_id": str(contradiction_uuid),
+            "claim_token": claim_token,
+            "decision": decision,
+            "actor": actor,
+            "expected_active_fact_id": str(snapshot["active_fact_id"]),
+        }
+
         if decision == "confirm_incoming":
             if not incoming or not incoming.get("event_id"):
                 raise BeliefConflictResolutionError(
@@ -365,11 +398,10 @@ class PostgresBeliefConflictService:
                 user_id=user_id,
                 event_id=str(incoming["event_id"]),
                 source_type_override="profile_correction",
+                mutation_guard=guard,
             )
             if result.get("outcome") != "replayed":
-                raise BeliefConflictResolutionError(
-                    f"belief_projection_failed:{result.get('outcome')}"
-                )
+                raise self._mutation_outcome_error(result)
             # "replayed" only proves the projector ran; it may have
             # quarantined again. Prove the belief actually changed to this
             # event's projection of exactly this slot, superseding the
@@ -387,6 +419,15 @@ class PostgresBeliefConflictService:
                     cardinality=cardinality,
                     expected_supersedes=str(expected_active_fact_id),
                 )
+            # BEL-08: the projection transaction durably committed; record the
+            # phase so an interrupted finalization is recoverable as
+            # "finalization pending", then finalize under the claim.
+            await self._record_claim_phase(
+                tenant_id=tenant_id,
+                contradiction_uuid=contradiction_uuid,
+                claim_token=claim_token,
+                phase=CLAIM_PHASE_PROJECTION_COMMITTED,
+            )
             return await self._close_with_receipt(
                 tenant_id=tenant_id, tenant_uuid=tenant_uuid,
                 user_uuid=user_uuid, contradiction_uuid=contradiction_uuid,
@@ -446,16 +487,25 @@ class PostgresBeliefConflictService:
                 raise BeliefConflictResolutionError(
                     "correction_persist_missing_event"
                 )
+            # BEL-08: evidence durably persisted — record the phase and the
+            # resolution event identity so an interruption between here and
+            # the projection is recoverable from canonical outcomes.
+            await self._record_claim_phase(
+                tenant_id=tenant_id,
+                contradiction_uuid=contradiction_uuid,
+                claim_token=claim_token,
+                phase=CLAIM_PHASE_EVIDENCE_PERSISTED,
+                correction_event_id=event_id,
+            )
             result = await replay_profile_projection_for_event(
                 self._projector,
                 tenant_id=tenant_id,
                 user_id=user_id,
                 event_id=event_id,
+                mutation_guard=guard,
             )
             if result.get("outcome") != "replayed":
-                raise BeliefConflictResolutionError(
-                    f"belief_projection_failed:{result.get('outcome')}"
-                )
+                raise self._mutation_outcome_error(result)
             # Same postcondition discipline as confirm_incoming: the
             # correction event must now be the current projection of this
             # exact slot, superseding the revision bound at claim time.
@@ -472,6 +522,12 @@ class PostgresBeliefConflictService:
                     cardinality=cardinality,
                     expected_supersedes=str(expected_active_fact_id),
                 )
+            await self._record_claim_phase(
+                tenant_id=tenant_id,
+                contradiction_uuid=contradiction_uuid,
+                claim_token=claim_token,
+                phase=CLAIM_PHASE_PROJECTION_COMMITTED,
+            )
             return await self._close_with_receipt(
                 tenant_id=tenant_id, tenant_uuid=tenant_uuid,
                 user_uuid=user_uuid, contradiction_uuid=contradiction_uuid,
@@ -505,6 +561,8 @@ class PostgresBeliefConflictService:
         decision: str,
         actor: str,
         expected_active_fact_id: str | None,
+        resolution_note: str | None,
+        corrected_value: str | None,
         claim_token: str,
     ) -> dict[str, Any]:
         """Atomically validate and claim the conflict for one resolution.
@@ -514,6 +572,12 @@ class PostgresBeliefConflictService:
         revision are all re-validated here, then the claim token is written
         in the same transaction. Concurrent resolvers block on the row lock
         and then observe either the claim or the resolved row.
+
+        BEL-08: the durable claim carries its own recovery payload —
+        decision, owner, bound revision, resolution target, owner note and
+        phase — encoded in-band on the same row (no parallel store).
+        Recovery decides from durable canonical outcomes, never from the
+        payload alone.
         """
         async with async_transaction_scope(tenant_id=tenant_id) as session:
             row = (
@@ -539,21 +603,40 @@ class PostgresBeliefConflictService:
                 session, row=row,
                 expected_active_fact_id=expected_active_fact_id,
             )
+            incoming_item = next(
+                (
+                    item for item in (row.competing_assertions or [])
+                    if isinstance(item, dict) and item.get("role") == "incoming"
+                ),
+                None,
+            )
             row.resolution_decision = decision
             row.resolved_by = actor
-            row.resolution_note = f"{CLAIM_NOTE_PREFIX}{claim_token}"
+            row.resolution_note = encode_resolution_claim({
+                "v": 1,
+                "token": claim_token,
+                "actor": actor,
+                "decision": decision,
+                "prior_status": str(row.resolution_status),
+                "expected_active_fact_id": str(active_fact.fact_id),
+                "claimed_at": datetime.utcnow().isoformat(),
+                "phase": CLAIM_PHASE_CLAIMED,
+                "incoming_event_id": (
+                    str(incoming_item.get("event_id"))
+                    if incoming_item and incoming_item.get("event_id") else None
+                ),
+                "corrected_value": (
+                    str(corrected_value).strip()
+                    if decision == "correct_to" else None
+                ),
+                "note": self._note(resolution_note),
+            })
             return {
                 "attribute": str(row.attribute),
                 "category": str(row.category or "preference"),
                 "slot_qualifiers": dict(row.slot_qualifiers or {}),
                 "cardinality": row.cardinality,
-                "incoming": next(
-                    (
-                        item for item in (row.competing_assertions or [])
-                        if isinstance(item, dict) and item.get("role") == "incoming"
-                    ),
-                    None,
-                ),
+                "incoming": incoming_item,
                 "active_fact_id": str(active_fact.fact_id),
             }
 
@@ -780,10 +863,105 @@ class PostgresBeliefConflictService:
 
     @staticmethod
     def _claim_token(row: ContradictionEvent) -> str | None:
-        note = str(row.resolution_note or "")
-        if note.startswith(CLAIM_NOTE_PREFIX):
-            return note[len(CLAIM_NOTE_PREFIX):] or None
-        return None
+        claim = parse_resolution_claim(row.resolution_note)
+        if claim is None:
+            return None
+        return str(claim.get("token") or "") or None
+
+    def _mutation_outcome_error(self, result: dict[str, Any]) -> BeliefConflictResolutionError:
+        """Map a guarded replay outcome to its precise fail-closed error."""
+        outcome = str(result.get("outcome"))
+        if outcome == "mutation_rejected":
+            # Pre-mutation rejection by the canonical projection lane:
+            # stale expected revision, lost claim, closed conflict or scope
+            # mismatch. No belief changed and the claim is released above.
+            return BeliefConflictResolutionError(
+                str(result.get("reason") or "mutation_rejected")
+            )
+        if outcome == "evidence_not_authorized":
+            # BEL-09: eligibility revoked/deleted/expired before the mutation
+            # boundary; no promotion occurred.
+            return BeliefConflictResolutionError(
+                "evidence_not_authorized_at_mutation"
+            )
+        detail = str(result.get("last_error") or "")
+        suffix = f":{detail}" if detail else ""
+        return BeliefConflictResolutionError(
+            f"belief_projection_failed:{outcome}{suffix}"
+        )
+
+    async def _record_claim_phase(
+        self,
+        *,
+        tenant_id: str,
+        contradiction_uuid: uuid.UUID,
+        claim_token: str,
+        phase: str,
+        correction_event_id: str | None = None,
+    ) -> None:
+        """Advance the durable claim's phase marker under its row lock.
+
+        The phase (claimed / evidence_persisted / projection_committed) is
+        an observability hint for interrupted-resolution recovery (BEL-08);
+        the recovery decision always inspects canonical outcomes first.
+        No-op when the claim is no longer ours (a racing closure wins).
+        """
+        async with async_transaction_scope(tenant_id=tenant_id) as session:
+            row = (
+                await session.execute(
+                    select(ContradictionEvent)
+                    .where(ContradictionEvent.contradiction_id == contradiction_uuid)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if row is None or row.resolution_status == "resolved":
+                return
+            claim = parse_resolution_claim(row.resolution_note)
+            if claim is None or str(claim.get("token") or "") != str(claim_token):
+                return
+            claim["phase"] = phase
+            if correction_event_id:
+                claim["correction_event_id"] = str(correction_event_id)
+            row.resolution_note = encode_resolution_claim(claim)
+
+    async def _recover_stale_claim_if_needed(
+        self, *, tenant_id: str, contradiction_uuid: uuid.UUID,
+    ) -> None:
+        """Recover an interrupted claim when it is provably stale (BEL-08).
+
+        Reads the claim without locks first; only a stale claim (older than
+        CLAIM_STALENESS_THRESHOLD_SECONDS, or an unageable legacy payload)
+        triggers the canonical recovery authority, which inspects durable
+        outcomes before finalizing or releasing. A fresh claim may still be
+        owned by a live resolution and is never raced.
+        """
+        async with async_transaction_scope(tenant_id=tenant_id) as session:
+            note = (
+                await session.execute(
+                    select(ContradictionEvent.resolution_note)
+                    .where(ContradictionEvent.contradiction_id == contradiction_uuid)
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+        claim = parse_resolution_claim(note)
+        if claim is None:
+            return
+        age = claim_age_seconds(claim)
+        if (
+            age is not None
+            and age < CLAIM_STALENESS_THRESHOLD_SECONDS
+            and not claim.get("legacy")
+        ):
+            return
+        from .belief_recovery import recover_interrupted_resolution_claims
+
+        await recover_interrupted_resolution_claims(
+            tenant_id=tenant_id,
+            contradiction_id=str(contradiction_uuid),
+            min_claim_age_seconds=(
+                0.0 if age is None else CLAIM_STALENESS_THRESHOLD_SECONDS
+            ),
+        )
 
     @staticmethod
     def _slot_matches(row: ContradictionEvent, fact: ProfileFact) -> bool:
