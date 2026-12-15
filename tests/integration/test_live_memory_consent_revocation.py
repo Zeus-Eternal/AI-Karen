@@ -338,3 +338,85 @@ async def test_vault_export_and_tombstone_respect_monotonic_revocation() -> None
                 MemoryEvent.tenant_id == tenant, MemoryEvent.user_id == user,
             ))
             await session.execute(delete(ConsentScope).where(ConsentScope.scope_id == scope_id))
+
+
+@pytest.mark.parametrize("caller_owned", [False, True])
+async def test_vault_first_scope_revocation_serializes_durable_write(monkeypatch, caller_owned):
+    """A previously absent consent row must not race canonical persistence."""
+    import asyncio
+
+    from ai_karen_engine.core.memory.protocols import VaultContext
+    from ai_karen_engine.core.memory.types import MemoryEntry, MemoryMetadata
+    from ai_karen_engine.platform.memory.postgres import vault as module
+    from ai_karen_engine.platform.memory.postgres.consent_filter import lock_consent_authorization
+
+    tenant, user = uuid.uuid4(), uuid.uuid4()
+    scope = "memory.write"
+    context = VaultContext(
+        tenant_id=str(tenant), user_id=str(user),
+        request_id=str(uuid.uuid4()), correlation_id=str(uuid.uuid4()),
+        policy_context={"memory_write_authorized": True},
+    )
+    entry = MemoryEntry(
+        id=str(uuid.uuid4()), content="Synthetic consent contention evidence",
+        metadata=MemoryMetadata(
+            tenant_id=str(tenant), user_id=str(user), source="chat_user",
+            custom={"consent_scope": scope},
+        ),
+    )
+    vault = module.PostgresNeuroVault(
+        session_factory=lambda: async_transaction_scope(tenant_id=str(tenant)),
+    )
+    attempted = asyncio.Event()
+    acquired = asyncio.Event()
+
+    async def observed_lock(session, **kwargs):
+        assert kwargs == {"tenant_id": tenant, "user_id": user, "scope_name": scope}
+        attempted.set()
+        await lock_consent_authorization(session, **kwargs)
+        acquired.set()
+
+    monkeypatch.setattr(module, "lock_consent_authorization", observed_lock)
+
+    async def persist():
+        if caller_owned:
+            async with async_transaction_scope(tenant_id=str(tenant)) as session:
+                return await vault.persist_in_transaction(entry, context=context, session=session)
+        return await vault.persist(entry, context=context)
+
+    task = None
+    try:
+        async with async_transaction_scope(tenant_id=str(tenant)) as blocker:
+            await lock_consent_authorization(
+                blocker, tenant_id=tenant, user_id=user, scope_name=scope,
+            )
+            task = asyncio.create_task(persist())
+            await asyncio.wait_for(attempted.wait(), timeout=10)
+            assert not acquired.is_set()
+            blocker.add(ConsentScope(
+                tenant_id=tenant, user_id=user, scope_name=scope, is_granted=False,
+            ))
+        with pytest.raises(module.NeuroVaultAuthorizationError, match="memory consent scope is revoked"):
+            await asyncio.wait_for(task, timeout=10)
+        assert acquired.is_set()
+        async with async_transaction_scope(tenant_id=str(tenant)) as session:
+            assert (await session.execute(select(MemoryEvent.event_id).where(
+                MemoryEvent.tenant_id == tenant, MemoryEvent.user_id == user,
+            ))).scalars().all() == []
+            assert (await session.execute(select(MemoryAssertion.assertion_id).where(
+                MemoryAssertion.tenant_id == tenant, MemoryAssertion.user_id == user,
+            ))).scalars().all() == []
+    finally:
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        async with async_transaction_scope(tenant_id=str(tenant)) as session:
+            await session.execute(delete(MemoryAssertion).where(
+                MemoryAssertion.tenant_id == tenant, MemoryAssertion.user_id == user,
+            ))
+            await session.execute(delete(MemoryEvent).where(
+                MemoryEvent.tenant_id == tenant, MemoryEvent.user_id == user,
+            ))
+            await session.execute(delete(ConsentScope).where(
+                ConsentScope.tenant_id == tenant, ConsentScope.user_id == user,
+            ))

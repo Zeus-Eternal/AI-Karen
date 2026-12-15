@@ -50,7 +50,8 @@ async def lock_consent_authorization(
 
     - the projector, before evaluating evidence eligibility inside the
       locked projection transaction;
-    - ``set_consent_scope``, before its read-modify-write of the row.
+    - ``set_consent_scope``, before its read-modify-write of the row;
+    - NeuroVault, before checking consent for a durable write or replay.
 
     Whichever commits first linearizes the authorization decision; the
     other side then observes it. No new consent authority is introduced:
