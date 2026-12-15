@@ -55,6 +55,14 @@ class _Session:
             assert isinstance(params["lock_id"], int)
             self.advisory_locks.append(params["lock_id"])
             return _Result()
+        statement_sql = str(stmt)
+        if "memory_assertion" in statement_sql and "memory_event" in statement_sql:
+            # BEL-09 mutation-boundary eligibility gate (assertion joined to
+            # its event): this fake session has no real assertion rows, so
+            # the gate observes an eligible pair without consuming the
+            # positional queue. The superseded-assertions read selects
+            # memory_assertion alone (no join) and keeps popping.
+            return _Result(uuid.uuid4())
         return _Result(self.scalars.pop(0) if self.scalars else None)
 
     def add(self, value):
