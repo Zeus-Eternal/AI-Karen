@@ -487,8 +487,18 @@ class PostgresMemoryControlRepository(MemoryControlPort):
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         session_factory = self._resolve_session_factory()
         async with session_factory() as session:
+            # BEL-09: consent grant/revocation and belief mutation share one
+            # canonical authorization boundary for this exact
+            # (tenant, user, scope) lane. The advisory transaction lock also
+            # serializes the previously-absent-row insert, which row locks
+            # alone cannot. Taken before the read-modify-write below so the
+            # projector's mutation-time eligibility gate linearizes against
+            # this grant/revoke decision.
             await lock_consent_authorization(
-                session, tenant_id=tenant_uuid, user_id=user_uuid, scope_name=scope_name,
+                session,
+                tenant_id=tenant_uuid,
+                user_id=user_uuid,
+                scope_name=scope_name,
             )
             stmt = select(ConsentScope).where(
                 ConsentScope.tenant_id == tenant_uuid,
