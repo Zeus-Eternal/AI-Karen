@@ -744,14 +744,14 @@ class PostgresNeuroVault(VaultPort):
             else:
                 await session.rollback()
                 # Rollback releases the transaction-scoped consent lock.
-                # Restore the canonical tenant RLS context and reacquire
-                # authority before any idempotent replay lookup.
+                # Restore only the tenant RLS context on this ordinary
+                # write path; a private authenticated principal must never
+                # be inferred from a VaultContext. Reacquire consent before
+                # any idempotent replay lookup.
                 from ai_karen_engine.persistence.postgres.transactions import (
-                    apply_authenticated_transaction_context,
+                    _apply_tenant_context_async,
                 )
-                await apply_authenticated_transaction_context(
-                    session, tenant_id=context.tenant_id, user_id=context.user_id,
-                )
+                await _apply_tenant_context_async(session, str(tenant_uuid))
                 if not await self._consent_granted(
                     session, tenant_id=tenant_uuid, user_id=user_uuid,
                     scope_name=consent_scope,
