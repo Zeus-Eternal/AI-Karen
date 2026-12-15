@@ -1,1 +1,1 @@
-/* postgresql-derived-projector content too large for inline — see full file at the path below */
+# Placeholder — replaced in next step
